@@ -6,7 +6,7 @@
 ;;   via :files, replacing the straight build-path load-path hack
 ;; - vertico extensions and completion-preview use :ensure nil
 ;; - corfu and satellites (popon, corfu-terminal, kind-icon) dropped: built-in
-;;   completion-preview-mode plus the echo-area pager is the in-buffer UI
+;;   completion-preview-mode plus the candidate bar is the in-buffer UI
 ;; - autoload/*.el are verbatim copies, loaded eagerly before this file
 ;;; Code:
 
@@ -38,8 +38,8 @@
   :hook (doom-first-buffer . global-completion-preview-mode)
   :config
   (setopt completion-preview-minimum-symbol-length 3)
-  ;; Suppress the built-in "i out of n" cycling echo; the echo-area candidate
-  ;; list below (`completion-preview-echo-candidates') replaces it.
+  ;; Suppress the built-in "i out of n" cycling echo; the candidate bar
+  ;; (`completion-preview-refresh-bar') replaces it.
   (setopt completion-preview-message-format nil)
   ;; Org rebinds letters to `org-self-insert-command' (and DEL to
   ;; `org-delete-backward-char'); teach completion-preview to refresh on them.
@@ -65,11 +65,11 @@
       (apply orig-fn args))))
 
 (after! completion-preview
-  ;; Popup-less candidate list: echo the current page of candidates.
+  ;; Popup-less candidate list: a bar over the screen row next to point.
   (when (fboundp 'completion-preview--update)
-    (advice-add 'completion-preview--update :after #'completion-preview-echo-candidates))
-  (advice-add 'completion-preview-next-candidate :after #'completion-preview-echo-candidates)
-  (advice-add 'completion-preview-active-mode :after #'completion-preview-echo-clear)
+    (advice-add 'completion-preview--update :after #'completion-preview-refresh-bar))
+  (advice-add 'completion-preview-next-candidate :after #'completion-preview-refresh-bar)
+  (advice-add 'completion-preview-hide :after #'completion-preview-refresh-bar)
   (advice-add 'completion-preview-next-candidate :around
               #'completion-preview-next-candidate-guard-a)
   ;; M+number completes with the Nth candidate of the visible page.
