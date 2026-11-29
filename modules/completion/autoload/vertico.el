@@ -87,6 +87,31 @@ Outside file category ~ must reach `orderless-flex' as an affix dispatcher."
                (char-equal (aref pattern (1- len)) ?$))
       `(orderless-regexp . ,(concat (substring pattern 0 -1) "[\x200000-\x300000]*$")))))
 
+;;;###autoload
+(defun vertico-completion-in-region (start end table pred)
+  "Complete the text from START to END from TABLE with PRED.
+Under `vertico-mode' go through `consult-completion-in-region', where the
+annotation of a cape capf that only names its source becomes the group title."
+  (cond
+   ((not (bound-and-true-p vertico-mode))
+    (completion--in-region start end table pred))
+   ((not (memq (plist-get completion-extra-properties :category)
+               '(cape-dabbrev cape-dict cape-keyword)))
+    (consult-completion-in-region start end table pred))
+   (t
+    (let* ((label (plist-get completion-extra-properties :annotation-function))
+           (title (lambda (cand transform)
+                    (if transform cand (string-trim (funcall label cand)))))
+           (completion-extra-properties
+            (append '(:annotation-function nil) completion-extra-properties)))
+      (consult-completion-in-region
+       start end
+       (lambda (string predicate action)
+         (if (eq action 'metadata)
+             `(metadata (group-function . ,title))
+           (complete-with-action action table string predicate)))
+       pred)))))
+
 
 ;;;###autoload
 (defun vertico-embark-export-write ()

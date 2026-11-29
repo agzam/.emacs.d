@@ -149,3 +149,66 @@
                (lambda (w &optional _) (push (cons 'select w) log))))
       (with-temp-buffer (vertico-detour)))
     (expect (reverse log) :to-equal '((select . mb-win)))))
+
+(defvar vertico-mode)
+
+(defun vertico-completion-in-region-tests--call (vertico props table)
+  "Complete TABLE as a capf returning PROPS would, `vertico-mode' set to VERTICO.
+Return (UI TABLE PROPS): the completion UI called, the table and the
+`completion-extra-properties' it got.  Both UIs are stubs."
+  (let ((vertico-mode vertico)
+        (completion-extra-properties props)
+        (seen nil))
+    (cl-letf (((symbol-function 'consult-completion-in-region)
+               (lambda (_start _end tbl _pred)
+                 (setq seen (list 'consult tbl completion-extra-properties))))
+              ((symbol-function 'completion--in-region)
+               (lambda (_start _end tbl _pred)
+                 (setq seen (list 'default tbl completion-extra-properties)))))
+      (vertico-completion-in-region 1 1 table nil))
+    seen))
+
+(describe "vertico-completion-in-region"
+  ;; cape's own label for each capf whose annotation only names the source
+  (dolist (source '((cape-dabbrev . " Dabbrev")
+                    (cape-dict . " Dict")
+                    (cape-keyword . " Keyword")))
+    (it (format "turns the label of %s into the group title" (car source))
+      (pcase-let* ((props (list :annotation-function (lambda (_) (cdr source))
+                                :exclusive 'no :category (car source)))
+                   (`(,ui ,table ,seen)
+                    (vertico-completion-in-region-tests--call
+                     t props '("zebra" "zebrafish" "zebrawood")))
+                   (group (completion-metadata-get (completion-metadata "zebr" table nil)
+                                                   'group-function)))
+        (expect ui :to-be 'consult)
+        (expect (plist-get seen :annotation-function) :to-be nil)
+        (expect (plist-get seen :exclusive) :to-be 'no)
+        (expect (funcall group "zebra" nil) :to-equal (string-trim (cdr source)))
+        (expect (funcall group "zebra" t) :to-equal "zebra")
+        (expect (all-completions "zebraf" table) :to-equal '("zebrafish"))
+        (expect (try-completion "zebraw" table) :to-equal "zebrawood"))))
+
+  ;; yasnippet-capf annotates with the snippet name, cape-file with Dir or File
+  (dolist (props (list (list :annotation-function (lambda (_) "  snippet name ")
+                             :exclusive 'no)
+                       (list :annotation-function (lambda (_) " File")
+                             :category 'file)))
+    (it (format "leaves the annotation of %s alone"
+                (or (plist-get props :category) "a capf without a category"))
+      (let ((table '("zebra" "zebrafish")))
+        (pcase-let ((`(,ui ,tbl ,seen)
+                     (vertico-completion-in-region-tests--call t props table)))
+          (expect ui :to-be 'consult)
+          (expect tbl :to-be table)
+          (expect seen :to-be props)))))
+
+  (it "completes the default way without vertico"
+    (let ((table '("zebra" "zebrafish"))
+          (props (list :annotation-function (lambda (_) " Dabbrev")
+                       :category 'cape-dabbrev)))
+      (pcase-let ((`(,ui ,tbl ,seen)
+                   (vertico-completion-in-region-tests--call nil props table)))
+        (expect ui :to-be 'default)
+        (expect tbl :to-be table)
+        (expect seen :to-be props)))))
