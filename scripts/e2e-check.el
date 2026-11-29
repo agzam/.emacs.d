@@ -17,8 +17,6 @@
 (require 'cl-lib)
 
 (defvar hintsight-llm-log-file)
-(defvar gcmh-low-cons-threshold)
-(defvar gcmh-high-cons-threshold)
 
 (defvar e2e-result-file
   (or (getenv "E2E_RESULT_FILE") "/tmp/emacs-lab-e2e-result"))
@@ -182,17 +180,6 @@ switches it back on as soon as a scenario opens its first file."
   ;; key after it dispatches under the wrong maps.  Flush them here.
   (discard-input))
 
-(defun e2e-hold-gc ()
-  "Collect no garbage for the rest of the run.
-Emacs 31 on this tty, with redisplay inhibited, segfaults in a collection
-while it marks a window's glyph matrix.  A run is short enough to keep
-everything it allocates."
-  (setq gc-cons-threshold most-positive-fixnum)
-  (advice-add 'garbage-collect :override #'ignore)
-  (with-eval-after-load 'gcmh
-    (setq gcmh-low-cons-threshold most-positive-fixnum
-          gcmh-high-cons-threshold most-positive-fixnum)))
-
 (defun e2e-run ()
   "Load the scenarios, run them, write the marker, exit."
   (let (results)
@@ -200,7 +187,6 @@ everything it allocates."
         (progn
           (setq e2e-work-dir
                 (file-name-as-directory (make-temp-file "emacs-lab-e2e" t)))
-          (e2e-hold-gc)
           (e2e-prewarm)
           (setq results (append (e2e-load-scenarios) (e2e-run-scenarios))))
       (when (and e2e-work-dir (file-directory-p e2e-work-dir))

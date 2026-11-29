@@ -39,12 +39,16 @@ jobs:
   smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # hintsight needs 31.1, and elpaca fails a package on an older Emacs.
+      # It keys the elpaca cache too: bytecode compiled by another version
+      # can call that version's macro helpers wrong.
+      EMACS_VERSION: '31.1'
     steps:
       - uses: actions/checkout@v7
       - uses: purcell/setup-emacs@master
         with:
-          # hintsight needs 31.1, and elpaca fails a package on an older Emacs
-          version: '31.1'
+          version: ${{ env.EMACS_VERSION }}
       - uses: DeLaGuardo/setup-clojure@13.6.1
         with:
           bb: latest
@@ -62,9 +66,9 @@ jobs:
           # v3: v2 caches predate eca-emacs's eca-chat-inline, which the
           # model picker e2e loads.
           # yamllint disable-line rule:line-length
-          key: elpaca-v3-${{ runner.os }}-${{ hashFiles('init.el', 'modules/**/config.el', '.github/workflows/ci.yml') }}
+          key: elpaca-v3-${{ runner.os }}-${{ env.EMACS_VERSION }}-${{ hashFiles('init.el', 'modules/**/config.el', '.github/workflows/ci.yml') }}
           restore-keys: |
-            elpaca-v3-${{ runner.os }}-
+            elpaca-v3-${{ runner.os }}-${{ env.EMACS_VERSION }}-
       # Private package repos (khalendario.el) need credentials; the
       # fine-grained PAT has Contents:read on them.  The blanket rewrite
       # authenticates every github https clone - public ones included,
