@@ -34,10 +34,11 @@ The test Emacs's own environment and `exec-path' survive untouched."
     (insert (mapconcat (lambda (v) (concat v "\0")) values ""))))
 
 (defun shell-env-tests--wait ()
-  "Block until the background shell has exited and its sentinel has run."
-  (when-let* ((process (get-process "shell-env")))
-    (while (process-live-p process)
-      (accept-process-output process 1))))
+  "Block until the background shell has exited and its sentinel has run.
+A dead shell can still wait for its sentinel; Emacs drops the process
+from its list right before it runs the sentinel."
+  (while (get-process "shell-env")
+    (accept-process-output nil 0.1)))
 
 (describe "shell-environment-incomplete-p"
   (it "is non-nil on a graphical frame, which launchd started"
@@ -83,9 +84,22 @@ The test Emacs's own environment and `exec-path' survive untouched."
     (shell-env-tests--sandboxed
       (shell-env-tests--seed-cache "/cached/bin" "/cached/man")
       (import-shell-environment)
+      ;; The cached values right after the call show that it did not wait:
+      ;; the shell's sentinel runs only while Emacs waits.  Whether the
+      ;; shell still runs is a race - on a fast machine it is gone already.
       (expect (getenv "PATH") :to-equal "/cached/bin")
       (expect (getenv "MANPATH") :to-equal "/cached/man")
-      (expect (process-live-p (get-process "shell-env")) :to-be-truthy)
+      (shell-env-tests--wait)
+      (expect (getenv "PATH") :to-equal "/usr/bin:/bin:/usr/sbin:/sbin")
+      (expect (getenv "MANPATH") :to-equal "")))
+
+  (it "applies what the shell wrote when it exits before Emacs next waits"
+    (shell-env-tests--sandboxed
+      (shell-env-tests--seed-cache "/cached/bin" "/cached/man")
+      (import-shell-environment)
+      ;; Spinning on the status, which never waits, leaves the sentinel pending.
+      (while (process-live-p (get-process "shell-env")))
+      (expect (getenv "PATH") :to-equal "/cached/bin")
       (shell-env-tests--wait)
       (expect (getenv "PATH") :to-equal "/usr/bin:/bin:/usr/sbin:/sbin")
       (expect (getenv "MANPATH") :to-equal "")))
