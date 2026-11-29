@@ -118,37 +118,31 @@
   :var* ((forms (completion-config-tests--top-level-forms))
          (has (lambda (form) (completion-config-tests--has-form form forms))))
 
-  (it "ranks the preview's candidates with rank-completions"
+  (it "ranks the preview's candidates with hintsight-sort"
     (expect (plist-get (completion-config-tests--settings 'completion-preview)
                        'completion-preview-sort-function)
-            :to-equal '#'rank-completions))
+            :to-equal '#'hintsight-sort))
 
-  (it "reads the word list while idle, ahead of the first word"
-    (expect (funcall has '(run-with-idle-timer 3 nil #'frequent-words-index))
-            :to-be-truthy))
-
-  (it "records the candidate before completion-preview-insert inserts it"
-    (expect (funcall has '(advice-add 'completion-preview-insert
-                                      :before #'record-accepted-completion-a))
-            :to-be-truthy))
-
-  (it "keeps the accepted candidates across sessions"
-    (expect (funcall has '(add-to-list 'savehist-additional-variables
-                                       'accepted-completions))
-            :to-be-truthy))
-
-  (it "completes words from one capf for buffer words and the dictionary"
-    (expect (funcall has ''(cape-file yasnippet-capf dabbrev-dict-capf cape-keyword))
+  (it "completes words from hintsight's capf for buffer words and its word list"
+    (expect (funcall has ''(cape-file yasnippet-capf hintsight-completion-at-point
+                            cape-keyword))
             :to-be-truthy)
     (expect (funcall has ''cape-dict) :to-be nil))
 
-  (it "lifts accepted candidates in lsp and cape-super lists for the preview only"
+  (it "leaves lsp and cape-super lists in the order their tables declare"
     (let ((overrides (eval (plist-get (completion-config-tests--settings 'orderless)
                                       'completion-category-overrides)
                            t)))
       (dolist (category '(lsp-capf cape-super))
-        (expect (alist-get category overrides)
-                :to-equal '((cycle-sort-function . sort-by-accepted)))))))
+        (expect (alist-get category overrides) :to-be nil))))
+
+  (it "turns savehist on at the first input, for the minibuffer histories"
+    (let ((block (cl-find-if (lambda (f)
+                               (and (eq (car-safe f) 'use-package)
+                                    (eq (cadr f) 'savehist)))
+                             forms)))
+      (expect (plist-get (cddr block) :hook)
+              :to-equal '(doom-first-input . savehist-mode)))))
 
 (describe "yasnippet-capf search distance"
   ;; completion-preview calls the capf on every keystroke; unbounded, its

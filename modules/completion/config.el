@@ -38,9 +38,7 @@
   :hook (doom-first-buffer . global-completion-preview-mode)
   :config
   (setopt completion-preview-minimum-symbol-length 3
-          completion-preview-sort-function #'rank-completions)
-  ;; Reading the word list takes ~100ms; do it before the first word, not in it.
-  (run-with-idle-timer 3 nil #'frequent-words-index)
+          completion-preview-sort-function #'hintsight-sort)
   ;; Suppress the built-in "i out of n" cycling echo; hintsight's bar marks
   ;; the current candidate.
   (setopt completion-preview-message-format nil)
@@ -88,9 +86,7 @@
 
 (after! completion-preview
   (advice-add 'completion-preview-next-candidate :around
-              #'completion-preview-next-candidate-guard-a)
-  ;; TAB and hintsight's M-digit keys both insert through this command.
-  (advice-add 'completion-preview-insert :before #'record-accepted-completion-a))
+              #'completion-preview-next-candidate-guard-a))
 
 ;;; * orderless
 
@@ -112,11 +108,7 @@
   (setopt completion-styles '(orderless partial-completion basic)
           completion-category-defaults nil
           completion-category-overrides '((file (styles . (partial-completion)))
-                                          (symbol (styles . (partial-completion)))
-                                          ;; The preview reads cycle-sort-function
-                                          ;; first, the C-/ picker never.
-                                          (lsp-capf (cycle-sort-function . sort-by-accepted))
-                                          (cape-super (cycle-sort-function . sort-by-accepted)))))
+                                          (symbol (styles . (partial-completion))))))
 
 ;;; * cape - extra capfs feeding completion-at-point/completion-preview
 
@@ -146,7 +138,7 @@
     (defun cape-completion-at-point-functions-h ()
       (dolist (cfn '(cape-file
                      yasnippet-capf
-                     dabbrev-dict-capf
+                     hintsight-completion-at-point
                      cape-keyword))
         (add-to-list 'completion-at-point-functions cfn :append)
         (setq-local completion-at-point-functions
@@ -161,11 +153,10 @@
     (defun cape-completion-at-point-org-md-h ()
       (add-to-list 'completion-at-point-functions #'cape-elisp-block :append))))
 
-;; Keeps the minibuffer histories and the candidates accepted from the preview.
+;; Keeps the minibuffer histories across sessions.
 (use-package savehist
   :ensure nil
-  :hook (doom-first-input . savehist-mode)
-  :config (add-to-list 'savehist-additional-variables 'accepted-completions))
+  :hook (doom-first-input . savehist-mode))
 
 ;;; * vertico
 

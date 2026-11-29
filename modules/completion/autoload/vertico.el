@@ -96,7 +96,7 @@ annotation of a capf that only names its source becomes the group title."
    ((not (bound-and-true-p vertico-mode))
     (completion--in-region start end table pred))
    ((not (memq (plist-get completion-extra-properties :category)
-               '(cape-dabbrev cape-dict cape-keyword dabbrev-dict)))
+               '(cape-dabbrev cape-dict cape-keyword hintsight-words)))
     (consult-completion-in-region start end table pred))
    (t
     (let* ((label (plist-get completion-extra-properties :annotation-function))

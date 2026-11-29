@@ -13,9 +13,8 @@
 (defvar vertico--groups)
 (defvar vertico--candidates)
 (defvar vertico--input)
-(defvar frequent-words-file)
-(defvar frequent-words--cache)
-(defvar accepted-completions)
+(defvar hintsight-word-file)
+(defvar hintsight--word-cache)
 
 (defconst completion-picker-e2e-words '("zebra" "zebrafish" "zebrawood")
   "What dabbrev completes \"zebr\" to in the fixture, sorted.")
@@ -83,13 +82,14 @@ aborted by a timer, not left to eat the next scenarios' keys."
 (defun completion-picker-e2e ()
   "C-/ shows a capf's source label as the group title, and RET still inserts."
   ;; Bound only once loaded: a let around the first load would leave them void.
-  (autoload-do-load (symbol-function 'rank-completions) 'rank-completions)
+  (require 'hintsight)
   (let* ((words (concat (string-join completion-picker-e2e-words " ") "\n"))
          (dict (expand-file-name "picker-words.txt" e2e-work-dir))
-         (frequent-words-file dict)
-         (frequent-words--cache nil)
-         (accepted-completions nil))
+         (hintsight-word-file dict)
+         (hintsight--word-cache nil))
     (with-temp-file dict (insert "zebras\n"))
+    ;; No idle time passes inside the macros to read the list.
+    (hintsight--word-index)
     (list
      (completion-picker-e2e--result
       "buffer and dictionary words sit under their source titles, with no annotation"

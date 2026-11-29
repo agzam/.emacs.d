@@ -4,16 +4,14 @@
 ;;
 ;; A .txt file runs text-mode's real capf chain and the preview's real sort,
 ;; with keys typed in insert state and M-5 accepting through hintsight.  The
-;; dictionary is a fixture, the history starts empty, dabbrev reads this buffer.
+;; dictionary is a fixture, and dabbrev reads this buffer.
 
 (require 'cl-lib)
 
 (defvar completion-preview--overlay)
 (defvar cape-dabbrev-buffer-function)
-(defvar frequent-words-file)
-(defvar frequent-words--cache)
-(defvar accepted-completions)
-(defvar accepted-completions--ranks)
+(defvar hintsight-word-file)
+(defvar hintsight--word-cache)
 
 (defun completion-predictions-e2e--candidates ()
   "Every candidate of the preview in this buffer, in its order, or nil."
@@ -24,16 +22,13 @@
             (overlay-get overlay 'completion-preview-suffixes))))
 
 (defun completion-predictions-e2e ()
-  "The preview ranks near words first, the dictionary last, accepted words ahead."
+  "The preview ranks near words first, the dictionary last, ignoring past accepts."
   ;; Bound only once loaded: a let around the first load would leave them void.
-  (require 'cape)
-  (autoload-do-load (symbol-function 'rank-completions) 'rank-completions)
+  (require 'hintsight)
   (let* ((dict (expand-file-name "predictions-words.txt" e2e-work-dir))
          (buf (find-file-noselect (expand-file-name "predictions.txt" e2e-work-dir)))
-         (frequent-words-file dict)
-         (frequent-words--cache nil)
-         (accepted-completions nil)
-         (accepted-completions--ranks nil)
+         (hintsight-word-file dict)
+         (hintsight--word-cache nil)
          (cape-dabbrev-buffer-function (lambda () (current-buffer)))
          (seen '())
          (results '()))
@@ -46,6 +41,8 @@
           (condition-case err
               (progn
                 (with-temp-file dict (insert "alpine\nalphabet\nalpaca\n"))
+                ;; No idle time passes inside the macro to read the list.
+                (hintsight--word-index)
                 (switch-to-buffer buf)
                 (delete-other-windows)
                 (erase-buffer)
@@ -70,11 +67,11 @@
                           (equal between '("alpha333" "alpha22" "alpha1" "alpha4444"
                                            "alpha55555" "alpine" "alphabet" "alpaca"))
                           between)
-                  (record "M-5 records its word, which leads the list the next time"
-                          (and (equal (car accepted-completions) "alpha55555")
-                               (equal above-all '("alpha55555" "alpha1" "alpha22" "alpha333"
-                                                  "alpha4444" "alpine" "alphabet" "alpaca")))
-                          (list :accepted accepted-completions :above-all above-all))))
+                  ;; alpha55555 before alpha4444 is M-5's word on the line between
+                  (record "M-5's word gets no lift the next time: nearest first, the dictionary trails"
+                          (equal above-all '("alpha1" "alpha22" "alpha333" "alpha55555"
+                                             "alpha4444" "alpine" "alphabet" "alpaca"))
+                          above-all)))
             (error (record "flow signalled" nil err)))
         (when (buffer-live-p buf)
           (with-current-buffer buf

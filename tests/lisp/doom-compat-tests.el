@@ -19,7 +19,7 @@
                    multisession-directory
                    transient-history-file auto-save-list-file-prefix
                    url-cache-directory eshell-directory-name
-                   request-storage-directory))
+                   request-storage-directory hintsight-word-file))
       (expect (file-in-directory-p (symbol-value var) doom-local-dir)
               :to-be-truthy)))
   (it "points state files at the quarantine dirs"
@@ -30,7 +30,8 @@
     (expect (file-in-directory-p tramp-persistency-file-name doom-cache-dir)
             :to-be-truthy)
     (expect (file-in-directory-p url-configuration-directory doom-data-dir)
-            :to-be-truthy))
+            :to-be-truthy)
+    (expect (file-in-directory-p hintsight-word-file doom-data-dir) :to-be-truthy))
   (it "redirects package build artifacts (request jar, tree-sitter grammars)"
     ;; request derives its curl cookie jar from request-storage-directory;
     ;; treesit installs .dylib grammars into treesit-extra-load-path's first

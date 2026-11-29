@@ -84,6 +84,8 @@
       ;; so do slacko's extracted-token cache (secret-bearing - ai-module
       ;; token-cache precedent) and its workspace emoji images
       tldr-directory-path (concat doom-cache-dir "tldr/")
+      ;; completion module: hintsight's list of frequent words
+      hintsight-word-file (concat doom-data-dir "hintsight-words.txt")
       slacko-creds-gpg-file (concat doom-cache-dir "slacko-creds.gpg")
       slacko-emoji-cache-directory (concat doom-cache-dir "slacko-emoji/")
       ;; tab-bar module: desktop files live with the rest of the session

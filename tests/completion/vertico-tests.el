@@ -189,10 +189,10 @@ Return (UI TABLE PROPS): the completion UI called, the table and the
         (expect (all-completions "zebraf" table) :to-equal '("zebrafish"))
         (expect (try-completion "zebraw" table) :to-equal "zebrawood"))))
 
-  (it "titles each candidate of the merged dabbrev and dictionary capf by its source"
+  (it "titles each candidate of hintsight's buffer and word-list capf by its source"
     (pcase-let* ((props (list :annotation-function
                               (lambda (cand) (if (equal cand "zebra") " Dabbrev" " Dict"))
-                              :exclusive 'no :category 'dabbrev-dict))
+                              :exclusive 'no :category 'hintsight-words))
                  (`(,ui ,table ,_)
                   (vertico-completion-in-region-tests--call t props '("zebra" "zebras")))
                  (group (completion-metadata-get (completion-metadata "zebr" table nil)
