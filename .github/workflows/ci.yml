@@ -77,30 +77,22 @@ jobs:
             url."https://x-access-token:${TOKEN}@github.com/".insteadOf \
             "https://github.com/"
       - run: bb smoke
-      # Emacs prints no C backtrace when it segfaults in this job; gdb does.
-      - name: Run the e2e Emacs under gdb
+      # Emacs prints no C backtrace when it segfaults in this job, and under
+      # gdb the crash goes away, so the kernel keeps a core for gdb to read.
+      - name: Keep the core of a crashing Emacs
         run: |
+          sudo sysctl -w kernel.core_pattern="$RUNNER_TEMP/core.%e.%p"
           command -v gdb || {
             sudo apt-get update -qq && sudo apt-get install -y -qq gdb
           }
-          dir="$RUNNER_TEMP/gdb-emacs"
-          log="$RUNNER_TEMP/gdb-bt.txt"
-          real=$(readlink -f "$(command -v emacs)")
-          file "$real"
-          mkdir -p "$dir"
-          cat > "$dir/emacs" <<EOF
-          #!/bin/sh
-          exec gdb -q -batch \
-            -ex 'handle SIGPIPE SIGALRM SIGUSR1 SIGUSR2 nostop noprint pass' \
-            -ex 'handle SIGIO SIGCHLD SIGWINCH SIGINT nostop noprint pass' \
-            -ex run -ex 'set logging file $log' \
-            -ex 'set logging enabled on' -ex bt \
-            -ex 'set logging enabled off' --args $real "\$@"
-          EOF
-          chmod +x "$dir/emacs"
-          cat "$dir/emacs"
-          echo "$dir" >> "$GITHUB_PATH"
-      - run: bb e2e
+      - run: |
+          ulimit -c unlimited || true
+          bb e2e
       - name: Show the C backtrace of a crash
         if: failure()
-        run: cat "$RUNNER_TEMP/gdb-bt.txt" || true
+        run: |
+          emacs=$(readlink -f "$(command -v emacs)")
+          for core in "$RUNNER_TEMP"/core.*; do
+            [ -e "$core" ] || { echo "no core dump"; continue; }
+            gdb -q -batch -ex bt -ex 'bt full 3' "$emacs" "$core"
+          done
