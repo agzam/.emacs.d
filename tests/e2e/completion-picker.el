@@ -13,6 +13,9 @@
 (defvar vertico--groups)
 (defvar vertico--candidates)
 (defvar vertico--input)
+(defvar frequent-words-file)
+(defvar frequent-words--cache)
+(defvar accepted-completions)
 
 (defconst completion-picker-e2e-words '("zebra" "zebrafish" "zebrawood")
   "What dabbrev completes \"zebr\" to in the fixture, sorted.")
@@ -78,13 +81,21 @@ aborted by a timer, not left to eat the next scenarios' keys."
       (discard-input))))
 
 (defun completion-picker-e2e ()
-  "C-/ shows a cape source label as the group title, and RET still inserts."
-  (let ((words (concat (string-join completion-picker-e2e-words " ") "\n")))
+  "C-/ shows a capf's source label as the group title, and RET still inserts."
+  ;; Bound only once loaded: a let around the first load would leave them void.
+  (autoload-do-load (symbol-function 'rank-completions) 'rank-completions)
+  (let* ((words (concat (string-join completion-picker-e2e-words " ") "\n"))
+         (dict (expand-file-name "picker-words.txt" e2e-work-dir))
+         (frequent-words-file dict)
+         (frequent-words--cache nil)
+         (accepted-completions nil))
+    (with-temp-file dict (insert "zebras\n"))
     (list
      (completion-picker-e2e--result
-      "dabbrev words sit under one Dabbrev title, with no annotation"
+      "buffer and dictionary words sit under their source titles, with no annotation"
       (completion-picker-e2e--type "txt" words "A z e b r C-/" t)
-      (list :groups '("Dabbrev") :candidates completion-picker-e2e-words
+      (list :groups '("Dabbrev" "Dict")
+            :candidates '("zebra" "zebrafish" "zebras" "zebrawood")
             :annotations '("")))
      (completion-picker-e2e--result
       "RET puts the first word in place of the typed prefix"

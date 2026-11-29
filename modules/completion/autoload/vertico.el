@@ -91,12 +91,12 @@ Outside file category ~ must reach `orderless-flex' as an affix dispatcher."
 (defun vertico-completion-in-region (start end table pred)
   "Complete the text from START to END from TABLE with PRED.
 Under `vertico-mode' go through `consult-completion-in-region', where the
-annotation of a cape capf that only names its source becomes the group title."
+annotation of a capf that only names its source becomes the group title."
   (cond
    ((not (bound-and-true-p vertico-mode))
     (completion--in-region start end table pred))
    ((not (memq (plist-get completion-extra-properties :category)
-               '(cape-dabbrev cape-dict cape-keyword)))
+               '(cape-dabbrev cape-dict cape-keyword dabbrev-dict)))
     (consult-completion-in-region start end table pred))
    (t
     (let* ((label (plist-get completion-extra-properties :annotation-function))

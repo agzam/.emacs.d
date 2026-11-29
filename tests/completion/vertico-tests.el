@@ -189,6 +189,18 @@ Return (UI TABLE PROPS): the completion UI called, the table and the
         (expect (all-completions "zebraf" table) :to-equal '("zebrafish"))
         (expect (try-completion "zebraw" table) :to-equal "zebrawood"))))
 
+  (it "titles each candidate of the merged dabbrev and dictionary capf by its source"
+    (pcase-let* ((props (list :annotation-function
+                              (lambda (cand) (if (equal cand "zebra") " Dabbrev" " Dict"))
+                              :exclusive 'no :category 'dabbrev-dict))
+                 (`(,ui ,table ,_)
+                  (vertico-completion-in-region-tests--call t props '("zebra" "zebras")))
+                 (group (completion-metadata-get (completion-metadata "zebr" table nil)
+                                                 'group-function)))
+      (expect ui :to-be 'consult)
+      (expect (mapcar (lambda (cand) (funcall group cand nil)) '("zebra" "zebras"))
+              :to-equal '("Dabbrev" "Dict"))))
+
   ;; yasnippet-capf annotates with the snippet name, cape-file with Dir or File
   (dolist (props (list (list :annotation-function (lambda (_) "  snippet name ")
                              :exclusive 'no)
