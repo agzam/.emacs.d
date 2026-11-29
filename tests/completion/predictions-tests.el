@@ -178,6 +178,20 @@
     (with-temp-buffer
       (let ((accepted-completions nil))
         (record-accepted-completion-a)
+        (expect accepted-completions :to-be nil))))
+
+  (it "records nothing for a suggestion of hintsight-llm-mode"
+    (with-temp-buffer
+      (insert "The ")
+      (let ((accepted-completions nil)
+            (overlay (make-overlay 5 5)))
+        (overlay-put overlay 'completion-preview-common "quick fox")
+        (overlay-put overlay 'completion-preview-suffixes '(""))
+        (overlay-put overlay 'completion-preview-index 0)
+        (overlay-put overlay 'completion-preview-props '(:category hintsight-llm))
+        (setq-local completion-preview--overlay overlay
+                    completion-preview-active-mode t)
+        (record-accepted-completion-a)
         (expect accepted-completions :to-be nil)))))
 
 (describe "rank-completions"

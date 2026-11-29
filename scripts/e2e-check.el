@@ -16,6 +16,8 @@
 
 (require 'cl-lib)
 
+(defvar hintsight-llm-log-file)
+
 (defvar e2e-result-file
   (or (getenv "E2E_RESULT_FILE") "/tmp/emacs-lab-e2e-result"))
 
@@ -166,6 +168,11 @@ switches it back on as soon as a scenario opens its first file."
               t)
       (advice-add 'jinx-mode :override #'ignore)
       (global-jinx-mode -1)))
+  ;; Flows that type in text buffers reach hintsight-llm-mode's log, which
+  ;; the config points at the real state dir once completion-preview loads.
+  ;; Registered after the config's own after-load, so this one runs last.
+  (with-eval-after-load 'completion-preview
+    (setq hintsight-llm-log-file nil))
   ;; The Linux pty leaves stray events queued from terminal init (a
   ;; switch-frame event and a NUL byte that runs `set-mark-command');
   ;; the first scenario that reads input would drain them into its own

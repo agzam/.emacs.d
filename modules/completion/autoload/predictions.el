@@ -187,6 +187,10 @@ The newest stays first; each repeat lifts a candidate about ten places."
   "Add the candidate the completion preview shows to `accepted-completions'."
   (when-let* (((bound-and-true-p completion-preview-active-mode))
               (overlay completion-preview--overlay)
+              ;; A model's guess is a phrase, never a word the sorts rank.
+              ((not (eq (plist-get (overlay-get overlay 'completion-preview-props)
+                                   :category)
+                        'hintsight-llm)))
               (suffixes (overlay-get overlay 'completion-preview-suffixes)))
     (add-to-history 'accepted-completions
                     (substring-no-properties

@@ -58,11 +58,20 @@
         "M-?"   #'completion-preview-prev-candidate))
 
 ;; Popup-less candidate list: a bar over the screen row next to point, and
-;; M-1..M-5 insert the Nth candidate of its page.
+;; M-1..M-5 insert the Nth candidate of its page.  In text buffers a local
+;; model also guesses the next words at word starts; M-f takes one.
 (use-package hintsight
   :ensure (hintsight :host github :repo "agzam/hintsight.el")
   :after completion-preview
-  :config (hintsight-mode))
+  :config
+  (hintsight-mode)
+  (setopt hintsight-llm-log-file (file-name-concat doom-state-dir "hintsight-llm.log"))
+  (add-hook 'text-mode-hook #'hintsight-llm-mode)
+  ;; The buffer whose opening loaded completion-preview ran its hook already.
+  (dolist (buffer (buffer-list))
+    (with-current-buffer buffer
+      (when (derived-mode-p 'text-mode)
+        (hintsight-llm-mode)))))
 
 (after! org
   (defadvice! completion-preview-accept-or-metaright-a (orig-fn &rest args)

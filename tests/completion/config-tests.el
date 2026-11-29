@@ -94,6 +94,17 @@
     (expect (plist-get (cddr block) :after) :to-be 'completion-preview)
     (expect (use-package-body-forms (cddr block) :config) :to-contain '(hintsight-mode)))
 
+  (it "turns hintsight-llm-mode on in text buffers, those open already included"
+    (let ((config (use-package-body-forms (cddr block) :config)))
+      (expect config :to-contain '(add-hook 'text-mode-hook #'hintsight-llm-mode))
+      (expect (completion-config-tests--has-form '(hintsight-llm-mode) config)
+              :to-be-truthy)))
+
+  (it "logs the model's suggestions under the state dir, outside the tracked tree"
+    (expect (plist-get (completion-config-tests--settings 'hintsight)
+                       'hintsight-llm-log-file)
+            :to-equal '(file-name-concat doom-state-dir "hintsight-llm.log")))
+
   (it "leaves the bar to the package: no bar advice or M-digit keys here"
     (let ((symbols (flatten-tree forms)))
       (expect (memq 'completion-preview-refresh-bar symbols) :to-be nil)

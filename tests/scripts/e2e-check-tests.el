@@ -7,6 +7,9 @@
                                   "helper.el")))
 (require 'buttercup)
 (require 'cl-lib)
+(require 'completion-preview)
+
+(defvar hintsight-llm-log-file)
 
 ;; Loading the probe is safe here: elpaca is absent from the sandbox, so the
 ;; result-writing path only installs a hook that never fires, and the batch
@@ -65,7 +68,14 @@
      (lambda ()
        (e2e-prewarm)
        (expect 'global-jinx-mode :not :to-have-been-called)
-       (expect (advice-member-p #'ignore 'jinx-mode) :to-be nil)))))
+       (expect (advice-member-p #'ignore 'jinx-mode) :to-be nil))))
+
+  ;; the pty boot shares the state dir of the daily Emacs, and every flow
+  ;; that types in a text buffer would append to the model's log there
+  (it "turns hintsight-llm-mode's log off once completion-preview has loaded"
+    (let ((hintsight-llm-log-file "state/hintsight-llm.log"))
+      (e2e-prewarm)
+      (expect hintsight-llm-log-file :to-be nil))))
 
 (describe "e2e-report"
   ;; the whole point of the tier is that nothing passes quietly; a run that
