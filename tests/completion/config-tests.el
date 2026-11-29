@@ -100,6 +100,10 @@
       (expect (completion-config-tests--has-form '(hintsight-llm-mode) config)
               :to-be-truthy)))
 
+  (it "draws the bar's words in medium weight"
+    (expect (use-package-body-forms (cddr block) :config)
+            :to-contain '(set-face-attribute 'hintsight-bar nil :weight 'medium)))
+
   (it "logs the model's suggestions under the state dir, outside the tracked tree"
     (expect (plist-get (completion-config-tests--settings 'hintsight)
                        'hintsight-llm-log-file)
