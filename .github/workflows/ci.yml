@@ -43,10 +43,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: purcell/setup-emacs@master
         with:
-          # hintsight needs 31.1 or later, and 31.1 segfaults in the e2e's
-          # side-by-side vertico picker; master has a tty redisplay fix for
-          # side-by-side windows that the 31 branch lacks
-          version: 'snapshot'
+          # hintsight needs 31.1, and elpaca fails a package on an older Emacs
+          version: '31.1'
       - uses: DeLaGuardo/setup-clojure@13.6.1
         with:
           bb: latest
@@ -79,4 +77,30 @@ jobs:
             url."https://x-access-token:${TOKEN}@github.com/".insteadOf \
             "https://github.com/"
       - run: bb smoke
+      # Emacs prints no C backtrace when it segfaults in this job; gdb does.
+      - name: Run the e2e Emacs under gdb
+        run: |
+          command -v gdb || {
+            sudo apt-get update -qq && sudo apt-get install -y -qq gdb
+          }
+          dir="$RUNNER_TEMP/gdb-emacs"
+          log="$RUNNER_TEMP/gdb-bt.txt"
+          real=$(readlink -f "$(command -v emacs)")
+          file "$real"
+          mkdir -p "$dir"
+          cat > "$dir/emacs" <<EOF
+          #!/bin/sh
+          exec gdb -q -batch \
+            -ex 'handle SIGPIPE SIGALRM SIGUSR1 SIGUSR2 nostop noprint pass' \
+            -ex 'handle SIGIO SIGCHLD SIGWINCH SIGINT nostop noprint pass' \
+            -ex run -ex 'set logging file $log' \
+            -ex 'set logging enabled on' -ex bt \
+            -ex 'set logging enabled off' --args $real "\$@"
+          EOF
+          chmod +x "$dir/emacs"
+          cat "$dir/emacs"
+          echo "$dir" >> "$GITHUB_PATH"
       - run: bb e2e
+      - name: Show the C backtrace of a crash
+        if: failure()
+        run: cat "$RUNNER_TEMP/gdb-bt.txt" || true
