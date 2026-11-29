@@ -43,8 +43,10 @@ jobs:
       - uses: actions/checkout@v7
       - uses: purcell/setup-emacs@master
         with:
-          # hintsight needs 31.1, and elpaca fails a package on an older Emacs
-          version: '31.1'
+          # hintsight needs 31.1 or later, and 31.1 segfaults in the e2e's
+          # side-by-side vertico picker; master has a tty redisplay fix for
+          # side-by-side windows that the 31 branch lacks
+          version: 'snapshot'
       - uses: DeLaGuardo/setup-clojure@13.6.1
         with:
           bb: latest
