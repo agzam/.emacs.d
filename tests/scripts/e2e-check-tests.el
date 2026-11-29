@@ -77,6 +77,19 @@
       (e2e-prewarm)
       (expect hintsight-llm-log-file :to-be nil))))
 
+(describe "e2e-hold-gc"
+  ;; Emacs 31 segfaults in a collection on the e2e's tty
+  (it "keeps every collection off, automatic and explicit"
+    (let ((gc-cons-threshold gc-cons-threshold)
+          (before gcs-done))
+      (unwind-protect
+          (progn
+            (e2e-hold-gc)
+            (expect gc-cons-threshold :to-equal most-positive-fixnum)
+            (garbage-collect)
+            (expect gcs-done :to-equal before))
+        (advice-remove 'garbage-collect #'ignore)))))
+
 (describe "e2e-report"
   ;; the whole point of the tier is that nothing passes quietly; a run that
   ;; loaded no scenario, or whose only scenario died, must not read as green
