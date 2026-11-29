@@ -106,6 +106,7 @@
     (slacko . "~/GitHub/agzam/slacko.el")
     (transcripto . "~/GitHub/agzam/transcripto.el")
     (tutor . "~/GitHub/agzam/tutor.el")
+    (hintsight . "~/GitHub/agzam/hintsight.el")
     (go-jira . "~/GitHub/agzam/go-jira.el")
     (khalendario . "~/GitHub/agzam/khalendario.el")
     (clipimg . "~/GitHub/agzam/clipimg.el")

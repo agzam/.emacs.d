@@ -6,7 +6,7 @@
 ;;   via :files, replacing the straight build-path load-path hack
 ;; - vertico extensions and completion-preview use :ensure nil
 ;; - corfu and satellites (popon, corfu-terminal, kind-icon) dropped: built-in
-;;   completion-preview-mode plus the candidate bar is the in-buffer UI
+;;   completion-preview-mode plus hintsight's candidate bar is the in-buffer UI
 ;; - autoload/*.el are verbatim copies, loaded eagerly before this file
 ;;; Code:
 
@@ -38,8 +38,8 @@
   :hook (doom-first-buffer . global-completion-preview-mode)
   :config
   (setopt completion-preview-minimum-symbol-length 3)
-  ;; Suppress the built-in "i out of n" cycling echo; the candidate bar
-  ;; (`completion-preview-refresh-bar') replaces it.
+  ;; Suppress the built-in "i out of n" cycling echo; hintsight's bar marks
+  ;; the current candidate.
   (setopt completion-preview-message-format nil)
   ;; Org rebinds letters to `org-self-insert-command' (and DEL to
   ;; `org-delete-backward-char'); teach completion-preview to refresh on them.
@@ -54,6 +54,13 @@
         "M-/"   #'completion-preview-next-candidate
         "M-?"   #'completion-preview-prev-candidate))
 
+;; Popup-less candidate list: a bar over the screen row next to point, and
+;; M-1..M-5 insert the Nth candidate of its page.
+(use-package hintsight
+  :ensure (hintsight :host github :repo "agzam/hintsight.el")
+  :after completion-preview
+  :config (hintsight-mode))
+
 (after! org
   (defadvice! completion-preview-accept-or-metaright-a (orig-fn &rest args)
     "Accept the completion preview if shown, else run ORIG-FN (`org-metaright')."
@@ -65,20 +72,8 @@
       (apply orig-fn args))))
 
 (after! completion-preview
-  ;; Popup-less candidate list: a bar over the screen row next to point.
-  (when (fboundp 'completion-preview--update)
-    (advice-add 'completion-preview--update :after #'completion-preview-refresh-bar))
-  (advice-add 'completion-preview-next-candidate :after #'completion-preview-refresh-bar)
-  (advice-add 'completion-preview-hide :after #'completion-preview-refresh-bar)
   (advice-add 'completion-preview-next-candidate :around
-              #'completion-preview-next-candidate-guard-a)
-  ;; M+number completes with the Nth candidate of the visible page.
-  (map! :map completion-preview-active-mode-map
-        "M-1" (cmd! () (completion-preview-insert-indexed 1))
-        "M-2" (cmd! () (completion-preview-insert-indexed 2))
-        "M-3" (cmd! () (completion-preview-insert-indexed 3))
-        "M-4" (cmd! () (completion-preview-insert-indexed 4))
-        "M-5" (cmd! () (completion-preview-insert-indexed 5))))
+              #'completion-preview-next-candidate-guard-a))
 
 ;;; * orderless
 

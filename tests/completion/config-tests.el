@@ -76,6 +76,22 @@
               (expect (length (window-list nil 'no)) :to-equal 3))
           (kill-buffer buffer))))))
 
+(describe "hintsight wiring"
+  :var* ((forms (completion-config-tests--top-level-forms))
+         (block (cl-find-if (lambda (f)
+                              (and (eq (car-safe f) 'use-package)
+                                   (eq (cadr f) 'hintsight)))
+                            forms)))
+
+  (it "turns hintsight-mode on once completion-preview loads"
+    (expect (plist-get (cddr block) :after) :to-be 'completion-preview)
+    (expect (use-package-body-forms (cddr block) :config) :to-contain '(hintsight-mode)))
+
+  (it "leaves the bar to the package: no bar advice or M-digit keys here"
+    (let ((symbols (flatten-tree forms)))
+      (expect (memq 'completion-preview-refresh-bar symbols) :to-be nil)
+      (expect (memq 'completion-preview-insert-indexed symbols) :to-be nil))))
+
 (describe "yasnippet-capf search distance"
   ;; completion-preview calls the capf on every keystroke; unbounded, its
   ;; symbol lookup scans from point-min, so deep in a big file typing lags.
