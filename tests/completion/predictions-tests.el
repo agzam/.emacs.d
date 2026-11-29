@@ -190,8 +190,9 @@
         (expect (rank-completions (list "alphas" "alphanumeric" "alphabet" "alpha"))
                 :to-equal '("alphanumeric" "alphabet" "alpha" "alphas"))))))
 
-(defun predictions-tests--complete (text words)
+(defun predictions-tests--complete (text words &optional then)
   "Call `dabbrev-dict-capf' at the end of TEXT, dabbrev finding WORDS.
+Return its result, or what THEN returns when called with it in the buffer.
 cape is not in the test ELPA, so its dabbrev capf is a stub."
   (with-temp-buffer
     (text-mode)
@@ -200,13 +201,17 @@ cape is not in the test ELPA, so its dabbrev capf is a stub."
                (lambda ()
                  (list (save-excursion (skip-syntax-backward "w_") (point))
                        (point) words :exclusive 'no))))
-      (dabbrev-dict-capf))))
+      (funcall (or then #'identity) (dabbrev-dict-capf)))))
+
+(defun predictions-tests--candidates (result)
+  "The candidates of capf RESULT, in its table's order."
+  (all-completions "" (nth 2 result)))
 
 (describe "dabbrev-dict-capf"
   (it "offers buffer words nearest first, then dictionary words not among them"
     (predictions-tests--with-words '("alpine" "alpha1" "alpaca")
-      (expect (nth 2 (predictions-tests--complete "alpha22 alpha1\nalp"
-                                                  '("alpha22" "alpha1")))
+      (expect (predictions-tests--candidates
+               (predictions-tests--complete "alpha22 alpha1\nalp" '("alpha22" "alpha1")))
               :to-equal '("alpha1" "alpha22" "alpine" "alpaca"))))
 
   (it "names the source of each candidate for the picker"
@@ -218,14 +223,28 @@ cape is not in the test ELPA, so its dabbrev capf is a stub."
 
   (it "adds no dictionary word to a symbol that is not a plain word"
     (predictions-tests--with-words '("foo-bar-baz")
-      (expect (nth 2 (predictions-tests--complete "foo-bar\nfoo-ba" '("foo-bar")))
+      (expect (predictions-tests--candidates
+               (predictions-tests--complete "foo-bar\nfoo-ba" '("foo-bar")))
               :to-equal '("foo-bar"))))
 
-  (it "ranks by the accepted history in the preview"
+  (it "declares the accepted-history sort in its table's metadata"
     (predictions-tests--with-words '("alpine")
-      (let ((result (predictions-tests--complete "alp" nil)))
-        (expect (nth 2 result) :to-equal '("alpine"))
-        (expect (plist-get (nthcdr 3 result) :cycle-sort-function)
-                :to-be 'sort-by-accepted)))))
+      (let ((metadata (cdr (completion-metadata
+                            "" (nth 2 (predictions-tests--complete "alp" nil)) nil))))
+        (expect (alist-get 'cycle-sort-function metadata) :to-be 'sort-by-accepted)
+        (expect (alist-get 'category metadata) :to-be 'dabbrev-dict))))
+
+  (it "keeps the frequency order where the preview reads no capf properties"
+    ;; Emacs 30.1's preview binds no `completion-extra-properties' for a capf
+    (predictions-tests--with-words '("alpine" "alphabet" "alpaca")
+      (let ((completion-preview-sort-function #'minibuffer--sort-by-length-alpha))
+        (expect (predictions-tests--complete
+                 "alp" nil
+                 (lambda (result)
+                   (pcase-let* ((`(,beg ,end ,table . ,_) result)
+                                (`(,_ ,common ,suffixes)
+                                 (completion-preview--try-table table beg end nil)))
+                     (mapcar (lambda (suffix) (concat common suffix)) suffixes))))
+                :to-equal '("alpine" "alphabet" "alpaca"))))))
 
 ;;; predictions-tests.el ends here

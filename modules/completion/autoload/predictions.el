@@ -218,10 +218,16 @@ Buffer words come nearest first; dictionary words only follow a plain word."
                          (dolist (word buffer-words set) (puthash word t set))))
             (dict-words (and (string-match-p "\\`[[:alpha:]]+\\'" prefix)
                              (seq-remove (lambda (word) (gethash word in-buffer))
-                                         (frequent-words prefix)))))
-       `(,beg ,end ,(append buffer-words dict-words)
+                                         (frequent-words prefix))))
+            (cands (append buffer-words dict-words)))
+       ;; Emacs 30's preview reads the sort from table metadata, never the plist.
+       `(,beg ,end
+         ,(lambda (string pred action)
+            (if (eq action 'metadata)
+                '(metadata (category . dabbrev-dict)
+                           (cycle-sort-function . sort-by-accepted))
+              (complete-with-action action cands string pred)))
          :exclusive no
          :category dabbrev-dict
          :annotation-function
-         ,(lambda (cand) (if (gethash cand in-buffer) " Dabbrev" " Dict"))
-         :cycle-sort-function sort-by-accepted)))))
+         ,(lambda (cand) (if (gethash cand in-buffer) " Dabbrev" " Dict")))))))
