@@ -59,7 +59,7 @@
 
 ;; Popup-less candidate list: a bar over the screen row next to point, and
 ;; M-1..M-5 insert the Nth candidate of its page.  In text buffers a local
-;; model also guesses the next words at word starts; M-f takes one.
+;; model also guesses the next word at word starts.
 (use-package hintsight
   :ensure (hintsight :host github :repo "agzam/hintsight.el")
   :after completion-preview

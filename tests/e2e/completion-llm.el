@@ -3,7 +3,7 @@
 ;; buttercup (the name stays clear of *-tests.el so discovery skips it).
 ;;
 ;; A .txt file gets the mode from text-mode-hook; a stub stands in for the
-;; model, so a space typed in insert state shows its answer and M-f takes a word.
+;; model, so a space typed in insert state shows one word and TAB takes it.
 
 (require 'cl-lib)
 
@@ -17,7 +17,7 @@
     (substring-no-properties (overlay-get overlay 'after-string))))
 
 (defun completion-llm-e2e ()
-  "A space in a text buffer shows the model's guess, and M-f takes one word."
+  "A space in a text buffer shows the model's next word, and TAB takes it."
   (let* ((buf (find-file-noselect (expand-file-name "llm.txt" e2e-work-dir)))
          (log (expand-file-name "hintsight-llm.log" e2e-work-dir))
          (asked '())
@@ -52,28 +52,28 @@
                                 (setq shown (completion-llm-e2e--after-string))))))
                   (add-hook 'post-command-hook note 95 t)
                   (unwind-protect
-                      (execute-kbd-macro (kbd "A SPC M-f x"))
+                      (execute-kbd-macro (kbd "A SPC <tab>"))
                     (with-current-buffer buf
                       (remove-hook 'post-command-hook note t))))
                 (record "a space typed in insert state asks with the text before it"
                         (equal (car (last asked)) "The quick brown")
                         (reverse asked))
-                (record "the preview shows the answer after the space"
-                        (equal shown "jumps over")
+                (record "the preview shows the first word of the answer after the space"
+                        (equal shown "jumps")
                         shown)
-                (record "M-f takes one word of the shown suggestion"
-                        (string-prefix-p "The quick brown jumps" (buffer-string))
+                (record "TAB takes the shown word and nothing after it"
+                        (equal (buffer-string) "The quick brown jumps")
                         (buffer-string))
                 (let ((line (and (file-exists-p log)
                                  (with-temp-buffer
                                    (insert-file-contents log)
                                    (read (current-buffer))))))
-                  (record "the log holds the suggestion and what M-f took from it"
+                  (record "the log holds the suggestion and what TAB took from it"
                           (and (eq (plist-get line :source) 'hintsight-llm)
-                               (equal (plist-get line :text) "jumps over")
+                               (equal (plist-get line :text) "jumps")
                                (equal (plist-get line :taken) "jumps")
                                (equal (plist-get line :commands)
-                                      '(completion-preview-insert-word)))
+                                      '(completion-preview-insert)))
                           line)))
             (error (record "flow signalled" nil err)))
         (when (buffer-live-p buf)
