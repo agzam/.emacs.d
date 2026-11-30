@@ -388,7 +388,8 @@ GraphQL `errors' alist, which otherwise dies with `listp, http'."
 (add-hook! (org-mode markdown-mode) #'bug-reference-mode)
 
 (after! diff-mode
-  (setopt diff-add-log-use-relative-names t))
+  (setopt diff-add-log-use-relative-names t)
+  (add-hook! diff-mode #'visual-line-mode))
 
 (after! smerge-mode
   (map! :map smerge-mode-map :n "gm" #'smerge-transient))
