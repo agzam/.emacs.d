@@ -53,6 +53,36 @@
     (with-temp-buffer
       (expect (vulpea-journal--detect-buffer-type) :to-be nil))))
 
+(describe "journal-tag"
+  (it "names the tag of each journal's notes"
+    (expect (journal-tag 'work) :to-equal "work-notes")
+    (expect (journal-tag 'personal) :to-equal "personal-notes")))
+
+(describe "journal-context-type"
+  (it "prefers the buffer's own type"
+    (let ((vulpea-journal--type 'work))
+      (with-temp-buffer
+        (setq-local vulpea-journal--buffer-type 'personal)
+        (expect (journal-context-type) :to-be 'personal))))
+  (it "detects the type of a journal buffer"
+    (let ((vulpea-journal--type 'personal))
+      (with-temp-buffer
+        (cl-letf (((symbol-function 'vulpea-journal--detect-buffer-type)
+                   (lambda () 'work)))
+          (expect (journal-context-type) :to-be 'work)))))
+  (it "takes the type of the sidebar's note"
+    (defvar vulpea-ui--current-note)
+    (let ((vulpea-journal--type 'work)
+          (vulpea-ui--current-note 'note))
+      (with-temp-buffer
+        (cl-letf (((symbol-function 'vulpea-journal--type-from-note)
+                   (lambda (note) (and (eq note 'note) 'personal))))
+          (expect (journal-context-type) :to-be 'personal)))))
+  (it "falls back to the active type"
+    (let ((vulpea-journal--type 'personal))
+      (with-temp-buffer
+        (expect (journal-context-type) :to-be 'personal)))))
+
 (describe "open-journal-date"
   (it "reads the date while the TYPE journal tag is in effect"
     (let (tags opened)

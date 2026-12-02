@@ -338,13 +338,13 @@
                    "l" #'cider-clear-repl-buffers
                    "k" #'cider-hide-repl-buffers
                    "K" #'kill-cider-buffers))
-         :map cider-repl-history-mode-map
-         :i [return]  #'cider-repl-history-insert-and-quit
-         :i "q"  #'cider-repl-history-quit
-         :i "l"  #'cider-repl-history-occur
-         :i "s"  #'cider-repl-history-search-forward
-         :i "r"  #'cider-repl-history-search-backward
-         :i "U"  #'cider-repl-history-undo-other-window)))
+         :map cider-history-mode-map
+         :i [return]  #'cider-history-insert-and-quit
+         :i "q"  #'cider-history-quit
+         :i "l"  #'cider-history-occur
+         :i "s"  #'cider-history-search-forward
+         :i "r"  #'cider-history-search-backward
+         :i "U"  #'cider-history-undo-other-window)))
 
 ;; paredit arrives as clj-refactor's dependency from paredit.org, a host that
 ;; drops off DNS; emacsmirror tracks the exact same history on a reliable one.
@@ -359,7 +359,7 @@
   (map! :map (clojure-mode-map
               clojure-ts-mode-map)
         :localleader
-        :desc "refactor" "R" #'hydra-cljr-help-menu/body))
+        :desc "refactor" "R" #'clj-refactor-menu))
 
 (use-package clojars
   :after clojure-mode)

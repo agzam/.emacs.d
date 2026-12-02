@@ -180,9 +180,11 @@ If on a:
                  (cl-find-if (lambda (o) (overlay-get o 'org-image-overlay))
                              overlays)))
            (org--toggle-inline-images-in-subtree beg end)
+           (require 'org-latex-preview)
            (if (or image-overlays latex-overlays)
-               (org-clear-latex-preview beg end)
-             (org--latex-preview-region beg end))))
+               (org-latex-preview-clear-overlays beg end)
+             (org-latex-preview--preview-region
+              org-latex-preview-process-default beg end))))
 
         (`clock (org-clock-update-time-maybe))
 

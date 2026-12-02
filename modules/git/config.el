@@ -195,7 +195,7 @@
   ;; All forge list modes are derived from `forge-topic-list-mode'
   (map! :map forge-topic-list-mode-map :n "q" #'kill-current-buffer)
   (map! :map forge-topic-mode-map
-        "0" #'evil-digit-argument-or-evil-beginning-of-line
+        "0" #'evil-beginning-of-line
         "$" #'evil-end-of-line
         "v" #'evil-visual-char
         "l" #'evil-forward-char

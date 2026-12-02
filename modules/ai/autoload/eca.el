@@ -859,7 +859,8 @@ Moving the selection shows that buffer in the window the prompt came from."
   "Pick one of the eca-ghostel buffers this chat started and show it.
 The picked buffer stays in the window that previewed it."
   (interactive)
-  (if-let* ((runs (eca-chat-ghostel--runs (current-buffer))))
+  (if-let* (((fboundp 'eca-ghostel-visit))
+            (runs (eca-chat-ghostel--runs (current-buffer))))
       (let ((name (eca-chat-ghostel--read runs)))
         (let ((display-buffer-overriding-action '(display-buffer-same-window)))
           (eca-ghostel-visit name)))

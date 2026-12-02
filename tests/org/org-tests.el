@@ -1,7 +1,7 @@
 ;;; tests/org/org-tests.el --- org/autoload/org.el specs -*- lexical-binding: t; -*-
 ;; Runs against BUILT-IN org (test-elpa carries only buttercup); the module
 ;; targets the elpaca-menu org build, but these helpers stick to stable API.
-;; Smoke-only siblings: org-dwim-at-point,
+;; Smoke-only siblings: org-dwim-at-point past its heading branch,
 ;; org-cycle-only-current-subtree-h and the fold-level pair (window-bound).
 
 (require 'test-helper
@@ -116,6 +116,37 @@ Point starts at the position of the ^ marker (removed), else point-min."
     (expect (fboundp 'org-toggle-fold) :to-be-truthy)
     (expect (indirect-function 'org-close-fold)
             :to-equal (indirect-function 'outline-hide-subtree))))
+
+(defun org-tests--subtree-end ()
+  "End of the subtree of the first heading."
+  (save-excursion (goto-char (point-min)) (org-end-of-subtree) (point)))
+
+(describe "org-dwim-at-point on a heading"
+  ;; previews live in org-latex-preview.el, without the old
+  ;; org--latex-preview-region; the built-in org here has no such file
+  (it "previews the LaTeX of a subtree that shows none"
+    (defvar org-latex-preview-process-default)
+    (let ((org-latex-preview-process-default 'dvisvgm) previewed)
+      (with-fake-feature 'org-latex-preview
+        (cl-letf (((symbol-function 'org-latex-preview--preview-region)
+                   (lambda (&rest args) (setq previewed args)))
+                  ((symbol-function 'org-latex-preview-clear-overlays) #'ignore)
+                  ((symbol-function 'org--toggle-inline-images-in-subtree) #'ignore))
+          (with-org-buffer "* Hea^ding\nSee $x^2$.\n* Next\n"
+            (org-dwim-at-point)
+            (expect previewed :to-equal (list 'dvisvgm 1 (org-tests--subtree-end))))))))
+
+  (it "clears the LaTeX previews of a subtree that shows some"
+    (let (cleared)
+      (with-fake-feature 'org-latex-preview
+        (cl-letf (((symbol-function 'org-latex-preview--preview-region) #'ignore)
+                  ((symbol-function 'org-latex-preview-clear-overlays)
+                   (lambda (&rest args) (setq cleared args)))
+                  ((symbol-function 'org--toggle-inline-images-in-subtree) #'ignore))
+          (with-org-buffer "* Hea^ding\nSee $x^2$.\n"
+            (overlay-put (make-overlay 15 20) 'org-overlay-type 'org-latex-overlay)
+            (org-dwim-at-point)
+            (expect cleared :to-equal (list 1 (org-tests--subtree-end)))))))))
 
 (describe "org-clear-babel-results-h"
   (it "removes the RESULTS block under the src block at point"

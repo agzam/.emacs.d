@@ -135,6 +135,51 @@ neither `use-package' nor general (behind `map!') exists."
                 :to-equal '(cmd! (open-journal-date 'personal)))))))
 
 
+(defun org-config-tests--find (tree head name)
+  "The first (HEAD NAME ...) form anywhere in TREE."
+  (cond ((and (consp tree) (eq (car tree) head) (eq (car-safe (cdr tree)) name)) tree)
+        ((consp tree) (or (org-config-tests--find (car tree) head name)
+                          (org-config-tests--find (cdr tree) head name)))))
+
+(defun org-config-tests--define-advice (name)
+  "Define the advice NAME of the org module config, without adding it anywhere."
+  (cl-letf (((symbol-function 'advice-add) #'ignore))
+    (eval (org-config-tests--find (org-config-tests--forms "modules/org/config.el")
+                                  'defadvice! name)
+          t)))
+
+(describe "evil-ex-store-pattern-a"
+  ;; consult-line takes 0 to 2 arguments, and the config calls it with 0 and 1
+  (it "takes every argument count consult-line takes"
+    (org-config-tests--define-advice 'evil-ex-store-pattern-a)
+    (defvar consult--line-history)
+    (defvar evil-ex-search-pattern)
+    (let ((consult--line-history '("needle"))
+          (evil-ex-search-pattern nil))
+      (dolist (args '(() ("needle") ("needle" t)))
+        (setq evil-ex-search-pattern nil)
+        (apply #'evil-ex-store-pattern-a args)
+        (expect evil-ex-search-pattern :to-equal '("needle" t t))))))
+
+;; vulpea-journal's defcustom: the advice's let binds it dynamically only
+;; when it is special before the advice is evaluated
+(defvar vulpea-journal-tag "journal")
+
+(describe "vulpea-journal-tag-from-context-a"
+  ;; vulpea-journal reads a single tag, and this config keeps two journals
+  (it "hands the wrapped function the tag of the context's journal"
+    (load-module-file "modules/org/autoload/journal.el")
+    (org-config-tests--define-advice 'vulpea-journal-tag-from-context-a)
+    (let ((vulpea-journal-tag "journal")
+          (vulpea-journal--type 'work)
+          (tag (lambda () vulpea-journal-tag)))
+      (with-temp-buffer
+        (setq-local vulpea-journal--buffer-type 'personal)
+        (expect (vulpea-journal-tag-from-context-a tag) :to-equal "personal-notes"))
+      (with-temp-buffer
+        (expect (vulpea-journal-tag-from-context-a tag) :to-equal "work-notes"))
+      (expect vulpea-journal-tag :to-equal "journal"))))
+
 (describe "org-pomodoro recipe"
   ;; past the pin a bad upstream merge leaves the file unreadable, and the
   ;; failed require inside org's after-load hooks unprovides gptel with it

@@ -83,6 +83,14 @@
               (expect (length (window-list nil 'no)) :to-equal 3))
           (kill-buffer buffer))))))
 
+(describe "vertico and *Completions*"
+  ;; since Emacs 31 tmm asks for eager display, which pops *Completions* over
+  ;; vertico; the Emacs 30 hook for it, `tmm-add-prompt', is gone
+  (it "turns eager *Completions* display off"
+    (let ((settings (completion-config-tests--settings 'vertico)))
+      (expect (plist-member settings 'completion-eager-display) :to-be-truthy)
+      (expect (plist-get settings 'completion-eager-display) :to-be nil))))
+
 (describe "hintsight wiring"
   :var* ((forms (completion-config-tests--top-level-forms))
          (block (cl-find-if (lambda (f)

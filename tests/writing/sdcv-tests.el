@@ -43,19 +43,23 @@
       (expect (region-or-word-at-point-str) :to-equal "hello")))
 
   (it "prefers the active region"
-    (with-temp-buffer
-      (insert "hello world")
-      (push-mark 1 t t)
-      (goto-char 8)
-      (expect (region-or-word-at-point-str) :to-equal "hello w"))))
+    ;; batch Emacs starts with the mode off, and without it no region is active
+    (let ((transient-mark-mode t))
+      (with-temp-buffer
+        (insert "hello world")
+        (push-mark 1 t t)
+        (goto-char 8)
+        (expect (region-or-word-at-point-str) :to-equal "hello w")))))
 
 (describe "sdcv-search-at-point"
-  (it "searches the word at point with focus"
+  ;; emacsmirror/sdcv never had `sdcv-search'; `sdcv-search-pointer' shows the
+  ;; full entry and selects its window once sdcv answers
+  (it "looks up the word at point in full"
     (let (args)
-      (cl-letf (((symbol-function 'sdcv-search)
+      (cl-letf (((symbol-function 'sdcv-search-pointer)
                  (lambda (&rest a) (setq args a))))
         (with-temp-buffer
           (insert "lexeme")
           (goto-char 3)
           (sdcv-search-at-point))
-        (expect args :to-equal '("lexeme" nil nil t))))))
+        (expect args :to-equal '("lexeme"))))))

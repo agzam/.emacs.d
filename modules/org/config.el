@@ -326,7 +326,7 @@
 ;; consult search commands won't reveal the org fold context
 ;; see: minad/consult#563
 (after! consult
-  (defadvice! evil-ex-store-pattern-a (_ _)
+  (defadvice! evil-ex-store-pattern-a (&rest _)
     "Remember the search pattern after consult-line."
     :after #'consult-line
     (setopt evil-ex-search-pattern
@@ -431,18 +431,13 @@
                 (type (vulpea-journal--type-from-note note)))
       (setq vulpea-journal--type type)))
 
-  ;; vulpea-journal--get-tag resolves the template to find the journal
-  ;; tag, but it runs in sidebar context where the type is unknown.
-  ;; Derive from the sidebar's current note instead.
-  (defadvice! vulpea-journal-get-tag-context-a (orig-fn)
-    :around #'vulpea-journal--get-tag
-    (let* ((vulpea-journal--type
-            (or vulpea-journal--buffer-type
-                (vulpea-journal--detect-buffer-type)
-                (when (boundp 'vulpea-ui--current-note)
-                  (vulpea-journal--type-from-note vulpea-ui--current-note))
-                vulpea-journal--type)))
-      (funcall orig-fn)))
+  ;; vulpea-journal reads a single `vulpea-journal-tag'; this config keeps a
+  ;; work and a personal journal, so the tag follows the context's type
+  (defadvice! vulpea-journal-tag-from-context-a (fn &rest args)
+    :around #'vulpea-journal-note-p
+    :around #'vulpea-journal-all-dates
+    (let ((vulpea-journal-tag (journal-tag (journal-context-type))))
+      (apply fn args)))
 
   ;; Show journal widgets for both work and personal notes.
   ;; The default predicate only matches one tag at a time.

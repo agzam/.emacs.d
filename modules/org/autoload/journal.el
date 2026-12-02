@@ -10,6 +10,7 @@ Set by journal commands, read by the dynamic template function.")
   "Buffer-local journal type, set when visiting a journal note.
 Takes precedence over `vulpea-journal--type' in the template function.")
 
+;;;###autoload
 (defun vulpea-journal--detect-buffer-type ()
   "Detect journal type from current buffer's filetags.
 Returns `work', `personal', or nil if not a journal buffer."
@@ -23,6 +24,7 @@ Returns `work', `personal', or nil if not a journal buffer."
        ((and tags (string-match-p "work-notes" tags)) 'work)
        ((and tags (string-match-p "personal-notes" tags)) 'personal)))))
 
+;;;###autoload
 (defun vulpea-journal--type-from-note (note)
   "Derive journal type from NOTE's tags.
 Returns `work', `personal', or nil."
@@ -32,6 +34,7 @@ Returns `work', `personal', or nil."
        ((member "work-notes" tags) 'work)
        ((member "personal-notes" tags) 'personal)))))
 
+;;;###autoload
 (defun journal-template (_date)
   "Dynamic template function for `vulpea-journal-default-template'.
 Dispatches to work or personal config based on the active journal type."
@@ -50,6 +53,21 @@ Dispatches to work or personal config based on the active journal type."
            :entry-level 1
            :entry-title "%Y-%m-%d %A"
            :head "#+startup: show2levels"))))
+
+;;;###autoload
+(defun journal-tag (type)
+  "Tag of the notes in the TYPE journal."
+  (let ((vulpea-journal--buffer-type type))
+    (car (plist-get (journal-template nil) :tags))))
+
+;;;###autoload
+(defun journal-context-type ()
+  "Journal type of the current buffer or sidebar note, else the active type."
+  (or vulpea-journal--buffer-type
+      (vulpea-journal--detect-buffer-type)
+      (and (boundp 'vulpea-ui--current-note)
+           (vulpea-journal--type-from-note vulpea-ui--current-note))
+      vulpea-journal--type))
 
 ;;;###autoload
 (defun open-journal (type &optional date)
@@ -78,6 +96,6 @@ Like `vulpea-journal-date', the calendar marks the TYPE journal entries."
   ;; it has to load before the let binds its tag
   (require 'vulpea)
   (let* ((vulpea-journal--buffer-type type)
-         (vulpea-journal-tag (car (plist-get (journal-template nil) :tags))))
+         (vulpea-journal-tag (journal-tag type)))
     (open-journal type (vulpea-journal--read-date
                         (format "Journal date (%s): " type)))))

@@ -935,7 +935,17 @@ and `display-buffer-overriding-action'."
   (it "says so before eca-ghostel has loaded"
     (expect (fboundp 'eca-ghostel-list) :to-be nil)
     (with-temp-buffer
-      (expect (eca-chat-ghostel-buffers) :to-throw 'user-error))))
+      (expect (eca-chat-ghostel-buffers) :to-throw 'user-error)))
+
+  ;; the list and the visit come from one file, but a version may lack one
+  (it "says so when eca-ghostel lists runs it offers no way to visit"
+    (with-temp-buffer
+      (spy-on 'eca-ghostel-list :and-return-value
+              (list (eca-tests--run "*eca-ghostel: a*" (buffer-name))))
+      (spy-on 'consult--read)
+      (cl-letf (((symbol-function 'eca-ghostel-visit) nil))
+        (expect (eca-chat-ghostel-buffers) :to-throw 'user-error))
+      (expect 'consult--read :not :to-have-been-called))))
 
 (describe "eca-chat-ghostel--annotations"
   (it "starts every status and every start time in the same column"

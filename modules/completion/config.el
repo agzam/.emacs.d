@@ -180,8 +180,9 @@
 
   (add-hook 'minibuffer-setup-hook #'vertico-repeat-save)
 
-  ;; These commands are problematic and automatically show the *Completions* buffer
-  (advice-add #'tmm-add-prompt :after #'minibuffer-hide-completions)
+  ;; vertico already lists the candidates; a table asking for eager display
+  ;; (tmm, since Emacs 31) would pop *Completions* over it
+  (setopt completion-eager-display nil)
   (defadvice! vertico--suppress-completion-help-a (fn &rest args)
     :around #'ffap-menu-ask
     (letf! ((#'minibuffer-completion-help #'ignore))
@@ -265,14 +266,7 @@
   (add-hook! 'delete-frame-functions
     (defun restore-vertico-posframe-after-term-h (_frame)
       (when (bound-and-true-p vertico-posframe-restore-after-term-p)
-        (vertico-posframe-mode +1))))
-
-  ;; fixing "Doesn't properly respond to C-n"
-  ;; https://github.com/tumashu/vertico-posframe/issues/11
-  (defadvice! vertico-posframe--display-no-evil (fn lines)
-    :around #'vertico-posframe--display
-    (funcall-interactively fn lines)
-    (evil-local-mode -1)))
+        (vertico-posframe-mode +1)))))
 
 (use-package vertico-repeat
   :ensure nil
@@ -326,8 +320,7 @@
     [remap switch-to-buffer]              #'consult-buffer
     [remap switch-to-buffer-other-window] #'consult-buffer-other-window
     [remap switch-to-buffer-other-frame]  #'consult-buffer-other-frame
-    [remap yank-pop]                      #'consult-yank-pop
-    [remap persp-switch-to-buffer]        #'vertico-switch-workspace-buffer)
+    [remap yank-pop]                      #'consult-yank-pop)
   :config
   (consult-customize
    consult-ripgrep consult-git-grep consult-grep

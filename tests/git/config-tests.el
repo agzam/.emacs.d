@@ -39,6 +39,15 @@
       (expect package :not :to-be nil)
       (expect declaration :to-be-less-than package))))
 
+(describe "forge topic keys"
+  ;; evil dropped evil-digit-argument-or-evil-beginning-of-line; its motion
+  ;; state binds 0 to evil-beginning-of-line
+  (it "moves to the line start on 0, as evil's motion state does"
+    (let ((pairs (seq-mapcat #'map-form-key-pairs
+                             (map-form-groups (git-config-tests--top-level-forms)
+                                              'forge-topic-mode-map))))
+      (expect (cdr (assoc "0" pairs)) :to-equal '(function evil-beginning-of-line)))))
+
 (describe "embark browse keys"
   ;; both packages browse on a bare "b"; the config's convention is "b b"
   ;; for the Emacs view and "b o" for the external browser

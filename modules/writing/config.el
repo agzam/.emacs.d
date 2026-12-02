@@ -59,7 +59,7 @@
 (use-package sdcv
   :ensure (sdcv :host github :repo "emacsmirror/sdcv")
   :defer t
-  :commands (sdcv-search-pointer sdcv-search)
+  :commands (sdcv-search-pointer)
   :hook (sdcv-mode . visual-line-mode)
   :config
   (map! :map sdcv-mode-map
