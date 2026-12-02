@@ -175,6 +175,45 @@
     (expect calls :to-contain
             '(play-url "https://www.youtube.com/watch?v=q"))))
 
+(describe "mpv-play-next-without-stopping-a"
+  :var (dir)
+  (before-all (require 'mpv))
+  (before-each
+    (setq dir (make-temp-file "mpv-folder" t))
+    (spy-on 'message)
+    (spy-on 'mpv-start)
+    (spy-on 'mpv-run-command))
+  (after-each (delete-directory dir t))
+
+  (it "starts mpv when none runs"
+    (spy-on 'mpv-live-p :and-return-value nil)
+    (mpv-play dir)
+    (expect 'mpv-start :to-have-been-called-with dir)
+    (expect 'mpv-run-command :not :to-have-been-called))
+
+  (it "replaces the playlist with a folder"
+    (spy-on 'mpv-live-p :and-return-value t)
+    (mpv-play dir)
+    (expect (spy-calls-all-args 'mpv-run-command)
+            :to-equal `(("loadfile" ,dir "replace")))
+    (expect 'mpv-start :not :to-have-been-called))
+
+  (it "plays a file at once and keeps the rest of the playlist"
+    (spy-on 'mpv-live-p :and-return-value t)
+    (let ((file (expand-file-name "clip.mkv" dir)))
+      (write-region "" nil file)
+      (mpv-play file)
+      ;; append plus playlist-next played the old playlist's next entry
+      (expect (spy-calls-all-args 'mpv-run-command)
+              :to-equal `(("loadfile" ,file "insert-next") ("playlist-next")))))
+
+  (it "plays a url the same way"
+    (spy-on 'mpv-live-p :and-return-value t)
+    (mpv-play-url "https://youtu.be/x")
+    (expect (spy-calls-all-args 'mpv-run-command)
+            :to-equal '(("loadfile" "https://youtu.be/x" "insert-next")
+                        ("playlist-next")))))
+
 (describe "mpv-report-load-failure"
   :var (saved-event saved-exit)
   (before-all (require 'mpv))

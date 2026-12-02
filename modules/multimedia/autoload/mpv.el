@@ -88,15 +88,18 @@ connection is new."
       t)))
 
 (defadvice! mpv-play-next-without-stopping-a (orig-fn arg)
-  ;; don't quit mpv, just to play a file/url
-  ;; send it into a queue and switch to it immediately
+  "Play ARG in the running mpv instead of restarting it.
+A directory replaces the playlist; a file or URL plays at once and
+keeps the rest of the playlist."
   :around #'mpv-play
   :around #'mpv-play-url
-  (if (mpv-live-p)
-      (progn
-       (mpv--enqueue `(loadfile ,arg append) #'ignore)
-       (mpv-run-command "playlist-next"))
-    (funcall orig-fn arg)))
+  (cond
+   ((not (mpv-live-p)) (funcall orig-fn arg))
+   ((file-directory-p arg) (mpv-run-command "loadfile" arg "replace"))
+   (t
+    ;; appended, it would wait behind the rest of the playlist
+    (mpv-run-command "loadfile" arg "insert-next")
+    (mpv-run-command "playlist-next"))))
 
 (defadvice! message-when-mpv-starts-a (orig-fn &rest args)
   :around #'mpv-play

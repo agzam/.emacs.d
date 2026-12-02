@@ -137,7 +137,9 @@ mpv quits; a browser tab already showing the video plays it."
    (lambda (_)
      (transient-bypass-keys
       'media-transient
-      '(("M-x")
+      '(("M-x") 
+        ("C-l" t recenter-top-bottom)
+        ("u" t dired-unmark)
         ("d" t dired-flag-file-deletion)
         ("j" t evil-next-visual-line)
         ("k" t evil-previous-visual-line))))]
