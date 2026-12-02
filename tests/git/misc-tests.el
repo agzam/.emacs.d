@@ -91,19 +91,109 @@
     (defvar magit-display-buffer-function)
     (let (demand set-up)
       (with-fake-feature 'forge
-        (with-fake-feature 'deferred
-          (cl-letf (((symbol-function 'forge-get-repository)
-                     (lambda (_url _remote d) (setq demand d) 'repo))
-                    ((symbol-function 'forge-get-topic)
-                     (lambda (_repo num) (list 'topic num)))
-                    ((symbol-function 'magit-toplevel) #'ignore)
-                    ((symbol-function 'forge-topic-setup-buffer)
-                     (lambda (topic) (setq set-up topic)))
-                    (magit-display-buffer-function #'ignore))
-            (forge-visit-topic-via-url
-             "https://github.com/stitchdata/orchestrator/pull/436"))))
+        (cl-letf (((symbol-function 'forge-get-repository)
+                   (lambda (_url _remote d) (setq demand d) 'repo))
+                  ((symbol-function 'forge-get-topic)
+                   (lambda (_repo num) (list 'topic num)))
+                  ((symbol-function 'magit-toplevel) #'ignore)
+                  ((symbol-function 'forge-topic-setup-buffer)
+                   (lambda (topic) (setq set-up topic)))
+                  (magit-display-buffer-function #'ignore))
+          (forge-visit-topic-via-url
+           "https://github.com/stitchdata/orchestrator/pull/436")))
       (expect demand :to-equal :insert!)
+      (expect set-up :to-equal '(topic 436))))
+
+  (it "fetches a topic the forge db does not have yet"
+    (defvar magit-display-buffer-function)
+    (let (fetched set-up)
+      (with-fake-feature 'forge
+        (cl-letf (((symbol-function 'forge-get-repository)
+                   (lambda (&rest _) 'repo))
+                  ((symbol-function 'forge-get-topic) #'ignore)
+                  ((symbol-function 'fetch-github-topic)
+                   (lambda (&rest args) (setq fetched args) '(topic 436)))
+                  ((symbol-function 'magit-toplevel) #'ignore)
+                  ((symbol-function 'forge-topic-setup-buffer)
+                   (lambda (topic) (setq set-up topic)))
+                  (magit-display-buffer-function #'ignore))
+          (forge-visit-topic-via-url
+           "https://github.com/stitchdata/orchestrator/pull/436")))
+      (expect fetched :to-equal '(repo "stitchdata" "orchestrator" 436))
       (expect set-up :to-equal '(topic 436)))))
+
+(defun misc-tests--ghub-answer (answer)
+  "Stand-in for `ghub-fetch-issue' or `ghub-fetch-pullreq' replying ANSWER.
+ANSWER is (:data DATA) for the callback or (:error ERR) for the
+errorback; a timer delivers it, as ghub's process filter would."
+  (lambda (_owner _name _number callback &optional _until &rest keys)
+    (run-at-time 0 nil
+                 (lambda ()
+                   (pcase answer
+                     (`(:data ,data) (funcall callback data))
+                     (`(:error ,err)
+                      (funcall (plist-get keys :errorback) err nil nil nil)))))))
+
+(defmacro misc-tests--with-ghub (issue pullreq &rest body)
+  "Run BODY with ghub answering ISSUE and PULLREQ, forge stubbed.
+BODY sees `updates', the forge update calls made, newest first."
+  (declare (indent 2))
+  `(let ((updates nil))
+     (cl-letf (((symbol-function 'ghub-fetch-issue) (misc-tests--ghub-answer ,issue))
+               ((symbol-function 'ghub-fetch-pullreq) (misc-tests--ghub-answer ,pullreq))
+               ((symbol-function 'forge--update-issue)
+                (lambda (&rest args) (push (cons 'issue args) updates)))
+               ((symbol-function 'forge--update-pullreq)
+                (lambda (&rest args) (push (cons 'pullreq args) updates)))
+               ((symbol-function 'forge-get-topic)
+                (lambda (_repo number) (list 'topic number))))
+       ,@body)))
+
+(describe "fetch-github-topic"
+  ;; forge's update methods take exactly (REPO DATA); a third argument
+  ;; failed inside ghub's process filter and left the command hanging
+  (it "stores an issue with the two arguments forge's update takes"
+    (misc-tests--with-ghub '(:data ((number . 7))) '(:error nil)
+      (expect (fetch-github-topic 'repo "agzam" "foo" 7) :to-equal '(topic 7))
+      (expect updates :to-equal '((issue repo ((number . 7)))))))
+
+  (it "falls back to the pull request when GitHub has no such issue"
+    (misc-tests--with-ghub
+        '(:error (errors ((message . "Could not resolve to an Issue with the number of 7."))))
+        '(:data ((number . 7)))
+      (expect (fetch-github-topic 'repo "agzam" "foo" 7) :to-equal '(topic 7))
+      (expect updates :to-equal '((pullreq repo ((number . 7)))))))
+
+  (it "gives GitHub's reason when neither exists"
+    (misc-tests--with-ghub
+        '(:error (errors ((message . "Could not resolve to an Issue with the number of 7."))))
+        '(:error (errors ((message . "Could not resolve to a PullRequest with the number of 7."))))
+      (expect (fetch-github-topic 'repo "agzam" "foo" 7)
+              :to-throw 'user-error
+              '("Cannot fetch agzam/foo#7 from GitHub: Could not resolve to a PullRequest with the number of 7."))
+      (expect updates :to-be nil)))
+
+  (it "shows a transport error as is"
+    (misc-tests--with-ghub '(:error (error http 503)) '(:error (error http 503))
+      (expect (fetch-github-topic 'repo "agzam" "foo" 7)
+              :to-throw 'user-error
+              '("Cannot fetch agzam/foo#7 from GitHub: (error http 503)"))))
+
+  ;; `forge-graphql-tolerate-http-errors-a' answers an HTTP failure by
+  ;; calling the callback with nil instead of calling the errorback
+  (it "refuses to store an empty response"
+    (misc-tests--with-ghub '(:data nil) '(:error nil)
+      (expect (fetch-github-topic 'repo "agzam" "foo" 7)
+              :to-throw 'user-error
+              '("Cannot fetch agzam/foo#7 from GitHub: empty response, see *Messages*"))
+      (expect updates :to-be nil)))
+
+  (it "raises a failing update from the caller, not from ghub's callback"
+    (misc-tests--with-ghub '(:data ((number . 7))) '(:error nil)
+      (cl-letf (((symbol-function 'forge--update-issue)
+                 (lambda (_repo _data) (error "Update failed"))))
+        (expect (fetch-github-topic 'repo "agzam" "foo" 7)
+                :to-throw 'error '("Update failed"))))))
 
 (describe "github-topics-visit-pr"
   (it "hands the candidate's url to forge"

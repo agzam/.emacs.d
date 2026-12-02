@@ -163,14 +163,45 @@ If URL is a link to a file, extract its raw form and open it in a buffer."
                               (switch-to-buffer-other-window b))
                             (current-buffer)))))))))))
 
+(defun fetch-github-topic (repo owner name number)
+  "Pull issue or pull request NUMBER of OWNER/NAME into forge REPO.
+Returns the stored topic.  The db write runs here, not in ghub's
+callback, so its errors reach the caller instead of a process filter."
+  ;; ghub moved ghub-fetch-issue/-pullreq here; nothing else requires it
+  (require 'ghub-legacy nil t)
+  ;; ghub answers from a process filter; a setq is the only way out of it
+  (let ((answer nil))
+    (ghub-fetch-issue
+     owner name number
+     (lambda (data) (setq answer (cons #'forge--update-issue data)))
+     nil
+     :errorback
+     ;; issues and pull requests share one number sequence
+     (lambda (&rest _)
+       (ghub-fetch-pullreq
+        owner name number
+        (lambda (data) (setq answer (cons #'forge--update-pullreq data)))
+        nil
+        :errorback (lambda (err &rest _) (setq answer (cons nil err))))))
+    (while (not answer)
+      (accept-process-output nil 0.05))
+    (pcase-let ((`(,update . ,data) answer))
+      ;; `forge-graphql-tolerate-http-errors-a' answers HTTP errors with nil
+      (unless (and update data)
+        (user-error "Cannot fetch %s/%s#%s from GitHub: %s" owner name number
+                    (pcase data
+                      ('nil "empty response, see *Messages*")
+                      (`(errors . ,errors)
+                       (mapconcat (lambda (e) (alist-get 'message e)) errors " "))
+                      (_ (format "%S" data)))))
+      (funcall update repo data)
+      (forge-get-topic repo number))))
+
 ;;;###autoload
 (defun forge-visit-topic-via-url (&optional url)
   "Open a Forge Topic buffer or the raw file, based on GitHub URL."
   (interactive)
   (require 'forge)
-  (require 'deferred)
-  ;; ghub moved ghub-fetch-issue/-pullreq here; nothing else requires it
-  (require 'ghub-legacy nil t)
   (let* ((url (or url
                   ;; basic
                   (thing-at-point-url-at-point)
@@ -195,42 +226,8 @@ If URL is a link to a file, extract its raw form and open it in a buffer."
       (let* ((repo-url (format "%s/%s/%s" (plist-get parts :forge) owner repo-name))
              ;; `:insert!' returns the known repo, else creates and stores one
              (repo (forge-get-repository repo-url nil :insert!))
-             ;; let's try getting the topic from the forge db
-             (topic
-              (or
-               ;; This one is tricky:
-               ;; First, it tries to find the topic in forge db,
-               ;; that may fail if the topic too new and never fetched into the db.
-               ;; Then, we try to update the db.
-               ;; Since at this point we don't know if it's an issue or PR:
-               ;; first we try to find an issue with the topic-num,
-               ;; otherwise we try to find the PR
-               ;; if found, we update the db and then grab the topic from it.
-               ;; Fetching functions are async, have to wrap it into a deferred
-               (forge-get-topic repo topic-num)
-               (deferred:sync!
-                (deferred:$
-                 (deferred:next
-                  (lambda ()
-                    (let* ((d (deferred:new #'identity)))
-                      (ghub-fetch-issue
-                       owner repo-name topic-num
-                       (lambda (issue-data)
-                         (forge--update-issue repo issue-data nil)
-                         (deferred:callback-post d (forge-get-topic repo topic-num)))
-                       nil
-                       :errorback
-                       (lambda (&rest _args)
-                         (ghub-fetch-pullreq
-                          owner repo-name topic-num
-                          (lambda (pr-data)
-                            (forge--update-pullreq repo pr-data nil)
-                            (deferred:callback-post d (forge-get-topic repo topic-num)))
-                          nil
-                          :errorback
-                          (lambda (&rest _args)
-                            (message "Can't seem to locate issue/PR for %s" url)))))
-                      d))))))))
+             (topic (or (forge-get-topic repo topic-num)
+                        (fetch-github-topic repo owner repo-name topic-num))))
         (cl-letf (;; otherwise it complains for not running inside a git repo
                   ((symbol-function #'magit-toplevel)
                    (lambda () default-directory))
