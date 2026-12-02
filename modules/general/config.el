@@ -16,7 +16,15 @@
 
 (use-package transient
   :ensure (transient :host github :repo "magit/transient")
-  :demand t)
+  :demand t
+  :config
+  ;; M-h as in `embark-help-key'; the picker hands its pick back to
+  ;; transient as a <transient-picked-suffix> event
+  (map! :map transient-map
+        "M-h" #'transient-pick-suffix
+        "<transient-picked-suffix>" #'transient-pick-suffix)
+  (keymap-set transient-predicate-map "<transient-pick-suffix>"
+              #'transient-pick-suffix-pre-command))
 
 (use-package winum
   :after-call doom-switch-window-hook

@@ -74,4 +74,21 @@
       (advice-remove #'which-key--create-buffer-and-show
                      #'which-key-window-numbers-a))))
 
+(describe "transient config"
+  :var* ((forms (general-config-tests--config-forms 'transient)))
+
+  (it "puts the suffix picker on M-h and routes its picked-suffix event back to it"
+    (let ((pairs (mapcan #'map-form-key-pairs (map-form-groups forms 'transient-map))))
+      (expect (cdr (assoc "M-h" pairs)) :to-equal '(function transient-pick-suffix))
+      (expect (cdr (assoc "<transient-picked-suffix>" pairs))
+              :to-equal '(function transient-pick-suffix))))
+
+  (it "keeps the menu up while the picker reads"
+    (require 'transient)
+    (let ((transient-predicate-map (copy-keymap transient-predicate-map)))
+      (mapc (lambda (form) (eval form t))
+            (seq-filter (lambda (form) (eq (car-safe form) 'keymap-set)) forms))
+      (expect (keymap-lookup transient-predicate-map "<transient-pick-suffix>")
+              :to-be 'transient-pick-suffix-pre-command))))
+
 ;;; config-tests.el ends here
