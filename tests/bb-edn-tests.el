@@ -81,6 +81,38 @@ reads as the one form Emacs will receive."
         (expect probe :to-match "\\[\"script\" \"-q\" \"/dev/null\" \"sh\" \"-c\" sized\\]")
         (expect probe :to-match "\\[\"script\" \"-qec\" sized \"/dev/null\"\\]")))))
 
+(defun bb-edn-tests--count (regexp)
+  "Matches of REGEXP in bb.edn."
+  (with-temp-buffer
+    (insert-file-contents bb-edn-tests-file)
+    (how-many regexp (point-min) (point-max))))
+
+(describe "the bb.edn post-update checks"
+  (it "follow each path of a successful update, live and headless"
+    (expect (bb-edn-tests--count
+             (concat "(when-not (zero\\? code) (System/exit [0-9a-z]+))\n"
+                     " +(run 'post-update)\n"
+                     " +(System/exit 0)"))
+            :to-equal 2))
+
+  (it "run smoke past drift findings, then fail on them"
+    (expect (bb-edn-tests--count
+             (concat ":task (let \\[code (run-drift)\\]\n"
+                     " +(run 'smoke)\n"
+                     " +(when-not (zero\\? code) (System/exit code)))}"))
+            :to-equal 1))
+
+  (it "run drift in a throwaway init directory, with an empty stdin"
+    (with-temp-buffer
+      (insert-file-contents bb-edn-tests-file)
+      (goto-char (point-min))
+      (search-forward "(defn run-drift")
+      (let ((defn (buffer-substring (point) (save-excursion (up-list) (point)))))
+        (expect defn :to-match "fs/create-temp-dir")
+        (expect defn :to-match "\"--init-directory\" sandbox")
+        (expect defn :to-match ":in \"\"")
+        (expect defn :to-match "(fs/delete-tree sandbox)")))))
+
 (defun bb-edn-tests--loc-repo (files)
   "Make a temp git repo with a copy of bb.edn and FILES, an alist of (PATH . TEXT)."
   (let* ((dir (file-name-as-directory (make-temp-file "bb-loc" t)))

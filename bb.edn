@@ -158,7 +158,19 @@ not block on a credential prompt)."
                               "--init-directory" root
                               "-l" (str (fs/path root "early-init.el"))
                               "-l" (str (fs/path root "init.el"))
-                              "-l" (str (fs/path root "scripts" driver))))))
+                              "-l" (str (fs/path root "scripts" driver)))))
+            (defn run-drift
+              "Check the config's source against .local/elpaca/builds; return the exit code.
+A -Q Emacs in a throwaway init directory loads only package code, and its
+empty stdin makes a package that prompts at load time fail, not wait."
+              []
+              (let [sandbox (str (fs/create-temp-dir {:prefix "emacs-drift"}))
+                    code (:exit (p/shell {:continue true :in ""}
+                                         "emacs" "-Q" "--batch" "--init-directory" sandbox
+                                         "-l" (str (fs/path root "scripts" "drift-check.el"))
+                                         "--eval" (format "(drift-check-main %s)" (pr-str root))))]
+                (fs/delete-tree sandbox)
+                code)))
 
   ;; transient is a test dep on purpose: the suites poke its suffix and
   ;; layout formats, which drift between the versions Emacs bundles
@@ -232,7 +244,7 @@ not block on a credential prompt)."
               "e2e-check.el" "E2E_RESULT_FILE" "E2E-OK"
               "e2e: booting the config to drive real flows...")}
 
-  update {:doc "Update every Elpaca package: drives the running Emacs live (streamed, no restart) if its server is up, else headless --batch (restart after). Like `doom sync -u'. Re-run while one is in flight re-attaches to its progress."
+  update {:doc "Update every Elpaca package: drives the running Emacs live (streamed, no restart) if its server is up, else headless --batch (restart after). Like `doom sync -u'. Re-run while one is in flight re-attaches to its progress. A successful update runs `bb post-update'."
           :task (let [probe (emacs-server-probe)]
                   (if (not= :down probe)
                     ;; Server up (or busy): run the update INSIDE the live Emacs
@@ -267,7 +279,9 @@ not block on a credential prompt)."
                               ;; path by probe; the heal phase (dirty/stale/
                               ;; half-built scans) completes interrupted work.
                               (println (format "\nupdate: the live Emacs (pid %s) died mid-update; run `bb update' again to finish" pid)))
-                            (System/exit (if (zero? code) 0 1))))
+                            (when-not (zero? code) (System/exit 1))
+                            (run 'post-update)
+                            (System/exit 0)))
                         (do (println "update: could not start in-session update:" (str/trim (str err)))
                             (System/exit 1))))
                     ;; Server down (e.g. CI): plain --batch, no pty, pipeable.
@@ -275,9 +289,22 @@ not block on a credential prompt)."
                     ;; are loaded explicitly before the driver.
                     (do
                       (println "update: no Emacs server; updating headlessly in --batch (restart Emacs after to apply)...")
-                      (System/exit (run-batch-driver "elpaca-update.el"
-                                                     (when (tty-color?)
-                                                       {"ELPACA_UPDATE_COLOR" "1"}))))))}
+                      (let [code (run-batch-driver "elpaca-update.el"
+                                                   (when (tty-color?)
+                                                     {"ELPACA_UPDATE_COLOR" "1"}))]
+                        (when-not (zero? code) (System/exit code))
+                        (run 'post-update)
+                        (System/exit 0)))))}
+
+  post-update {:doc "What `bb update' runs once the update succeeds: drift and smoke, failing when either fails"
+               ;; smoke runs past drift findings: a stale advice says nothing about the boot
+               :task (let [code (run-drift)]
+                       (run 'smoke)
+                       (when-not (zero? code) (System/exit code)))}
+
+  drift {:doc "Check the config's source against the installed packages: each advice against its target, each call to an internal pkg--name function against its definition"
+         :task (let [code (run-drift)]
+                 (when-not (zero? code) (System/exit code)))}
 
   repair {:doc "Heal botched packages, doom-sync style: fresh headless boot (re-clones deleted repos, rebuilds deleted builds), then rebuild anything half-built, stale or dirty. Restart Emacs after."
           :task (System/exit (run-batch-driver "elpaca-repair.el"))}
