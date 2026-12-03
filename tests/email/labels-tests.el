@@ -966,7 +966,7 @@ Each of LINES is (ARTICLE LEVEL): the thread's indent, the slot, the subject."
     (expect (mail-labels-shown-p (labels-tests-group "archive")) :to-be-truthy)
     (expect (mail-labels-shown-p "nnselect:nnselect-87a5d8") :to-be-truthy)
     (expect (mail-labels-shown-p "nnmaildir+news:gmane.emacs.devel") :to-be nil)
-    (expect (mail-labels-shown-p "nnatom+www.reddit.com/r/emacs/new/.rss:r/emacs") :to-be nil)
+    (expect (mail-labels-shown-p "nnatom+www.example.org/feed:feed") :to-be nil)
     (expect (mail-labels-shown-p nil) :to-be nil)))
 
 (describe "gnus-user-format-function-L"

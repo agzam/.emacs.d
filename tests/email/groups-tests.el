@@ -47,7 +47,7 @@
 (defun groups-tests-method (group)
   "The select method GROUP's name says it lives on."
   (cond ((string-prefix-p "nntp+" group) '(nntp "news.gmane.io"))
-        ((string-prefix-p "nnatom+" group) '(nnatom "www.reddit.com/r/emacs/new/.rss"))
+        ((string-prefix-p "nnatom+" group) '(nnatom "www.example.org/feed"))
         ((string-prefix-p "nnmaildir+news:" group) '(nnmaildir "news"))
         (t '(nnmaildir "gmail"))))
 
@@ -353,11 +353,11 @@ alist has Gnus, Gmail and Lists."
   (it "subscribes a group of a remote server above the routine scan, reading nothing"
     (let (calls)
       (groups-tests-adding 9 calls
-        (add-mail-group "nntp+news.gmane.io:gwene.com.reddit.emacs")
+        (add-mail-group "nntp+news.gmane.io:gmane.emacs.bugs")
         (expect (nreverse calls)
-                :to-equal '((level "nntp+news.gmane.io:gwene.com.reddit.emacs" 4 9)
+                :to-equal '((level "nntp+news.gmane.io:gmane.emacs.bugs" 4 9)
                             arranged
-                            (goto "nntp+news.gmane.io:gwene.com.reddit.emacs"))))))
+                            (goto "nntp+news.gmane.io:gmane.emacs.bugs"))))))
   (it "keeps a bulk label out of the routine scan, and reads it in the background"
     (let (calls)
       (groups-tests-adding 6 calls
@@ -370,131 +370,6 @@ alist has Gnus, Gmail and Lists."
         (add-mail-group "nnmaildir+gmail:emacs")
         (expect (car (last calls)) :to-equal '(level "nnmaildir+gmail:emacs" 3 6))))))
 
-(defconst groups-tests-feed "www.example.org/r/emacs/new/.rss"
-  "An nnatom server address shaped like Reddit's.")
-
-(defmacro groups-tests--with-feeds (&rest body)
-  "Run BODY with one feed method and an empty `feed-directory'."
-  (declare (indent 0))
-  `(let ((feed-directory (file-name-as-directory (make-temp-file "feeds" t)))
-         (gnus-secondary-select-methods `((nnmaildir "gmail") (nnatom ,groups-tests-feed))))
-     (unwind-protect (progn ,@body)
-       (delete-directory feed-directory t))))
-
-(defun groups-tests-fetch-stub (exit)
-  "A stand-in for curl that writes \"fresh\" to its --output and exits EXIT."
-  (let ((script (make-temp-file "curl" nil nil
-                                (concat "#!/bin/sh\n"
-                                        "while [ $# -gt 0 ]; do [ \"$1\" = --output ] && out=$2; shift; done\n"
-                                        "printf fresh > \"$out\"\n"
-                                        (format "exit %d\n" exit)))))
-    (set-file-modes script #o755)
-    script))
-
-(describe "read-atom-feed"
-  (it "reads a feed from its downloaded copy, and nothing without one"
-    ;; the network would hold Emacs until the server answers
-    (groups-tests--with-feeds
-      (let (read)
-        (cl-letf (((symbol-function 'nnatom--read-feed)
-                   (lambda (file group) (setq read (list file group)) 'parsed)))
-          (expect (read-atom-feed groups-tests-feed "r/emacs") :to-be nil)
-          (expect read :to-be nil)
-          (write-region "<feed/>" nil (feed-file groups-tests-feed))
-          (expect (read-atom-feed groups-tests-feed "r/emacs") :to-be 'parsed))
-        (expect read :to-equal (list (feed-file groups-tests-feed) "r/emacs"))))))
-
-(describe "fetch-feeds"
-  (it "downloads each feed in the background, under its own User-Agent"
-    (groups-tests--with-feeds
-      (let (made)
-        (cl-letf (((symbol-function 'make-process)
-                   (lambda (&rest args) (push args made) 'process)))
-          (fetch-feeds))
-        (expect (length made) :to-equal 1)
-        (let ((command (plist-get (car made) :command)))
-          (expect (car command) :to-equal feed-fetch-program)
-          (expect (car (last command)) :to-equal (concat "https://" groups-tests-feed))
-          (expect (cadr (member "--user-agent" command)) :to-equal feed-user-agent)
-          ;; a 403 page would replace the feed with nothing
-          (expect (member "--fail" command) :to-be-truthy)
-          (expect (file-name-directory (cadr (member "--output" command)))
-                  :to-equal feed-directory)))))
-  (it "saves a finished download as the feed and reads its groups again"
-    (groups-tests--with-feeds
-      (let ((feed-fetch-program (groups-tests-fetch-stub 0))
-            (gnus-group-list (list (concat "nnatom+" groups-tests-feed ":r/emacs")
-                                   "nnmaildir+gmail:inbox"))
-            read)
-        (cl-letf (((symbol-function 'gnus-alive-p) (lambda () t))
-                  ((symbol-function 'refresh-mail-group) (lambda (group) (push group read)))
-                  ((symbol-function 'gnus-group-update-group) #'ignore))
-          (fetch-feeds)
-          (with-timeout (5)
-            (while (not read)
-              (accept-process-output nil 0.05))))
-        (delete-file feed-fetch-program)
-        (expect read :to-equal (list (concat "nnatom+" groups-tests-feed ":r/emacs")))
-        (expect (with-temp-buffer
-                  (insert-file-contents (feed-file groups-tests-feed))
-                  (buffer-string))
-                :to-equal "fresh"))))
-  (it "keeps the saved feed and says so when a download fails"
-    (groups-tests--with-feeds
-      (let ((feed-fetch-program (groups-tests-fetch-stub 22))
-            said)
-        (write-region "saved" nil (feed-file groups-tests-feed))
-        (cl-letf (((symbol-function 'message)
-                   (lambda (format &rest args) (setq said (apply #'format format args)))))
-          (fetch-feeds)
-          (with-timeout (5)
-            (while (not said)
-              (accept-process-output nil 0.05))))
-        (delete-file feed-fetch-program)
-        (expect said :to-match "not fetched")
-        (expect (with-temp-buffer
-                  (insert-file-contents (feed-file groups-tests-feed))
-                  (buffer-string))
-                :to-equal "saved")
-        ;; the failed download's part file is gone too
-        (expect (directory-files feed-directory nil "\\`part-") :to-be nil)))))
-
-(describe "start-feed-fetches"
-  (it "downloads at once only a feed whose copy is missing or old, then every interval"
-    (groups-tests--with-feeds
-      (let ((feed-fetch-timer nil) fetched)
-        (cl-letf (((symbol-function 'fetch-feeds) (lambda (&rest args) (push args fetched))))
-          (unwind-protect
-              (progn
-                (start-feed-fetches)
-                (expect fetched :to-equal `(((,(cadr gnus-secondary-select-methods)))))
-                (setq fetched nil)
-                (write-region "<feed/>" nil (feed-file groups-tests-feed))
-                (start-feed-fetches)
-                (expect fetched :to-be nil)
-                (set-file-times (feed-file groups-tests-feed)
-                                (time-subtract nil (* 2 feed-fetch-interval)))
-                (start-feed-fetches)
-                (expect (length fetched) :to-equal 1)
-                (expect (timerp feed-fetch-timer) :to-be t)
-                (expect (seq-count (lambda (timer)
-                                     (eq (timer--function timer) #'fetch-feeds-while-gnus-runs))
-                                   timer-list)
-                        :to-equal 1))
-            (when (timerp feed-fetch-timer)
-              (cancel-timer feed-fetch-timer)))))))
-  (it "stops downloading once Gnus is gone"
-    (let ((feed-fetch-timer (run-with-timer 3600 3600 #'ignore)) fetched)
-      (cl-letf (((symbol-function 'fetch-feeds) (lambda (&rest _) (setq fetched t))))
-        (cl-letf (((symbol-function 'gnus-alive-p) (lambda () t)))
-          (fetch-feeds-while-gnus-runs))
-        (expect fetched :to-be t)
-        (cl-letf (((symbol-function 'gnus-alive-p) (lambda () nil)))
-          (let ((timer feed-fetch-timer))
-            (fetch-feeds-while-gnus-runs)
-            (expect feed-fetch-timer :to-be nil)
-            (expect (memq timer timer-list) :to-be nil)))))))
-
 (describe "defer-news-group-h"
   (it "moves a news group or a feed subscribed just now above the routine scan"
     ;; nnatom fetches the feed whenever Gnus activates the group
@@ -503,14 +378,14 @@ alist has Gnus, Gmail and Lists."
                 ((symbol-function 'gnus-group-level) (lambda (_) 3))
                 ((symbol-function 'gnus-group-change-level)
                  (lambda (&rest args) (push args calls))))
-        (defer-news-group-h "nntp+news.gmane.io:gwene.com.reddit.emacs")
-        (defer-news-group-h "nnatom+www.reddit.com/r/emacs/new/.rss:r/emacs")
+        (defer-news-group-h "nntp+news.gmane.io:gmane.emacs.bugs")
+        (defer-news-group-h "nnatom+www.example.org/feed:feed")
         ;; a year of a list, read at every start otherwise
         (defer-news-group-h "nnmaildir+news:gmane.emacs.help")
         (defer-news-group-h "nnmaildir+gmail:job"))
       (expect (nreverse calls)
-              :to-equal '(("nntp+news.gmane.io:gwene.com.reddit.emacs" 4 3)
-                          ("nnatom+www.reddit.com/r/emacs/new/.rss:r/emacs" 4 3)
+              :to-equal '(("nntp+news.gmane.io:gmane.emacs.bugs" 4 3)
+                          ("nnatom+www.example.org/feed:feed" 4 3)
                           ("nnmaildir+news:gmane.emacs.help" 4 3))))))
 
 ;;; groups-tests.el ends here

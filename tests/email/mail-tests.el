@@ -13,7 +13,7 @@
 (defvar mail-trash-group "nnmaildir+gmail:trash")
 (defvar mail-archive-group "nnmaildir+gmail:archive")
 (defvar mail-groups '("nnmaildir+gmail:inbox" "nnmaildir+news:gmane.emacs.devel"
-                      "nnatom+www.reddit.com/r/emacs/new/.rss:r/emacs"))
+                      "nnatom+www.example.org/feed:feed"))
 (defvar mail-bulk-groups
   '("nnmaildir+gmail:archive" "nnmaildir+gmail:emacs" "nnmaildir+gmail:org-mode"
     "nnmaildir+gmail:new" "nnmaildir+news:gmane.emacs.devel"))
@@ -86,8 +86,8 @@ Returns the hashtable; the caller binds `gnus-group-list' itself."
 (describe "list-archive-message-url"
   (it "takes the archive the message's Archived-At names"
     (expect (list-archive-message-url
-             "Message-ID: <c1@reddit.com>\nArchived-At: <https://www.reddit.com/c1/>\n")
-            :to-equal "https://www.reddit.com/c1/"))
+             "Message-ID: <id@x>\nArchived-At: <https://lists.sr.ht/~u/list/%3Cid@x%3E>\n")
+            :to-equal "https://lists.sr.ht/~u/list/%3Cid@x%3E"))
   (it "points Emacs list mail at the message's page in its yhetil inbox"
     (expect (list-archive-message-url "Message-ID: <id@x>\nTo: emacs-orgmode@gnu.org\n")
             :to-equal "https://yhetil.org/orgmode/id%40x/"))
@@ -118,11 +118,11 @@ Returns the hashtable; the caller binds `gnus-group-list' itself."
   (it "opens an own sent copy to an Emacs list on yhetil"
     (expect (mail-web-url "nnmaildir+gmail:sent" "Message-ID: <id@x>\nTo: emacs-devel@gnu.org\n")
             :to-equal "https://yhetil.org/emacs-devel/id%40x/t/#u"))
-  (it "opens a Reddit message where its Archived-At points"
-    (expect (mail-web-url "nnmaildir+reddit:r.emacs"
-                          (concat "Message-ID: <c1.p1@reddit.com>\n"
-                                  "Archived-At: <https://www.reddit.com/r/emacs/comments/p1/t/c1/>\n"))
-            :to-equal "https://www.reddit.com/r/emacs/comments/p1/t/c1/"))
+  (it "opens a news post of a list outside Emacs where its live Archived-At points"
+    (expect (mail-web-url "nnmaildir+news:gmane.comp.example"
+                          (concat "Message-ID: <id@x>\n"
+                                  "Archived-At: <https://lists.sr.ht/~u/list/%3Cid@x%3E>\n"))
+            :to-equal "https://lists.sr.ht/~u/list/%3Cid@x%3E"))
   (it "opens other Gmail mail in Gmail, though its list names an archive"
     (expect (mail-web-url "nnmaildir+gmail:inbox"
                           (concat "Message-ID: <id@x>\nTo: me@example.com\n"
@@ -138,12 +138,12 @@ Returns the hashtable; the caller binds `gnus-group-list' itself."
   (it "names a file's group after the nnmaildir server whose store holds it"
     (let ((gnus-secondary-select-methods
            '((nnmaildir "gmail" (directory "/m/gmail/") (get-new-mail nil))
-             (nnmaildir "reddit" (directory "/m/reddit"))
+             (nnmaildir "news" (directory "/m/news"))
              (nnatom "example.org/feed"))))
       (expect (mail-file-group "/m/gmail/inbox/cur/1:2,S") :to-equal "nnmaildir+gmail:inbox")
       ;; a directory named without its trailing slash still matches
-      (expect (mail-file-group "/m/reddit/r.emacs/cur/2:2,")
-              :to-equal "nnmaildir+reddit:r.emacs")
+      (expect (mail-file-group "/m/news/gmane.emacs.devel/cur/2:2,")
+              :to-equal "nnmaildir+news:gmane.emacs.devel")
       (expect (mail-file-group "/m/other/x/cur/3") :to-be nil))))
 
 (describe "scanned-mail-groups"
@@ -386,7 +386,7 @@ Scans, loads and refreshes log into CALLS."
         (unwind-protect
             (cl-letf (((symbol-function 'gnus-subscribe-newsgroup)
                        (lambda (&rest _) (setq used gnus-override-subscribe-method))))
-              (subscribe-mail-group "nnatom+www.example.org/feed:r/emacs")
+              (subscribe-mail-group "nnatom+www.example.org/feed:feed")
               (expect used :to-equal
                       '(nnatom "www.example.org/feed" (nnatom-read-feed-function ignore))))
           (kill-buffer gnus-group-buffer))))))
@@ -664,9 +664,9 @@ and the news group have no folder in the store."
 
 (defun mail-tests--open (command head &optional group search)
   "URL COMMAND opens for article 7, whose HEAD sits in GROUP.
-GROUP defaults to a Reddit group.  SEARCH names the search group the
+GROUP defaults to a news group.  SEARCH names the search group the
 summary shows the article in, if any.  A nil HEAD cannot be read."
-  (let ((group (or group "nnmaildir+reddit:r.test"))
+  (let ((group (or group "nnmaildir+news:gmane.test"))
         (summary (generate-new-buffer " *mail-tests summary*"))
         (nntp-server-buffer (generate-new-buffer " *mail-tests nntp*"))
         opened)
@@ -712,8 +712,8 @@ summary shows the article in, if any.  A nil HEAD cannot be read."
 (describe "open-message-in-list-archive"
   (it "opens where the message's Archived-At header points"
     (expect (mail-tests--open #'open-message-in-list-archive
-                              "Message-ID: <c1.p2@reddit.com>\nArchived-At: <https://www.reddit.com/c1/>\n")
-            :to-equal "https://www.reddit.com/c1/"))
+                              "Message-ID: <seven@x>\nArchived-At: <https://lists.sr.ht/~u/list/%3Cseven@x%3E>\n")
+            :to-equal "https://lists.sr.ht/~u/list/%3Cseven@x%3E"))
   (it "opens the list's archive without one"
     (expect (mail-tests--open #'open-message-in-list-archive
                               "Message-ID: <seven@x>\nTo: emacs-orgmode@gnu.org\n")

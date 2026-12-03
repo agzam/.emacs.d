@@ -21,23 +21,12 @@
 (require 'nndraft)
 ;; , q's case moves the drafts folder by binding these
 (require 'nndraft)
-;; the feed and news variables live in autoload files no key has loaded yet
-(defvar feed-directory)
-(defvar feed-fetch-program)
-(defvar feed-fetch-timer)
+;; the news variables live in autoload files no key has loaded yet
 (defvar news-active-file)
 (defvar news-fetch-directory)
 (defvar news-fetch-script)
 (defvar news-fetch-process)
 (defvar news-fetched-at)
-(defvar reddit-maildir)
-(defvar reddit-fetch-directory)
-(defvar reddit-fetch-script)
-(defvar reddit-fetch-process)
-(defvar reddit-fetch-pending)
-(defvar reddit-fetched-at)
-(defvar reddit-thread-fetch-interval)
-(defvar reddit-api-program)
 (defvar mail-load-script)
 (defvar mail-load-directory)
 (defvar mail-table-directory)
@@ -195,45 +184,22 @@ gmane has.  FLAGS, when given, ends the name as a maildir suffix."
             "\n"
             "body of " subject "\n")))
 
-(defun email-e2e--write-reddit-message (file id date &optional references flags html link)
-  "Write to FILE a message of r.test shaped as the Reddit fetch writes one.
-ID is its Message-ID's local part, REFERENCES its References, FLAGS,
-when given, ends the name as a maildir suffix, and HTML and LINK, when
-given, replace the body and the Archived-At permalink."
-  (with-temp-file (if flags (concat file ":2," flags) file)
-    (insert "From: \"u/ann\" <ann@reddit.invalid>\n"
-            "Subject: " (if references "Re: " "") "Reddit post\n"
+(defun email-e2e--write-html-reply (file subject id date &optional references html)
+  "Write to FILE a read HTML message with SUBJECT, ID, DATE and REFERENCES.
+A reply's subject takes Re:, and HTML, when given, replaces the body."
+  (with-temp-file (concat file ":2,S")
+    (insert "From: Ann <ann@example.com>\n"
+            "To: inbox@example.com\n"
+            "Subject: " (if references "Re: " "") subject "\n"
             "Date: " date "\n"
-            "Message-ID: <" id "@reddit.com>\n"
+            "Message-ID: <" id "@fixture.example>\n"
             (if references
                 (format "References: %s\nIn-Reply-To: %s\n"
                         references (car (last (split-string references))))
               "")
-            "Archived-At: <" (or link (concat "https://www.reddit.com/r/test/" id "/")) ">\n"
             "MIME-Version: 1.0\n"
             "Content-Type: text/html; charset=utf-8\n\n"
             (or html (concat "<p>body of " id "</p>")) "\n")))
-
-(defun email-e2e--write-feed (file posts)
-  "Write to FILE an Atom feed shaped like Reddit's, holding POSTS.
-Each post is (ID TITLE HOUR), published on 26 Sep 2026 at HOUR."
-  (with-temp-file file
-    (insert "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-            "<feed xmlns=\"http://www.w3.org/2005/Atom\">\n"
-            "<title>newest submissions : emacs</title>\n"
-            "<id>/r/emacs/new/.rss</id>\n"
-            "<updated>2026-09-27T02:40:47+00:00</updated>\n")
-    (pcase-dolist (`(,id ,title ,hour) posts)
-      (insert "<entry>\n"
-              "<author><name>/u/alice</name></author>\n"
-              "<id>t3_" id "</id>\n"
-              "<title>" title "</title>\n"
-              "<link href=\"https://www.reddit.com/r/emacs/comments/" id "/\"/>\n"
-              "<published>2026-09-26T" hour ":00:00+00:00</published>\n"
-              "<updated>2026-09-26T" hour ":00:00+00:00</updated>\n"
-              "<content type=\"html\">&lt;p&gt;body of the " id " post&lt;/p&gt;</content>\n"
-              "</entry>\n"))
-    (insert "</feed>\n")))
 
 (defun email-e2e--goto-id (id)
   "Move to the line of the message whose Message-ID is ID in this summary."
@@ -735,15 +701,6 @@ buffers, summary and queued files the cases leave are cleared after."
          ;; what the %uS column draws on a starred message
          (star (string #x2217))
          (results '())
-         ;; r/emacs through the same nnatom method the module gives
-         ;; Reddit's feed, downloaded by a curl stand-in that waits for
-         ;; go, then delivers served
-         (feed (expand-file-name "r-emacs.atom" e2e-work-dir))
-         (feed-group (concat "nnatom+" feed ":r/emacs"))
-         (feed-directory (expand-file-name "feeds/" e2e-work-dir))
-         (feed-fetch-program (expand-file-name "curl" e2e-work-dir))
-         (served (expand-file-name "served.atom" e2e-work-dir))
-         (go (expand-file-name "go" e2e-work-dir))
          ;; a news group in a store of its own, which a stand-in for the
          ;; batch fetch fills from news-outbox/ once news-go exists
          (news-root (expand-file-name "news/" e2e-work-dir))
@@ -758,45 +715,6 @@ buffers, summary and queued files the cases leave are cleared after."
          (news-fetch-script (expand-file-name "news-fetch.el" e2e-work-dir))
          (news-fetch-process nil)
          (news-fetched-at nil)
-         ;; a subreddit in a store of its own, which a stand-in for the
-         ;; batch fetch fills from reddit-outbox/ once reddit-go exists
-         (reddit-root (expand-file-name "reddit/" e2e-work-dir))
-         (reddit-group "nnmaildir+reddit:r.test")
-         (reddit-dir (expand-file-name "r.test/" reddit-root))
-         ;; the login's inbox: a copy of c2 and a reply in a subreddit no
-         ;; group reads, both read, so the group buffer lists no line
-         (reddit-inbox-group "nnmaildir+reddit:inbox")
-         (reddit-inbox-dir (expand-file-name "inbox/" reddit-root))
-         (reddit-outbox (expand-file-name "reddit-outbox/" e2e-work-dir))
-         (reddit-go (expand-file-name "reddit-go" e2e-work-dir))
-         ;; the scores the stand-in's next fetch saves in r.test
-         (reddit-scores-next (expand-file-name "reddit-scores-next" e2e-work-dir))
-         (reddit-maildir reddit-root)
-         (reddit-fetch-directory (expand-file-name "reddit-fetch/" e2e-work-dir))
-         (reddit-fetch-script (expand-file-name "reddit-fetch.el" e2e-work-dir))
-         (reddit-fetch-process nil)
-         (reddit-fetch-pending nil)
-         (reddit-fetched-at nil)
-         ;; Gnus shows one message more than display, so the subreddit shows
-         ;; its two newest and leaves its post out, the way older posts
-         ;; fall out of the real group's display.  It highlights its code
-         ;; blocks as the config has r/emacs highlight them
-         (gnus-parameters
-          (append
-           (mapcar (lambda (entry)
-                     (if (equal (car entry) "\\`nnmaildir\\+reddit:")
-                         `(,(car entry) (display . 1)
-                           ,@(assq-delete-all 'display (copy-sequence (cdr entry))))
-                       entry))
-                   gnus-parameters)
-           `(("\\`nnmaildir\\+reddit:r\\.test\\'"
-              (mail-code-major-mode
-               . ,(alist-get 'mail-code-major-mode
-                             (gnus-parameters-get-parameter "nnmaildir+reddit:r.emacs"))))
-             ;; every reply of the inbox, each a thread of its own
-             ("\\`nnmaildir\\+reddit:inbox\\'" (display . 5)))))
-         ;; a subreddit's group made for one thread goes where r.test is
-         (reddit-topic "Lists")
          ;; the real batch reads the groups, held back while load-hold
          ;; exists, and saves its tables here
          (load-hold (expand-file-name "load-hold" e2e-work-dir))
@@ -838,10 +756,9 @@ buffers, summary and queued files the cases leave are cleared after."
          ;; one fixture label in Gmail's colors, the others in the default chip
          (mail-label-colors '(("labelled" "#9b811e" "white")))
          ;; gnus-started-hook subscribes every group under this root;
-         ;; the module's mail-groups would add gmane and Reddit, which
-         ;; CI cannot reach
+         ;; the module's mail-groups would add gmane, which CI cannot reach
          (gmail-maildir root)
-         (mail-groups (list feed-group news-group reddit-group reddit-inbox-group))
+         (mail-groups (list news-group))
          ;; html and moved are left out; trash and labelled start empty
          (mail-topics `(("Gmail" ("nnmaildir+gmail:inbox" . "Inbox")
                          ("nnmaildir+gmail:archive" . "All Mail")
@@ -850,9 +767,7 @@ buffers, summary and queued files the cases leave are cleared after."
                          ("nnmaildir+gmail:labelled"))
                         ("Lists" ("nnmaildir+gmail:lists" . "A list thread")
                          ("nnmaildir+gmail:emacs" . "emacs-devel")
-                         (,feed-group . "Reddit, every new post")
-                         (,news-group . "A news group")
-                         (,reddit-group . "A subreddit"))))
+                         (,news-group . "A news group"))))
          ;; moved sits with the bulk groups, so , m files into a group
          ;; nnmaildir has not read this session
          (mail-bulk-groups '("nnmaildir+gmail:archive" "nnmaildir+gmail:emacs"
@@ -863,13 +778,7 @@ buffers, summary and queued files the cases leave are cleared after."
          (gnus-secondary-select-methods
           `((nnmaildir "gmail" (directory ,root) (get-new-mail nil))
             (nnmaildir "news" (directory ,news-root) (get-new-mail nil)
-                       (gnus-search-engine gnus-search-notmuch (remove-prefix ,news-root)))
-            ;; as the module's: a hit in the Gmail store's inbox would
-            ;; read as one of the Reddit inbox otherwise
-            (nnmaildir "reddit" (directory ,reddit-root) (get-new-mail nil)
-                       (gnus-search-engine gnus-search-notmuch (remove-prefix ,reddit-root)))
-            (nnatom ,feed (nnatom-read-title-function ,(lambda (_) "r/emacs"))
-                    (nnatom-read-feed-function read-atom-feed))))
+                       (gnus-search-engine gnus-search-notmuch (remove-prefix ,news-root)))))
          (gnus-startup-file (expand-file-name "newsrc" e2e-work-dir))
          (gnus-init-file (expand-file-name "gnus-init" e2e-work-dir))
          (gnus-directory (expand-file-name "news/" e2e-work-dir))
@@ -906,14 +815,6 @@ buffers, summary and queued files the cases leave are cleared after."
               "case \" $* \" in *\" -ls \"*) cat '" gmail-boxes "';; esac\n"))
     (set-file-modes mbsync-program #o755)
     (write-region "===== gmail-remote:\nINBOX\n[Gmail]/All Mail\n" nil gmail-boxes)
-    (email-e2e--write-feed served '(("first" "First fixture post" "10")
-                                    ("second" "Second fixture post" "11")))
-    (with-temp-file feed-fetch-program
-      (insert "#!/bin/sh\n"
-              "while [ $# -gt 0 ]; do [ \"$1\" = --output ] && out=$2; shift; done\n"
-              "while [ ! -f '" go "' ]; do sleep 0.05; done\n"
-              "cp '" served "' \"$out\"\n"))
-    (set-file-modes feed-fetch-program #o755)
     ;; the store holds a read post and an unread answer; the stand-in
     ;; for the batch fetch delivers what news-outbox/ holds
     (dolist (sub '("cur" "new" "tmp"))
@@ -940,79 +841,6 @@ buffers, summary and queued files the cases leave are cleared after."
                   (rename-file file (expand-file-name
                                      (concat "gmane.test/new/" (file-name-nondirectory file))
                                      store)))
-                (kill-emacs 0))
-             (current-buffer)))
-    ;; a read post, a comment on it, a reply to the comment and a second
-    ;; comment; the stand-in's fetch brings a reply to the reply.  The
-    ;; reply's paragraph and quote are longer than any window is wide,
-    ;; and it ends on code, as Reddit writes it, after code in its quote
-    (dolist (sub '("cur" "new" "tmp"))
-      (make-directory (expand-file-name sub reddit-dir) t))
-    (make-directory reddit-outbox t)
-    (email-e2e--write-reddit-message (expand-file-name "cur/1700000050.50.fixture" reddit-dir)
-                                     "p1" "Mon, 28 Sep 2026 10:00:00 +0000" nil "S")
-    (email-e2e--write-reddit-message (expand-file-name "cur/1700000051.51.fixture" reddit-dir)
-                                     "c1.p1" "Mon, 28 Sep 2026 11:00:00 +0000"
-                                     "<p1@reddit.com>" "")
-    (email-e2e--write-reddit-message (expand-file-name "cur/1700000052.52.fixture" reddit-dir)
-                                     "c2.p1" "Mon, 28 Sep 2026 12:00:00 +0000"
-                                     "<p1@reddit.com> <c1.p1@reddit.com>" ""
-                                     (concat "<p>long comment "
-                                             (string-join (make-list 30 "wrapping") " ")
-                                             "</p><blockquote><p>long quote "
-                                             (string-join (make-list 30 "quoted") " ")
-                                             "</p><pre><code>(quoted-code)\n    (kept-indent)\n"
-                                             "</code></pre></blockquote>"
-                                             "<p>run <code>inline-code</code> first:</p>"
-                                             "<pre><code>(setq fixture-code &quot;value&quot;)\n"
-                                             "  (indented-call)\n</code></pre>"))
-    (email-e2e--write-reddit-message (expand-file-name "cur/1700000054.54.fixture" reddit-dir)
-                                     "c4.p1" "Mon, 28 Sep 2026 14:00:00 +0000"
-                                     "<p1@reddit.com>" "")
-    (email-e2e--write-reddit-message (expand-file-name "1700000053.53.fixture" reddit-outbox)
-                                     "c3.p1" "Mon, 28 Sep 2026 13:00:00 +0000"
-                                     "<p1@reddit.com> <c1.p1@reddit.com> <c2.p1@reddit.com>")
-    (dolist (sub '("cur" "new" "tmp"))
-      (make-directory (expand-file-name sub reddit-inbox-dir) t))
-    (email-e2e--write-reddit-message (expand-file-name "cur/1700000060.60.fixture" reddit-inbox-dir)
-                                     "c2.p1" "Mon, 28 Sep 2026 12:00:00 +0000"
-                                     "<p1@reddit.com> <c1.p1@reddit.com>" "S")
-    ;; replies whose threads no group holds: p9 of r/test, p7 of r/other,
-    ;; which no group reads, and p6, which Reddit sends without its reply
-    (pcase-dolist (`(,file ,id ,post ,link)
-                   '(("1700000061.61" "c9.p9" "p9" "https://www.reddit.com/r/test/comments/p9/slug/c9/")
-                     ("1700000062.62" "c7.p7" "p7" "https://www.reddit.com/r/other/comments/p7/slug/c7/")
-                     ("1700000063.63" "c6.p6" "p6" "https://www.reddit.com/r/test/comments/p6/slug/c6/")))
-      (email-e2e--write-reddit-message (expand-file-name (concat "cur/" file ".fixture") reddit-inbox-dir)
-                                       id "Mon, 28 Sep 2026 15:00:00 +0000"
-                                       (format "<%s@reddit.com>" post) "S" nil link))
-    ;; an outbox file named as one cur/ holds is an edit, written over it.
-    ;; The outbox goes to the folder the fetch names first
-    (with-temp-file reddit-fetch-script
-      (prin1 `(defun reddit-fetch-main (store _base &optional threads)
-                (while (not (file-exists-p ,reddit-go))
-                  (sleep-for 0.05))
-                (let ((folder (or (car (car threads)) "r.test"))
-                      (comments 0)
-                      (edits 0))
-                  (dolist (file (directory-files ,reddit-outbox t "\\`[^.]"))
-                    (let* ((name (file-name-nondirectory file))
-                           (old (car (directory-files
-                                      (expand-file-name (concat folder "/cur") store) t
-                                      (concat "\\`" (regexp-quote name) "\\(?::\\|\\'\\)")))))
-                      (if old
-                          (progn (rename-file file old t)
-                                 (setq edits (1+ edits)))
-                        (rename-file file (expand-file-name (concat folder "/new/" name) store))
-                        (setq comments (1+ comments)))))
-                  ;; saved anew, as each real fetch saves the scores
-                  (when (file-exists-p ,reddit-scores-next)
-                    (let ((scores (expand-file-name "r.test/.nnmaildir/reddit-scores" store)))
-                      (make-directory (file-name-directory scores) t)
-                      (rename-file ,reddit-scores-next scores t)
-                      (set-file-times scores)))
-                  (message "%s: 0 posts, %d comments, %d edits, 0 threads waiting"
-                           folder comments edits))
                 (kill-emacs 0))
              (current-buffer)))
     ;; the real batch reader, which waits while load-hold exists
@@ -1089,6 +917,39 @@ buffers, summary and queued files the cases leave are cleared after."
                               "Tue, 22 Sep 2026 13:00:00 +0000" nil nil
                               (mapconcat (lambda (n) (format "line %d\n" n))
                                          (number-sequence 1 300) ""))
+    ;; a root, a reply to it, a reply to the reply, one more level and a
+    ;; second reply to the root.  The middle reply's paragraph and quote
+    ;; are longer than any window is wide, and it ends on code, after
+    ;; code in its quote
+    (pcase-dolist (`(,n ,references ,body)
+                   `((0 nil nil)
+                     (1 "<deep-0@fixture.example>" nil)
+                     (2 "<deep-0@fixture.example> <deep-1@fixture.example>"
+                        ,(concat "<p>long reply " (string-join (make-list 30 "wrapping") " ")
+                                 "</p><blockquote><p>long quote "
+                                 (string-join (make-list 30 "quoted") " ")
+                                 "</p><pre><code>(quoted-code)\n    (kept-indent)\n"
+                                 "</code></pre></blockquote>"
+                                 "<p>run <code>inline-code</code> first:</p>"
+                                 "<pre><code>(setq fixture-code &quot;value&quot;)\n"
+                                 "  (indented-call)\n</code></pre>"))
+                     (3 "<deep-0@fixture.example> <deep-1@fixture.example> <deep-2@fixture.example>"
+                        nil)
+                     (4 "<deep-0@fixture.example>" nil)))
+      (email-e2e--write-html-reply (expand-file-name (format "cur/17000001%02d.%d.fixture" n n) html)
+                                   "deep thread" (format "deep-%d" n)
+                                   (format "Mon, 28 Sep 2026 1%d:00:00 +0000" n)
+                                   references body))
+    ;; a chain of replies, each answering the one before, a level past
+    ;; the deepest indent
+    (dotimes (n 12)
+      (email-e2e--write-html-reply (expand-file-name (format "cur/17000002%02d.%d.fixture" n n) html)
+                                   "deep chain" (format "chain-%d" n)
+                                   (format "Tue, 29 Sep 2026 10:%02d:00 +0000" n)
+                                   (and (< 0 n)
+                                        (mapconcat (lambda (above)
+                                                     (format "<chain-%d@fixture.example>" above))
+                                                   (number-sequence 0 (1- n)) " "))))
     (email-e2e--write-message (expand-file-name "new/1700000001.1.fixture" inbox)
                               "Someone <someone@example.com>" "fresh" "fresh")
     (email-e2e--write-message (expand-file-name "cur/1700000000.2.fixture:2,S" inbox)
@@ -1142,12 +1003,6 @@ buffers, summary and queued files the cases leave are cleared after."
     (cl-flet ((record (label ok &rest kv)
                 (push (append (list :label (format "email: %s" label) :ok ok) kv)
                       results))
-              ;; a feed download the curl stand-in still holds
-              (feed-downloading ()
-                (seq-some (lambda (process)
-                            (and (string-prefix-p "feed " (process-name process))
-                                 (process-live-p process)))
-                          (process-list)))
               ;; what pressing KEYS says, which the echo area no longer
               ;; holds once the macro returns
               (saying (keys)
@@ -1486,9 +1341,7 @@ buffers, summary and queued files the cases leave are cleared after."
                                    ("nnmaildir+gmail:labelled" . "Labels")
                                    "Lists" ("nnmaildir+gmail:lists" . "Lists")
                                    ("nnmaildir+gmail:emacs" . "Lists")
-                                   (,feed-group . "Lists")
                                    (,news-group . "Lists")
-                                   (,reddit-group . "Lists")
                                    "misc"))
                           :got (format "%S" layout))
                   ;; Gnus subscribed them into the root topic
@@ -1500,7 +1353,7 @@ buffers, summary and queued files the cases leave are cleared after."
                   (record "a group line shows the bare name and the description mail-topics gives"
                           (and inbox (string-match-p "\\` +2 +inbox +Inbox\\'" inbox))
                           :got (format "%S" inbox))
-                  ;; html's two messages are read, and labelled holds none
+                  ;; html's messages are all read, and labelled holds none
                   (record "a group mail-topics names is listed with nothing unread, another is not"
                           (and (eql (gnus-group-unread "nnmaildir+gmail:labelled") 0)
                                (assoc "nnmaildir+gmail:labelled" groups)
@@ -1510,22 +1363,8 @@ buffers, summary and queued files the cases leave are cleared after."
                                        (gnus-group-unread "nnmaildir+gmail:labelled")
                                        (gnus-group-unread "nnmaildir+gmail:html")
                                        (mapcar #'car groups)))
-                  ;; the stand-in holds the start's download, so the group
-                  ;; is still unread while the start goes on
-                  (record "the start downloads the feed without waiting for it"
-                          (and (eql (gnus-group-level feed-group) (1+ gnus-activate-level))
-                               (feed-downloading)
-                               (null (gnus-active feed-group)))
-                          :got (format "level %S, downloading %S, active %S"
-                                       (gnus-group-level feed-group) (feed-downloading)
-                                       (gnus-active feed-group)))
-                  (let ((line (nth 2 (assoc feed-group groups))))
-                    (record "the feed's line reads r/emacs and its description"
-                            (and line (string-match-p "\\` +\\* +r/emacs +Reddit, every new post\\'"
-                                                      line))
-                            :got (format "%S" line)))
-                  ;; the stand-in holds the start's fetch too, which waits
-                  ;; for the batch that read the news group
+                  ;; the stand-in holds the start's fetch, which waits for
+                  ;; the batch that read the news group
                   (record "the start fetches news without waiting for it, once its group is read"
                           (and (process-live-p news-fetch-process)
                                (eql (gnus-group-level news-group) (1+ gnus-activate-level))
@@ -1533,42 +1372,6 @@ buffers, summary and queued files the cases leave are cleared after."
                           :got (format "fetching %S, level %S, active %S"
                                        (process-live-p news-fetch-process)
                                        (gnus-group-level news-group) (gnus-active news-group))))
-                (write-region "" nil go)
-                (with-timeout (10)
-                  (while (not (gnus-active feed-group))
-                    (accept-process-output nil 0.05)))
-                (record "the finished download reads the feed's group"
-                        (eql (gnus-group-unread feed-group) 2)
-                        :got (format "unread %S" (gnus-group-unread feed-group)))
-                (gnus-group-jump-to-group feed-group)
-                (execute-kbd-macro (kbd "RET"))
-                (record "RET on the feed's line shows its posts"
-                        (and (derived-mode-p 'gnus-summary-mode)
-                             (equal (sort (mapcar #'mail-header-subject gnus-newsgroup-headers)
-                                          #'string<)
-                                    '("First fixture post" "Second fixture post")))
-                        :got (format "%s: %S" major-mode
-                                     (mapcar #'mail-header-subject gnus-newsgroup-headers)))
-                (when (derived-mode-p 'gnus-summary-mode)
-                  (gnus-summary-exit-no-update))
-                ;; , u downloads the feed again and returns before it arrives
-                (delete-file go)
-                (email-e2e--write-feed served '(("first" "First fixture post" "10")
-                                                ("second" "Second fixture post" "11")
-                                                ("third" "Third fixture post" "12")))
-                (let ((start (float-time)))
-                  (execute-kbd-macro (kbd ", u"))
-                  (record ", u returns while the feed is still downloading"
-                          (and (< (- (float-time) start) 0.5) (feed-downloading))
-                          :got (format "%.2f s, downloading %S"
-                                       (- (float-time) start) (feed-downloading))))
-                (write-region "" nil go)
-                (with-timeout (10)
-                  (while (not (eql (gnus-group-unread feed-group) 3))
-                    (accept-process-output nil 0.05)))
-                (record ", u's download counts the feed's new post"
-                        (eql (gnus-group-unread feed-group) 3)
-                        :got (format "unread %S" (gnus-group-unread feed-group)))
                 ;; a news group shows its newest posts, read ones included
                 (gnus-group-jump-to-group news-group)
                 (execute-kbd-macro (kbd "RET"))
@@ -1617,7 +1420,7 @@ buffers, summary and queued files the cases leave are cleared after."
                           :got (format "%S" (reverse browsed))))
                 (when (derived-mode-p 'gnus-summary-mode)
                   (gnus-summary-exit-no-update))
-                ;; the start's fetch delivers once go exists, into a
+                ;; the start's fetch delivers once news-go exists, into a
                 ;; group Gnus read, so its line counts the new post
                 (write-region "" nil news-go)
                 (with-timeout (15)
@@ -1716,7 +1519,7 @@ buffers, summary and queued files the cases leave are cleared after."
                                                     (buffer-substring-no-properties
                                                      (max (point-min) (- (point-max) 300))
                                                      (point-max)))))))
-                  ;; the feed's , u found no marker, the later ones fresh ones
+                  ;; the news case's , u found no marker, the later ones fresh ones
                   (record "the first sync lists Gmail's labels and syncs every box, a later one the inbox, through the module's isyncrc"
                           (and (equal (seq-take (sync-runs) 3)
                                       (list (mbsync-run "-ls gmail-remote") (mbsync-run "fast bulk")
@@ -1784,402 +1587,6 @@ buffers, summary and queued files the cases leave are cleared after."
                     (record "the log shows what a failed sync said in the face error, the rest as it is"
                             (equal (mapcar #'car lines) '(nil error error nil error))
                             :got (format "%S" lines))))
-                ;; a Reddit post and its comments read as one thread, each
-                ;; under what it answers, the post heading it from outside
-                ;; the window
-                (gnus-group-jump-to-group reddit-group)
-                (execute-kbd-macro (kbd "RET"))
-                (let ((levels (and (derived-mode-p 'gnus-summary-mode)
-                                   (sort (mapcar (lambda (data)
-                                                   (cons (mail-header-id (gnus-data-header data))
-                                                         (gnus-data-level data)))
-                                                 gnus-newsgroup-data)
-                                         (lambda (a b)
-                                           (or (< (cdr a) (cdr b))
-                                               (and (= (cdr a) (cdr b))
-                                                    (string< (car a) (car b)))))))))
-                  (record "RET on the Reddit group threads each comment under the one it answers, under its post"
-                          (equal levels '(("<p1@reddit.com>" . 0) ("<c1.p1@reddit.com>" . 1)
-                                          ("<c4.p1@reddit.com>" . 1) ("<c2.p1@reddit.com>" . 2)))
-                          :got (format "%s: %S" major-mode levels)))
-                (let (opened)
-                  (when (derived-mode-p 'gnus-summary-mode)
-                    (gnus-summary-goto-subject
-                     (gnus-data-number
-                      (seq-find (lambda (data)
-                                  (equal (mail-header-id (gnus-data-header data))
-                                         "<c2.p1@reddit.com>"))
-                                gnus-newsgroup-data)))
-                    (cl-letf (((symbol-function 'browse-url)
-                               (lambda (url &rest _) (setq opened url))))
-                      (execute-kbd-macro (kbd ", o l"))))
-                  (record ", o l on a Reddit message opens it where its Archived-At points"
-                          (equal opened "https://www.reddit.com/r/test/c2.p1/")
-                          :got (format "%S" opened)))
-                (when (derived-mode-p 'gnus-summary-mode)
-                  (gnus-summary-exit-no-update))
-                ;; , o r goes from the inbox's copy of c2 to the one the
-                ;; subreddit's summary shows
-                (gnus-group-jump-to-group reddit-inbox-group)
-                (execute-kbd-macro (kbd "RET"))
-                (let ((inbox-summary (and (derived-mode-p 'gnus-summary-mode) (current-buffer)))
-                      shown)
-                  (when inbox-summary
-                    (email-e2e--goto-id "<c2.p1@reddit.com>")
-                    (execute-kbd-macro (kbd ", o r"))
-                    (setq shown (and (derived-mode-p 'gnus-summary-mode)
-                                     (list gnus-newsgroup-name
-                                           (mail-header-id (gnus-summary-article-header))
-                                           (eq (window-buffer (selected-window))
-                                               (current-buffer))))))
-                  (record ", o r on an inbox message shows its copy in the subreddit's summary"
-                          (equal shown (list reddit-group "<c2.p1@reddit.com>" t))
-                          :got (format "%s: %S" major-mode shown))
-                  (when (derived-mode-p 'gnus-summary-mode)
-                    (gnus-summary-exit-no-update))
-                  (when (buffer-live-p inbox-summary)
-                    (set-buffer inbox-summary)
-                    (gnus-summary-exit-no-update)))
-                ;; the start's fetch delivers once reddit-go exists, and
-                ;; its end reads the group again
-                (write-region "" nil reddit-go)
-                (with-timeout (15)
-                  (while (not (eql (gnus-group-unread reddit-group) 4))
-                    (accept-process-output nil 0.05)))
-                (record "a finished Reddit fetch brings its comments into the group Gnus read"
-                        (eql (gnus-group-unread reddit-group) 4)
-                        :got (format "unread %S, fetching %S" (gnus-group-unread reddit-group)
-                                     (process-live-p reddit-fetch-process)))
-                ;; the thread view lays the thread out as Reddit does, each
-                ;; comment under the one it answers, the summary's newest
-                ;; subthread first notwithstanding
-                (gnus-group-jump-to-group reddit-group)
-                (execute-kbd-macro (kbd "RET"))
-                (when (derived-mode-p 'gnus-summary-mode)
-                  (gnus-summary-goto-subject
-                   (gnus-data-number
-                    (seq-find (lambda (data)
-                                (equal (mail-header-id (gnus-data-header data))
-                                       "<c2.p1@reddit.com>"))
-                              gnus-newsgroup-data)))
-                  (execute-kbd-macro (kbd "RET")))
-                (redisplay t)
-                (let ((layout (and (derived-mode-p 'mail-thread-mode)
-                                   (mapcar (lambda (message)
-                                             (list (mail-header-id (mail-thread-message-header message))
-                                                   (when-let* ((guides (get-text-property
-                                                                        (mail-thread-message-marker message)
-                                                                        'line-prefix)))
-                                                     (substring-no-properties guides))))
-                                           mail-thread-messages))))
-                  (record "RET on a Reddit comment lists its thread in reply order, a guide bar a level"
-                          (equal layout '(("<p1@reddit.com>" nil)
-                                          ("<c1.p1@reddit.com>" "│ ")
-                                          ("<c2.p1@reddit.com>" "│ │ ")
-                                          ("<c3.p1@reddit.com>" "│ │ │ ")
-                                          ("<c4.p1@reddit.com>" "│ ")))
-                          :got (format "%s: %S" major-mode layout)))
-                ;; the post is read, the way the fetch delivers an old one.
-                ;; Waiting for the fill would leave Emacs idle, and the
-                ;; inbox fill's cases below need it busy
-                (let ((queued (and (derived-mode-p 'mail-thread-mode)
-                                   (mapcar (lambda (message)
-                                             (mail-header-id (mail-thread-message-header message)))
-                                           mail-thread-waiting))))
-                  (record "RET on a Reddit comment leaves every other message to the fill, its read post too"
-                          (equal (sort (copy-sequence queued) #'string<)
-                                 '("<c1.p1@reddit.com>" "<c3.p1@reddit.com>"
-                                   "<c4.p1@reddit.com>" "<p1@reddit.com>"))
-                          :got (format "%S" queued)))
-                (let ((bars (string-width (mail-thread-guides 2)))
-                      (plain (wrap-columns "long comment" 0))
-                      (quoted (wrap-columns "long quote" 2)))
-                  (record "a long line two deep wraps right of its two guide bars"
-                          (and (< 1 (length plain))
-                               (seq-every-p (lambda (column) (eql column bars)) plain))
-                          :got (format "columns %S, bars %d wide, wrap-prefix %S" plain bars
-                                       (save-excursion
-                                         (goto-char (point-min))
-                                         (and (search-forward "long comment" nil t)
-                                              (get-text-property (point) 'wrap-prefix)))))
-                  (record "a long quote two deep wraps right of its > marker"
-                          (and (< 1 (length quoted))
-                               (seq-every-p (lambda (column) (eql column (+ bars 2))) quoted))
-                          :got (format "columns %S, bars %d wide" quoted bars)))
-                (cl-flet ((faces-at (text &optional offset)
-                            (save-excursion
-                              (goto-char (point-min))
-                              (and (search-forward text nil t)
-                                   (ensure-list (get-text-property
-                                                 (+ (match-beginning 0) (or offset 0)) 'face))))))
-                  (let ((faces (list (faces-at "inline-code")
-                                     (faces-at "setq fixture-code")
-                                     (faces-at "\"value\"")
-                                     ;; the newline that reaches the window edge
-                                     (faces-at "(indented-call)\n" (length "(indented-call)")))))
-                    (record "a Reddit comment shows inline code in mail-code and its last code block as Emacs Lisp to the edge"
-                            (equal faces '((mail-code)
-                                           (font-lock-keyword-face mail-code-block)
-                                           (font-lock-string-face mail-code-block)
-                                           (mail-code-block)))
-                            :got (format "%s: %S" major-mode faces)))
-                  (record "a Reddit comment's quoted code keeps its own indentation after the > marker"
-                          (memq 'mail-code-block (faces-at ">     (kept-indent)" 6))
-                          :got (format "%S" (save-excursion
-                                              (goto-char (point-min))
-                                              (and (search-forward "(kept-indent)" nil t)
-                                                   (buffer-substring-no-properties
-                                                    (line-beginning-position) (point)))))))
-                (let (opened)
-                  (when (derived-mode-p 'mail-thread-mode)
-                    (cl-letf (((symbol-function 'browse-url)
-                               (lambda (url &rest _) (setq opened url))))
-                      (execute-kbd-macro (kbd "C-c C-o"))))
-                  (record "C-c C-o in the thread view opens the Reddit comment at point on its page"
-                          (equal opened "https://www.reddit.com/r/test/c2.p1/")
-                          :got (format "%S in %s" opened major-mode)))
-                ;; the real column is wider than this window, so the
-                ;; thread opens again on a narrow one
-                (when (derived-mode-p 'mail-thread-mode)
-                  (execute-kbd-macro "q"))
-                (set-buffer (window-buffer (selected-window)))
-                (when (derived-mode-p 'gnus-summary-mode)
-                  ;; 32 columns with the bars of ten levels
-                  (let ((mail-thread-width 12))
-                    (execute-kbd-macro (kbd "RET"))))
-                ;; the harness inhibits redisplay, whose window change
-                ;; hooks make this call
-                (when (derived-mode-p 'mail-thread-mode)
-                  (visual-fill-column-adjust))
-                (let* ((window (get-buffer-window mail-thread-buffer-name))
-                       (margins (and window (window-margins window))))
-                  (record "the thread view wraps at its column, a right margin taking the rest of the window"
-                          (and window (memq (car margins) '(nil 0)) (cdr margins)
-                               (eql (window-body-width window) 32))
-                          :got (format "margins %S, %S of %S columns" margins
-                                       (and window (window-body-width window))
-                                       (and window (window-total-width window)))))
-                (let* ((start (and (derived-mode-p 'mail-thread-mode)
-                                   (save-excursion
-                                     (goto-char (point-min))
-                                     (and (search-forward "long comment" nil t)
-                                          (match-beginning 0)))))
-                       (words (when start
-                                (save-excursion
-                                  (goto-char start)
-                                  (let (found)
-                                    (while (re-search-forward "\\w+" (pos-eol) t)
-                                      (push (match-beginning 0) found))
-                                    (nreverse found)))))
-                       visited row)
-                  (when start
-                    (goto-char start)
-                    (dotimes (_ (1- (length words)))
-                      (execute-kbd-macro "w")
-                      (push (point) visited))
-                    (setq visited (nreverse visited)))
-                  (record "w walks a wrapped paragraph word by word, from each screen line on to the next"
-                          (and words
-                               (< 2 (count-screen-lines start (car (last words))))
-                               (equal visited (cdr words)))
-                          :got (format "words at %S, w stopped at %S" words visited))
-                  (when start
-                    (goto-char start)
-                    (setq row (cdr (posn-x-y (posn-at-point))))
-                    (execute-kbd-macro "j"))
-                  (record "j moves down one screen line of a wrapped paragraph"
-                          (and row
-                               (< start (point) (car (last words)))
-                               (eql (cdr (posn-x-y (posn-at-point))) (1+ row)))
-                          :got (format "row %S, then %S at %S" row
-                                       (cdr (posn-x-y (posn-at-point))) (point))))
-                ;; Reddit has a reply to c4 the store lacks, which the
-                ;; thread's opening fetches; its first opening a moment ago
-                ;; still counts, so the interval is lifted
-                (email-e2e--write-reddit-message (expand-file-name "1700000055.55.fixture"
-                                                                   reddit-outbox)
-                                                 "c5.p1" "Mon, 28 Sep 2026 15:00:00 +0000"
-                                                 "<p1@reddit.com> <c4.p1@reddit.com>")
-                (when (derived-mode-p 'mail-thread-mode)
-                  (execute-kbd-macro "q"))
-                (set-buffer (window-buffer (selected-window)))
-                (when (derived-mode-p 'gnus-summary-mode)
-                  (let ((reddit-thread-fetch-interval 0))
-                    (execute-kbd-macro (kbd "RET"))))
-                (cl-flet ((layout ()
-                            (with-current-buffer mail-thread-buffer-name
-                              (mapcar (lambda (message)
-                                        (cons (mail-header-id (mail-thread-message-header message))
-                                              (mail-thread-message-depth message)))
-                                      mail-thread-messages))))
-                  ;; the fetch, the read of its folder and the summary
-                  ;; run on processes and plain timers, which a timed
-                  ;; wait serves without leaving Emacs idle
-                  (with-timeout (20)
-                    (while (not (assoc "<c5.p1@reddit.com>" (layout)))
-                      (accept-process-output nil 0.05)))
-                  (record "RET on a Reddit thread fetches its newest reply and lays it out under its parent"
-                          (and (equal (layout)
-                                      '(("<p1@reddit.com>" . 0) ("<c1.p1@reddit.com>" . 1)
-                                        ("<c2.p1@reddit.com>" . 2) ("<c3.p1@reddit.com>" . 3)
-                                        ("<c4.p1@reddit.com>" . 1) ("<c5.p1@reddit.com>" . 2)))
-                               (with-current-buffer mail-thread-buffer-name
-                                 (equal (mail-header-id (mail-thread-message-header
-                                                         (mail-thread-message-at-point)))
-                                        "<c2.p1@reddit.com>")))
-                          :got (format "%S, at %S" (layout)
-                                       (with-current-buffer mail-thread-buffer-name
-                                         (mail-header-id (mail-thread-message-header
-                                                          (mail-thread-message-at-point)))))))
-                ;; Reddit holds c2 edited since, and the next opening
-                ;; writes it over its file with nothing new besides
-                (email-e2e--write-reddit-message (expand-file-name "1700000052.52.fixture"
-                                                                   reddit-outbox)
-                                                 "c2.p1" "Mon, 28 Sep 2026 12:00:00 +0000"
-                                                 "<p1@reddit.com> <c1.p1@reddit.com>" nil
-                                                 "<p>c2 as edited</p>")
-                (when (derived-mode-p 'mail-thread-mode)
-                  (execute-kbd-macro "q"))
-                (set-buffer (window-buffer (selected-window)))
-                (when (derived-mode-p 'gnus-summary-mode)
-                  (let ((reddit-thread-fetch-interval 0))
-                    (execute-kbd-macro (kbd "RET"))))
-                (cl-flet ((shows (text)
-                            (with-current-buffer mail-thread-buffer-name
-                              (save-excursion
-                                (goto-char (point-min))
-                                (and (search-forward text nil t) t)))))
-                  (with-timeout (20)
-                    (while (not (shows "c2 as edited"))
-                      (accept-process-output nil 0.05)))
-                  (record "RET on a Reddit thread shows a comment edited since in its newest text"
-                          (and (shows "c2 as edited") (not (shows "long comment")))
-                          :got (with-current-buffer mail-thread-buffer-name
-                                 (format "%s: %S" major-mode
-                                         (buffer-substring-no-properties
-                                          (point-min) (min (point-max) 300))))))
-                ;; the scores as the last fetch saved them: Reddit hides
-                ;; c3's, c4 came after that fetch, and c5 is below zero
-                (make-directory (expand-file-name ".nnmaildir" reddit-dir) t)
-                (with-temp-file (expand-file-name ".nnmaildir/reddit-scores" reddit-dir)
-                  (prin1 '(("<c1.p1@reddit.com>" 5 1) ("<c2.p1@reddit.com>" 3 -1)
-                           ("<c3.p1@reddit.com>" nil nil) ("<c5.p1@reddit.com>" -7 nil)
-                           ("<p1@reddit.com>" 22 nil))
-                         (current-buffer)))
-                (when (derived-mode-p 'mail-thread-mode)
-                  (execute-kbd-macro "q"))
-                (set-buffer (window-buffer (selected-window)))
-                (when (derived-mode-p 'gnus-summary-mode)
-                  (execute-kbd-macro (kbd "RET")))
-                (cl-flet ((scores ()
-                            (with-current-buffer mail-thread-buffer-name
-                              (mapcar (lambda (message)
-                                        (save-excursion
-                                          (goto-char (mail-thread-message-marker message))
-                                          (let* ((slot (text-property-not-all
-                                                        (point) (pos-eol) 'mail-thread-line nil))
-                                                 (shown (and slot (get-text-property slot 'display))))
-                                            (list (mail-header-id
-                                                   (mail-thread-message-header message))
-                                                  (and shown (substring-no-properties shown))
-                                                  (and shown (< 2 (length shown))
-                                                       (get-text-property 2 'face shown))))))
-                                      mail-thread-messages))))
-                  (record "RET on a Reddit thread shows each message's score on its line, the login's votes in their colors"
-                          (equal (scores)
-                                 '(("<p1@reddit.com>" "  ↑22" reddit-score)
-                                   ("<c1.p1@reddit.com>" "  ↑5" reddit-upvoted)
-                                   ("<c2.p1@reddit.com>" "  ↑3" reddit-downvoted)
-                                   ("<c3.p1@reddit.com>" "" nil)
-                                   ("<c4.p1@reddit.com>" "" nil)
-                                   ("<c5.p1@reddit.com>" "  ↓7" reddit-negative-score)))
-                          :got (format "%S" (scores)))
-                  ;; the next opening's fetch brings no reply, only scores:
-                  ;; c3's shows, and the login voted the post up elsewhere
-                  (with-temp-file reddit-scores-next
-                    (prin1 '(("<c1.p1@reddit.com>" 5 1) ("<c2.p1@reddit.com>" 3 -1)
-                             ("<c3.p1@reddit.com>" 4 nil) ("<c5.p1@reddit.com>" -7 nil)
-                             ("<p1@reddit.com>" 23 1))
-                           (current-buffer)))
-                  (when (derived-mode-p 'mail-thread-mode)
-                    (execute-kbd-macro "q"))
-                  (set-buffer (window-buffer (selected-window)))
-                  (when (derived-mode-p 'gnus-summary-mode)
-                    (let ((reddit-thread-fetch-interval 0))
-                      (execute-kbd-macro (kbd "RET"))))
-                  (let ((laid-out (buffer-local-value 'mail-thread-messages
-                                                      (get-buffer mail-thread-buffer-name))))
-                    (with-timeout (20)
-                      (while (not (equal (cadr (car (scores))) "  ↑23"))
-                        (accept-process-output nil 0.05)))
-                    (record "a Reddit fetch that brings only scores draws them on the open thread's lines"
-                            (and (equal (car (scores)) '("<p1@reddit.com>" "  ↑23" reddit-upvoted))
-                                 (equal (nth 3 (scores)) '("<c3.p1@reddit.com>" "  ↑4" reddit-score))
-                                 ;; drawn again, not laid out again
-                                 (eq laid-out (buffer-local-value 'mail-thread-messages
-                                                                  (get-buffer mail-thread-buffer-name))))
-                            :got (format "%S" (scores))))
-                  ;; , k and , j post through a stand-in for osascript, which
-                  ;; logs each vote and answers as Reddit answers one
-                  (let* ((votes (expand-file-name "reddit-votes" e2e-work-dir))
-                         (reddit-api-program (expand-file-name "osascript-votes" e2e-work-dir))
-                         (c3 (seq-find (lambda (message)
-                                         (equal (mail-header-id (mail-thread-message-header message))
-                                                "<c3.p1@reddit.com>"))
-                                       (buffer-local-value 'mail-thread-messages
-                                                           (get-buffer mail-thread-buffer-name)))))
-                    (with-temp-file reddit-api-program
-                      (insert "#!/bin/sh\n"
-                              "for arg; do path=$form; form=$arg; done\n"
-                              "printf '%s %s\\n' \"$path\" \"$form\" >> '" votes "'\n"
-                              "printf 'HTTP 200\\n{}\\n'\n"))
-                    (set-file-modes reddit-api-program #o755)
-                    (cl-flet* ((logged ()
-                                 (when (file-exists-p votes)
-                                   (with-temp-buffer
-                                     (insert-file-contents votes)
-                                     (split-string (buffer-string) "\n" t))))
-                               ;; what the stand-in logged, once COUNT votes came
-                               (sent (count)
-                                 (with-timeout (10)
-                                   (while (< (length (logged)) count)
-                                     (accept-process-output nil 0.05)))
-                                 (logged)))
-                      (when (and c3 (derived-mode-p 'mail-thread-mode))
-                        (goto-char (mail-thread-message-marker c3))
-                        (execute-kbd-macro (kbd ", k")))
-                      (let ((shown (nth 3 (scores))))
-                        (record ", k on a Reddit comment in the thread view votes it up through the browser, its line showing the vote at once"
-                                (and (equal shown '("<c3.p1@reddit.com>" "  ↑5" reddit-upvoted))
-                                     (equal (sent 1) '("/api/vote id=t1_c3&dir=1&api_type=json")))
-                                :got (format "line %S, sent %S" shown (sent 1))))
-                      (when (derived-mode-p 'mail-thread-mode)
-                        (execute-kbd-macro (kbd ", k")))
-                      (let ((shown (nth 3 (scores))))
-                        (record ", k again on the comment takes the vote back"
-                                (and (equal shown '("<c3.p1@reddit.com>" "  ↑4" reddit-score))
-                                     (equal (nth 1 (sent 2)) "/api/vote id=t1_c3&dir=0&api_type=json"))
-                                :got (format "line %S, sent %S" shown (sent 2))))
-                      (when (derived-mode-p 'mail-thread-mode)
-                        (execute-kbd-macro "q"))
-                      (set-buffer (window-buffer (selected-window)))
-                      (when-let* (((derived-mode-p 'gnus-summary-mode))
-                                  (data (seq-find (lambda (data)
-                                                    (equal (mail-header-id (gnus-data-header data))
-                                                           "<c3.p1@reddit.com>"))
-                                                  gnus-newsgroup-data)))
-                        (gnus-summary-goto-subject (gnus-data-number data))
-                        (execute-kbd-macro (kbd ", j")))
-                      (record ", j on a Reddit comment in the summary votes it down"
-                              (equal (nth 2 (sent 3)) "/api/vote id=t1_c3&dir=-1&api_type=json")
-                              :got (format "%s, sent %S" major-mode (sent 3)))
-                      ;; the cases after read the scores alone
-                      (clrhash reddit-votes))))
-                (when (derived-mode-p 'mail-thread-mode)
-                  (execute-kbd-macro "q"))
-                (set-buffer (window-buffer (selected-window)))
-                (when (derived-mode-p 'gnus-summary-mode)
-                  (gnus-summary-exit-no-update))
                 ;; the stand-in notmuch answers with the archive's copy,
                 ;; and a hit maps to its group only once that group loaded
                 (write-region "" nil load-hold)
@@ -2198,323 +1605,6 @@ buffers, summary and queued files the cases leave are cleared after."
                                      (mapcar #'mail-header-subject gnus-newsgroup-headers)))
                 (when (derived-mode-p 'gnus-summary-mode)
                   (gnus-summary-exit-no-update))
-                ;; a reply to the newest comment, c5, drafted where the
-                ;; thread is read: a stand-in for osascript takes the post,
-                ;; and Reddit's side of it, c6, comes with the next fetch
-                (let ((posted (expand-file-name "reddit-posted/" e2e-work-dir))
-                      (calls (expand-file-name "reddit-api-calls" e2e-work-dir))
-                      (reddit-api-program (expand-file-name "osascript" e2e-work-dir))
-                      errors)
-                  (make-directory posted t)
-                  (email-e2e--write-reddit-message
-                   (expand-file-name "1700000056.56.fixture" posted)
-                   "c6.p1" "Mon, 28 Sep 2026 16:00:00 +0000"
-                   "<p1@reddit.com> <c4.p1@reddit.com> <c5.p1@reddit.com>" nil "<p>my reply</p>")
-                  (with-temp-file reddit-api-program
-                    (insert "#!/bin/sh\n"
-                            "for arg; do path=$form; form=$arg; done\n"
-                            "printf '%s\\n%s\\n' \"$path\" \"$form\" > '" calls "'\n"
-                            "mv '" posted "'* '" reddit-outbox "'\n"
-                            "printf 'HTTP 200\\n{\"json\": {\"errors\": []}}\\n'\n"))
-                  (set-file-modes reddit-api-program #o755)
-                  (cl-flet* ((view () (get-buffer mail-thread-buffer-name))
-                             ;; keys that signal fail their case, not the cases after
-                             (press (keys)
-                               (condition-case err
-                                   (execute-kbd-macro keys)
-                                 (error (push (cons keys (error-message-string err)) errors))))
-                             (message-at (id)
-                               (seq-find (lambda (message)
-                                           (equal (mail-header-id (mail-thread-message-header message))
-                                                  id))
-                                         (buffer-local-value 'mail-thread-messages (view))))
-                             (goto-article (id)
-                               (gnus-summary-goto-subject
-                                (gnus-data-number
-                                 (seq-find (lambda (data)
-                                             (equal (mail-header-id (gnus-data-header data)) id))
-                                           gnus-newsgroup-data))))
-                             (draft () (buffer-local-value 'mail-thread-draft (view)))
-                             (draft-text ()
-                               (with-current-buffer (view)
-                                 (let ((text (overlay-get mail-thread-draft 'reddit-reply-text)))
-                                   (buffer-substring-no-properties (overlay-start text)
-                                                                   (overlay-end text)))))
-                             (header ()
-                               (with-current-buffer (view)
-                                 (if (stringp header-line-format)
-                                     header-line-format
-                                   (apply #'concat header-line-format))))
-                             (layout ()
-                               (mapcar (lambda (message)
-                                         (cons (mail-header-id (mail-thread-message-header message))
-                                               (mail-thread-message-depth message)))
-                                       (buffer-local-value 'mail-thread-messages (view)))))
-                    (unwind-protect
-                        (progn
-                          (gnus-group-jump-to-group reddit-group)
-                          (execute-kbd-macro (kbd "RET"))
-                          (when (derived-mode-p 'gnus-summary-mode)
-                            (goto-article "<c5.p1@reddit.com>")
-                            (execute-kbd-macro (kbd "RET")))
-                          (when (derived-mode-p 'mail-thread-mode)
-                            (press "r"))
-                          (let ((c5 (and (view) (message-at "<c5.p1@reddit.com>"))))
-                            (record "r on a Reddit comment in the thread view drafts a reply below its body, typing at once"
-                                    (and c5 (draft) (evil-insert-state-p)
-                                         (with-current-buffer (view)
-                                           (and (eql (overlay-end mail-thread-draft) (point-max))
-                                                (string-suffix-p
-                                                 "body of c5.p1\n\n"
-                                                 (buffer-substring-no-properties
-                                                  (mail-thread-body-start c5)
-                                                  (overlay-start mail-thread-draft)))
-                                                (equal (substring-no-properties
-                                                        (get-char-property (point) 'line-prefix))
-                                                       "│ │ │ ")))
-                                         (string-match-p "Reply to u/ann.*C-c C-c submit.*C-c C-k abort"
-                                                         (header)))
-                                    :got (format "%s in %s, header %S, draft %S" major-mode evil-state
-                                                 (and (view) (header))
-                                                 (and (draft) (with-current-buffer (view)
-                                                                (buffer-substring-no-properties
-                                                                 (overlay-start mail-thread-draft)
-                                                                 (point-max)))))))
-                          ;; typing with no draft would run the view's keys
-                          (when (and (draft) (evil-insert-state-p))
-                            (press "great 1st quote"))
-                          (record "the draft types q, g, 1 and the space, which the view binds to commands"
-                                  (and (draft) (equal (draft-text) "great 1st quote\n"))
-                                  :got (format "%S, errors %S" (and (draft) (draft-text)) errors))
-                          (when (draft)
-                            (press (vconcat [escape] "dd" "imy reply")))
-                          (record "dd in the draft deletes its line and i types again, where the view marks and ignores"
-                                  (and (draft) (equal (draft-text) "my reply\n") (evil-insert-state-p))
-                                  :got (format "%S in %s, errors %S" (and (draft) (draft-text))
-                                               evil-state errors))
-                          ;; a y nothing asks for would start a yank
-                          (let ((typed (and (draft) (not (string-blank-p (draft-text))))))
-                            (when (draft)
-                              (press (kbd (if typed "C-c C-k y" "C-c C-k"))))
-                            (record "C-c C-k drops a draft holding text once asked, and the view reads as before"
-                                    (and typed (not (draft)) (evil-normal-state-p)
-                                         (with-current-buffer (view)
-                                           (and buffer-read-only (not reddit-reply-mode)
-                                                (stringp header-line-format)
-                                                (not (text-property-not-all (point-min) (point-max)
-                                                                            'read-only nil)))))
-                                    :got (format "draft %S in %s, header %S" (draft) evil-state (header))))
-                          (when (and (not (draft)) (derived-mode-p 'mail-thread-mode))
-                            (press "rmy reply"))
-                          (when (draft)
-                            (press (kbd "C-c C-c")))
-                          (with-timeout (20)
-                            (while (not (assoc "<c6.p1@reddit.com>" (layout)))
-                              (accept-process-output nil 0.05)))
-                          (let ((call (with-temp-buffer
-                                        (when (file-exists-p calls)
-                                          (insert-file-contents calls))
-                                        (buffer-string))))
-                            (record "C-c C-c posts the reply through the browser, and the thread's fetch lays it out under c5"
-                                    (and (equal call (concat "/api/comment\n"
-                                                             "thing_id=t1_c5&text=my%20reply&api_type=json\n"))
-                                         (equal (car (last (layout))) '("<c6.p1@reddit.com>" . 3))
-                                         (not (draft))
-                                         (buffer-local-value 'buffer-read-only (view)))
-                                    :got (format "call %S, layout %S, draft %S, errors %S"
-                                                 call (layout) (draft) errors)))
-                          (when (derived-mode-p 'mail-thread-mode)
-                            (press "q"))
-                          (set-buffer (window-buffer (selected-window)))
-                          (when (derived-mode-p 'gnus-summary-mode)
-                            (goto-article "<c4.p1@reddit.com>")
-                            (press "r"))
-                          (let ((c5 (and (view) (message-at "<c5.p1@reddit.com>"))))
-                            (record "r on a Reddit comment in the summary opens the thread view, the draft below the comment"
-                                    (and (derived-mode-p 'mail-thread-mode) c5 (draft)
-                                         (eql (overlay-end (draft))
-                                              (marker-position (mail-thread-message-marker c5))))
-                                    :got (format "%s, draft %S, errors %S" major-mode (draft) errors)))
-                          (let ((drafted (draft)))
-                            (when drafted
-                              (press (kbd "C-c C-k")))
-                            (record "C-c C-k drops an empty draft unasked"
-                                    (and drafted (not (draft)) (derived-mode-p 'mail-thread-mode))
-                                    :got (format "%s, draft %S, errors %S" major-mode (draft) errors)))
-                          ;; Reddit has a reply to the post the store lacks, and the
-                          ;; view's opening fetched the thread within the interval
-                          (email-e2e--write-reddit-message
-                           (expand-file-name "1700000057.57.fixture" reddit-outbox)
-                           "c7.p1" "Mon, 28 Sep 2026 17:00:00 +0000" "<p1@reddit.com>")
-                          (let ((said (with-current-buffer (messages-buffer) (point-max-marker)))
-                                (c5 (and (view) (message-at "<c5.p1@reddit.com>"))))
-                            (when (and c5 (derived-mode-p 'mail-thread-mode))
-                              (goto-char (mail-thread-message-marker c5))
-                              (press "gr"))
-                            (with-timeout (20)
-                              (while (not (assoc "<c7.p1@reddit.com>" (layout)))
-                                (accept-process-output nil 0.05)))
-                            (let ((here (with-current-buffer (view)
-                                          (mail-header-id (mail-thread-message-header
-                                                           (mail-thread-message-at-point)))))
-                                  (told (with-current-buffer (messages-buffer)
-                                          (buffer-substring-no-properties said (point-max)))))
-                              (record "g r fetches a Reddit thread again within the interval, its new reply laid out, point kept"
-                                      (and (equal (car (last (layout))) '("<c7.p1@reddit.com>" . 1))
-                                           (equal here "<c5.p1@reddit.com>")
-                                           (string-match-p "^1 new reply$" told))
-                                      :got (format "layout %S, at %S, said %S, errors %S"
-                                                   (layout) here told errors))))
-                          ;; a fetch of all of r.test brought c8 since, and Reddit
-                          ;; has nothing newer for the thread
-                          (email-e2e--write-reddit-message
-                           (expand-file-name "new/1700000058.58.fixture" reddit-dir)
-                           "c8.p1" "Mon, 28 Sep 2026 18:00:00 +0000" "<p1@reddit.com>")
-                          (let ((said (with-current-buffer (messages-buffer) (point-max-marker))))
-                            (when (derived-mode-p 'mail-thread-mode)
-                              (press "gr"))
-                            (with-timeout (20)
-                              (while (not (assoc "<c8.p1@reddit.com>" (layout)))
-                                (accept-process-output nil 0.05)))
-                            (let ((told (with-current-buffer (messages-buffer)
-                                          (buffer-substring-no-properties said (point-max)))))
-                              (record "g r lays out what the store got meanwhile, and says the thread is up to date when Reddit has nothing new"
-                                      (and (equal (car (last (layout))) '("<c8.p1@reddit.com>" . 1))
-                                           (string-match-p "^The thread is up to date$" told)
-                                           (not (string-match-p "new repl" told)))
-                                      :got (format "layout %S, said %S, errors %S" (layout) told errors))))
-                          ;; the layout rendered c5, the message at point
-                          (let* ((c4 (and (view) (message-at "<c4.p1@reddit.com>")))
-                                 (c5 (and (view) (message-at "<c5.p1@reddit.com>")))
-                                 (rendered (and c4 c5 (with-current-buffer (view)
-                                                        (mail-thread-rendered-p c5))))
-                                 stops)
-                            (when (and rendered (derived-mode-p 'mail-thread-mode))
-                              (goto-char (+ 3 (mail-thread-body-start c5)))
-                              (press "[[")
-                              (push (point) stops)
-                              (press "[[")
-                              (push (point) stops))
-                            (setq stops (nreverse stops))
-                            (record "[[ from inside a body goes to its message's line first, then to the message before"
-                                    (and rendered
-                                         (equal stops (list (marker-position (mail-thread-message-marker c5))
-                                                            (marker-position (mail-thread-message-marker c4)))))
-                                    :got (format "rendered %S, stops %S, errors %S" rendered stops errors)))
-                          ;; a fetch of all of r.test brought a chain of replies
-                          ;; under c6, down to the tenth level Reddit nests
-                          (let ((above (list "<p1@reddit.com>" "<c4.p1@reddit.com>"
-                                             "<c5.p1@reddit.com>" "<c6.p1@reddit.com>")))
-                            (dotimes (i 7)
-                              (let ((id (format "c%d.p1" (+ 9 i))))
-                                (email-e2e--write-reddit-message
-                                 (expand-file-name (format "new/%d.%d.fixture" (+ 1700000059 i) (+ 59 i))
-                                                   reddit-dir)
-                                 id (format "Mon, 28 Sep 2026 19:%02d:00 +0000" i)
-                                 (string-join above " "))
-                                (setq above (append above (list (format "<%s@reddit.com>" id)))))))
-                          (when (derived-mode-p 'mail-thread-mode)
-                            (press "gr"))
-                          (with-timeout (20)
-                            (while (not (assoc "<c15.p1@reddit.com>" (layout)))
-                              (accept-process-output nil 0.05)))
-                          (let ((bars (mapcar (lambda (n)
-                                                (when-let* ((message (message-at (format "<c%d.p1@reddit.com>" n))))
-                                                  (with-current-buffer (view)
-                                                    (seq-count (lambda (char) (eq char ?│))
-                                                               (or (get-text-property
-                                                                    (mail-thread-message-marker message) 'line-prefix)
-                                                                   "")))))
-                                              (number-sequence 9 15))))
-                            (record "replies past six levels keep an indent of their own, down to the tenth Reddit nests"
-                                    (equal bars '(4 5 6 7 8 9 10))
-                                    :got (format "bars %S, layout %S, errors %S" bars (layout) errors))))
-                      ;; a case that failed midway leaves no draft to the rest
-                      (when-let* ((buffer (view)))
-                        (with-current-buffer buffer
-                          (when mail-thread-draft
-                            (setq reddit-reply-posting nil)
-                            (reddit-reply-end))))))
-                  (when (derived-mode-p 'mail-thread-mode)
-                    (execute-kbd-macro "q"))
-                  (set-buffer (window-buffer (selected-window)))
-                  (when (derived-mode-p 'gnus-summary-mode)
-                    (gnus-summary-exit-no-update)))
-                ;; , o r on a reply whose thread no group holds fetches the
-                ;; thread into its subreddit's group, made if need be, and
-                ;; goes there once it came in
-                (cl-flet ((inbox ()
-                            ;; the inbox's summary, entered or selected again
-                            (delete-other-windows)
-                            (switch-to-buffer gnus-group-buffer)
-                            (gnus-group-jump-to-group reddit-inbox-group)
-                            (execute-kbd-macro (kbd "RET"))
-                            (and (derived-mode-p 'gnus-summary-mode) (current-buffer)))
-                          (jump (id group)
-                            ;; , o r on ID, then the group and message on show once
-                            ;; GROUP's summary is
-                            (email-e2e--goto-id id)
-                            (execute-kbd-macro (kbd ", o r"))
-                            (with-timeout (20)
-                              (while (not (equal (buffer-name (window-buffer (selected-window)))
-                                                 (gnus-summary-buffer-name group)))
-                                (accept-process-output nil 0.05)))
-                            (set-buffer (window-buffer (selected-window)))
-                            (and (derived-mode-p 'gnus-summary-mode)
-                                 (list gnus-newsgroup-name
-                                       (mail-header-id (gnus-summary-article-header)))))
-                          (serve (post)
-                            ;; POST and its reply, what Reddit sends of the thread
-                            (email-e2e--write-reddit-message
-                             (expand-file-name (format "1700000070.%s.fixture" post) reddit-outbox)
-                             post "Mon, 28 Sep 2026 14:30:00 +0000")
-                            (email-e2e--write-reddit-message
-                             (expand-file-name (format "1700000071.%s.fixture" post) reddit-outbox)
-                             (format "c%s.%s" (substring post 1) post) "Mon, 28 Sep 2026 15:00:00 +0000"
-                             (format "<%s@reddit.com>" post))))
-                  (serve "p9")
-                  (let ((shown (and (inbox) (jump "<c9.p9@reddit.com>" reddit-group))))
-                    (record ", o r on a reply whose thread its subreddit's group lacks fetches it there, then goes to it"
-                            (equal shown (list reddit-group "<c9.p9@reddit.com>"))
-                            :got (format "%S" shown)))
-                  (when (derived-mode-p 'gnus-summary-mode)
-                    (gnus-summary-exit-no-update))
-                  (serve "p7")
-                  (let* ((other "nnmaildir+reddit:r.other")
-                         (shown (and (inbox) (jump "<c7.p7@reddit.com>" other))))
-                    (record ", o r on a reply of a subreddit no group reads makes its group, fetches the thread there, goes to it"
-                            (and (equal shown (list other "<c7.p7@reddit.com>"))
-                                 (equal (gnus-group-topic other) "Lists")
-                                 (eql (gnus-group-level other) (1+ gnus-activate-level)))
-                            :got (format "%S, topic %S, level %S" shown
-                                         (gnus-group-topic other) (gnus-group-level other))))
-                  (when (derived-mode-p 'gnus-summary-mode)
-                    (gnus-summary-exit-no-update))
-                  ;; Reddit sends p6 without the reply
-                  (let ((summary (inbox))
-                        (logged (with-current-buffer (messages-buffer) (point-max-marker)))
-                        (said ""))
-                    (when summary
-                      (email-e2e--goto-id "<c6.p6@reddit.com>")
-                      (execute-kbd-macro (kbd ", o r"))
-                      (with-timeout (20)
-                        (while (not (string-match-p
-                                     "^No subreddit"
-                                     (setq said (with-current-buffer (messages-buffer)
-                                                  (buffer-substring-no-properties logged (point-max))))))
-                          (accept-process-output nil 0.05))))
-                    ;; message curls the apostrophe
-                    (record ", o r says so when the thread came without the reply, and the inbox stays"
-                            (and summary
-                                 (eq (window-buffer (selected-window)) summary)
-                                 (string-match-p "^Fetching the thread into r\\.test\\.\\.\\.$" said)
-                                 (string-match-p (concat "^No subreddit.s group holds this message; "
-                                                         "C-c C-o opens it on Reddit$")
-                                                 said))
-                            :got (format "%S, said %S" (window-buffer (selected-window)) said))
-                    (when (buffer-live-p summary)
-                      (set-buffer summary)
-                      (gnus-summary-exit-no-update))))
                 ;; entering a label is where Gnus asks nnmaildir for it
                 (gnus-group-jump-to-group "nnmaildir+gmail:emacs")
                 (execute-kbd-macro (kbd "RET"))
@@ -3124,6 +2214,157 @@ buffers, summary and queued files the cases leave are cleared after."
                   (record "v on a link of the article buffer selects text instead of following it"
                           (equal got '(visual nil))
                           :got (format "state and followed: %S" got)))
+                ;; the thread view lays a deep thread out in reply order,
+                ;; each reply under the one it answers, the summary's
+                ;; newest subthread first notwithstanding
+                (delete-other-windows)
+                (switch-to-buffer "*Summary nnmaildir+gmail:html*")
+                (email-e2e--goto-id "<deep-2@fixture.example>")
+                (execute-kbd-macro (kbd "RET"))
+                (redisplay t)
+                (let ((layout (and (derived-mode-p 'mail-thread-mode)
+                                   (mapcar (lambda (message)
+                                             (list (mail-header-id (mail-thread-message-header message))
+                                                   (when-let* ((guides (get-text-property
+                                                                        (mail-thread-message-marker message)
+                                                                        'line-prefix)))
+                                                     (substring-no-properties guides))))
+                                           mail-thread-messages))))
+                  (record "RET on a reply lists its thread in reply order, a guide bar a level"
+                          (equal layout '(("<deep-0@fixture.example>" nil)
+                                          ("<deep-1@fixture.example>" "│ ")
+                                          ("<deep-2@fixture.example>" "│ │ ")
+                                          ("<deep-3@fixture.example>" "│ │ │ ")
+                                          ("<deep-4@fixture.example>" "│ ")))
+                          :got (format "%s: %S" major-mode layout)))
+                (let ((bars (string-width (mail-thread-guides 2)))
+                      (plain (wrap-columns "long reply" 0))
+                      (quoted (wrap-columns "long quote" 2)))
+                  (record "a long line two deep wraps right of its two guide bars"
+                          (and (< 1 (length plain))
+                               (seq-every-p (lambda (column) (eql column bars)) plain))
+                          :got (format "columns %S, bars %d wide, wrap-prefix %S" plain bars
+                                       (save-excursion
+                                         (goto-char (point-min))
+                                         (and (search-forward "long reply" nil t)
+                                              (get-text-property (point) 'wrap-prefix)))))
+                  (record "a long quote two deep wraps right of its > marker"
+                          (and (< 1 (length quoted))
+                               (seq-every-p (lambda (column) (eql column (+ bars 2))) quoted))
+                          :got (format "columns %S, bars %d wide" quoted bars)))
+                (cl-flet ((faces-at (text &optional offset)
+                            (save-excursion
+                              (goto-char (point-min))
+                              (and (search-forward text nil t)
+                                   (ensure-list (get-text-property
+                                                 (+ (match-beginning 0) (or offset 0)) 'face))))))
+                  (let ((faces (list (faces-at "inline-code")
+                                     (faces-at "setq fixture-code")
+                                     ;; the newline that reaches the window edge
+                                     (faces-at "(indented-call)\n" (length "(indented-call)")))))
+                    (record "a reply shows inline code in mail-code and its last code block in mail-code-block to the edge"
+                            (equal faces '((mail-code) (mail-code-block) (mail-code-block)))
+                            :got (format "%s: %S" major-mode faces)))
+                  (record "a reply's quoted code keeps its own indentation after the > marker"
+                          (memq 'mail-code-block (faces-at ">     (kept-indent)" 6))
+                          :got (format "%S" (save-excursion
+                                              (goto-char (point-min))
+                                              (and (search-forward "(kept-indent)" nil t)
+                                                   (buffer-substring-no-properties
+                                                    (line-beginning-position) (point)))))))
+                ;; the reply RET opened is the one rendered
+                (let* ((messages (and (derived-mode-p 'mail-thread-mode) mail-thread-messages))
+                       (above (nth 1 messages))
+                       (entry (nth 2 messages))
+                       (rendered (and entry (mail-thread-rendered-p entry)))
+                       stops)
+                  (when rendered
+                    (goto-char (+ 3 (mail-thread-body-start entry)))
+                    (execute-kbd-macro "[[")
+                    (push (point) stops)
+                    (execute-kbd-macro "[[")
+                    (push (point) stops))
+                  (setq stops (nreverse stops))
+                  (record "[[ from inside a body goes to its message's line first, then to the message before"
+                          (and rendered
+                               (equal stops (list (marker-position (mail-thread-message-marker entry))
+                                                  (marker-position (mail-thread-message-marker above)))))
+                          :got (format "rendered %S, stops %S" rendered stops)))
+                ;; the real column is wider than this window, so the
+                ;; thread opens again on a narrow one
+                (when (derived-mode-p 'mail-thread-mode)
+                  (execute-kbd-macro "q"))
+                (set-buffer (window-buffer (selected-window)))
+                (when (derived-mode-p 'gnus-summary-mode)
+                  ;; 32 columns with the bars of ten levels
+                  (let ((mail-thread-width 12))
+                    (execute-kbd-macro (kbd "RET"))))
+                ;; the harness inhibits redisplay, whose window change
+                ;; hooks make this call
+                (when (derived-mode-p 'mail-thread-mode)
+                  (visual-fill-column-adjust))
+                (let* ((window (get-buffer-window mail-thread-buffer-name))
+                       (margins (and window (window-margins window))))
+                  (record "the thread view wraps at its column, a right margin taking the rest of the window"
+                          (and window (memq (car margins) '(nil 0)) (cdr margins)
+                               (eql (window-body-width window) 32))
+                          :got (format "margins %S, %S of %S columns" margins
+                                       (and window (window-body-width window))
+                                       (and window (window-total-width window)))))
+                (let* ((start (and (derived-mode-p 'mail-thread-mode)
+                                   (save-excursion
+                                     (goto-char (point-min))
+                                     (and (search-forward "long reply" nil t)
+                                          (match-beginning 0)))))
+                       (words (when start
+                                (save-excursion
+                                  (goto-char start)
+                                  (let (found)
+                                    (while (re-search-forward "\\w+" (pos-eol) t)
+                                      (push (match-beginning 0) found))
+                                    (nreverse found)))))
+                       visited row)
+                  (when start
+                    (goto-char start)
+                    (dotimes (_ (1- (length words)))
+                      (execute-kbd-macro "w")
+                      (push (point) visited))
+                    (setq visited (nreverse visited)))
+                  (record "w walks a wrapped paragraph word by word, from each screen line on to the next"
+                          (and words
+                               (< 2 (count-screen-lines start (car (last words))))
+                               (equal visited (cdr words)))
+                          :got (format "words at %S, w stopped at %S" words visited))
+                  (when start
+                    (goto-char start)
+                    (setq row (cdr (posn-x-y (posn-at-point))))
+                    (execute-kbd-macro "j"))
+                  (record "j moves down one screen line of a wrapped paragraph"
+                          (and row
+                               (< start (point) (car (last words)))
+                               (eql (cdr (posn-x-y (posn-at-point))) (1+ row)))
+                          :got (format "row %S, then %S at %S" row
+                                       (cdr (posn-x-y (posn-at-point))) (point))))
+                ;; a chain of replies a level deeper than the view indents
+                (when (derived-mode-p 'mail-thread-mode)
+                  (execute-kbd-macro "q"))
+                (set-buffer (window-buffer (selected-window)))
+                (when (derived-mode-p 'gnus-summary-mode)
+                  (email-e2e--goto-id "<chain-0@fixture.example>")
+                  (execute-kbd-macro (kbd "RET")))
+                (let ((bars (and (derived-mode-p 'mail-thread-mode)
+                                 (mapcar (lambda (message)
+                                           (seq-count (lambda (char) (eq char ?│))
+                                                      (or (get-text-property
+                                                           (mail-thread-message-marker message)
+                                                           'line-prefix)
+                                                          "")))
+                                         mail-thread-messages))))
+                  (record "replies past six levels keep an indent of their own, down to the tenth, and deeper ones stay at ten"
+                          (equal bars '(0 1 2 3 4 5 6 7 8 9 10 10))
+                          :got (format "%s: bars %S" major-mode bars)))
+                (when (derived-mode-p 'mail-thread-mode)
+                  (execute-kbd-macro "q"))
                 ;; the thread and the article open right of the summary,
                 ;; and a window left of Gnus keeps its width while Gnus
                 ;; lays out again: every read forces the article layout,
@@ -4868,16 +4109,10 @@ buffers, summary and queued files the cases leave are cleared after."
           (stop-mail-load))
         (when (file-exists-p load-hold)
           (delete-file load-hold))
-        ;; a feed download or a news fetch left waiting for go, and the
-        ;; periodic download
+        ;; a news fetch left waiting for news-go
         (dolist (process (process-list))
-          (when (or (string-prefix-p "feed " (process-name process))
-                    (string-prefix-p "news-fetch" (process-name process))
-                    (string-prefix-p "reddit-fetch" (process-name process)))
+          (when (string-prefix-p "news-fetch" (process-name process))
             (delete-process process)))
-        (when (timerp (bound-and-true-p feed-fetch-timer))
-          (cancel-timer feed-fetch-timer)
-          (setq feed-fetch-timer nil))
         (when (gnus-alive-p)
           ;; a search summary a case left behind, which returns to the
           ;; summary it was opened from
@@ -4891,10 +4126,9 @@ buffers, summary and queued files the cases leave are cleared after."
             (when-let* ((summary (get-buffer name)))
               (with-current-buffer summary
                 (gnus-summary-exit-no-update))))
-          (dolist (group (list feed-group news-group reddit-group))
-            (when-let* ((summary (get-buffer (gnus-summary-buffer-name group))))
-              (with-current-buffer summary
-                (gnus-summary-exit-no-update))))
+          (when-let* ((summary (get-buffer (gnus-summary-buffer-name news-group))))
+            (with-current-buffer summary
+              (gnus-summary-exit-no-update)))
           (with-current-buffer gnus-group-buffer
             (gnus-group-exit)))
         (when-let* ((beside (get-buffer "*beside*")))

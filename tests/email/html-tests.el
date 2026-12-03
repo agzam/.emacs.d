@@ -31,14 +31,6 @@ RENDERER defaults to `render-mail-html'."
   "Faces OFFSET characters into the first STRING in TEXT, as a list."
   (ensure-list (get-text-property (+ (string-search string text) (or offset 0)) 'face text)))
 
-(defmacro html-tests-in-group (group parameters &rest body)
-  "Run BODY while Gnus reads GROUP, with PARAMETERS as `gnus-parameters'."
-  (declare (indent 2))
-  `(let ((gnus-newsgroup-name ,group)
-         (gnus-newsrc-hashtb (gnus-make-hashtable))
-         (gnus-parameters ,parameters))
-     ,@body))
-
 (defmacro html-tests-with-theme (background text &rest body)
   "Run BODY under a theme of BACKGROUND and TEXT colors.
 The code face gets its background back after."
@@ -79,16 +71,12 @@ The code face gets its background back after."
   (concat "<p>Run <code>(setq inline 1)</code> first:</p>\n"
           "<pre><code>(setq answer &quot;yes&quot;)\n  (indented)\n</code></pre>\n"
           "<p>after</p>")
-  "Inline code and a code block, as Reddit writes them.")
+  "Inline code and a code block.")
 
 (defvar html-tests-quoted-code
   (concat "<blockquote><pre><code>  (defun first ()\n    (body))\n</code></pre>"
           "<p>quoted</p><pre><code>later\n    indented\n</code></pre></blockquote>")
   "A quote opening on a code block, and a code block further in.")
-
-(defvar html-tests-emacs-lisp
-  '(("\\`nnmaildir\\+reddit:r\\.test\\'" (mail-code-major-mode . emacs-lisp-mode)))
-  "Parameters that highlight the code blocks of r.test as Emacs Lisp.")
 
 (describe "render-mail-html"
   (it "draws each blockquote level as a > marker"
@@ -186,21 +174,6 @@ The code face gets its background back after."
       (expect (substring-no-properties text) :to-equal "  plain\n    text\n\nafter\n\n")
       (expect (html-tests-faces text "  plain") :to-equal '(fixed-pitch))
       (expect (html-tests-faces text "after") :to-be nil)))
-  (it "highlights a code block as the group's mail-code-major-mode, in front of the block's face"
-    (html-tests-in-group "nnmaildir+reddit:r.test" html-tests-emacs-lisp
-      (let ((text (html-tests-render html-tests-code)))
-        (expect (html-tests-faces text "setq answer")
-                :to-equal '(font-lock-keyword-face mail-code-block))
-        (expect (html-tests-faces text "\"yes\"")
-                :to-equal '(font-lock-string-face mail-code-block))
-        (expect (html-tests-faces text "(setq answer") :to-equal '(mail-code-block))
-        ;; inline code stays one face
-        (expect (html-tests-faces text "setq inline") :to-equal '(mail-code)))))
-  (it "highlights nothing in a group without mail-code-major-mode, or outside Gnus"
-    (dolist (group '("nnmaildir+reddit:r.other" nil))
-      (html-tests-in-group group html-tests-emacs-lisp
-        (expect (html-tests-faces (html-tests-render html-tests-code) "setq answer")
-                :to-equal '(mail-code-block)))))
   (it "keeps a quoted code block's own indentation, where shr indents its first line and not the rest"
     (expect (substring-no-properties (html-tests-render html-tests-quoted-code))
             :to-equal (concat ">   (defun first ()\n>     (body))\n>\n> quoted\n>\n"

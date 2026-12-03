@@ -2,7 +2,7 @@
 ;;; Commentary:
 ;; Gnus over a maildir that mbsync mirrors from Gmail: every label is an
 ;; nnmaildir group, notmuch is only the search index behind gnus-search,
-;; and batch Emacs runs fetch gmane's lists and subreddits into maildirs.
+;; and a batch Emacs fetches gmane's lists into a maildir.
 ;; Outgoing mail always leaves as agzam.ibragimov - sending it through the
 ;; inbox account with that address as an alias stamps "sent on behalf" -
 ;; and a Gcc copy lands in the synced sent folder so threads in the
@@ -17,9 +17,6 @@
 
 (defvar news-server "news.gmane.io"
   "NNTP server the news groups are fetched from.")
-
-(defvar reddit-maildir (expand-file-name "~/.mail/reddit/")
-  "Maildir root the Reddit fetch fills: r.NAME per subreddit, inbox and mine.")
 
 (defvar mail-from-address "agzam.ibragimov@gmail.com"
   "Address every outgoing message is sent from.")
@@ -39,8 +36,7 @@ It is private, so custom.el sets it and this public repo never holds it.")
   "Group mbsync mirrors from Gmail's All Mail, where archived mail lives.")
 
 (defvar mail-groups (list mail-inbox-group "nnmaildir+news:gmane.emacs.devel"
-                          "nnmaildir+news:gmane.emacs.orgmode" "nnmaildir+reddit:r.emacs"
-                          "nnmaildir+reddit:inbox" "nnmaildir+reddit:mine")
+                          "nnmaildir+news:gmane.emacs.orgmode")
   "Groups Gnus subscribes to on startup, on top of every maildir group.")
 
 (defvar mail-remote-backends '(nntp nnatom)
@@ -48,8 +44,7 @@ It is private, so custom.el sets it and this public repo never holds it.")
 
 (defvar mail-bulk-groups
   '("nnmaildir+gmail:archive" "nnmaildir+gmail:emacs" "nnmaildir+gmail:org-mode"
-    "nnmaildir+news:gmane.emacs.devel" "nnmaildir+news:gmane.emacs.orgmode"
-    "nnmaildir+reddit:r.emacs" "nnmaildir+reddit:inbox" "nnmaildir+reddit:mine")
+    "nnmaildir+news:gmane.emacs.devel" "nnmaildir+news:gmane.emacs.orgmode")
   "Groups no sync rescans: tens of thousands of files, or a fetch's own.")
 
 (defvar mail-topics
@@ -72,11 +67,7 @@ It is private, so custom.el sets it and this public repo never holds it.")
      ("nnmaildir+news:gmane.emacs.orgmode" . "emacs-orgmode, fetched from gmane")
      ("nnmaildir+gmail:emacs" . "emacs-devel, delivered to Gmail")
      ("nnmaildir+gmail:org-mode" . "emacs-orgmode, delivered to Gmail")
-     ("nnmaildir+gmail:clojure" . "Clojure groups, Clojurists Together"))
-    ("Reddit"
-     ("nnmaildir+reddit:inbox" . "Replies to you, mentions of you")
-     ("nnmaildir+reddit:mine" . "Your posts and comments")
-     ("nnmaildir+reddit:r.emacs" . "r/emacs, posts and comments")))
+     ("nnmaildir+gmail:clojure" . "Clojure groups, Clojurists Together")))
   "Topics under Gnus's root topic, in order: (TOPIC (GROUP . DESCRIPTION)...).
 Every start puts these groups back into their topic, in this order, and
 lists them even with nothing unread.  Other groups and topics stay put,
@@ -84,9 +75,6 @@ but a label in the root topic goes under `mail-label-topic'.")
 
 (defvar mail-label-topic "Labels"
   "Topic of `mail-topics' that a Gmail label Gnus subscribed moves under.")
-
-(defvar reddit-topic "Reddit"
-  "Topic of `mail-topics' a subreddit's group made for one thread goes under.")
 
 (defvar mail-label-colors
   '(("clojure" "#3e9a5e" "white")
@@ -103,9 +91,8 @@ Any other label's chip takes the face `mail-label'.")
 (defvar mail-treat-quotes t
   "Treatment condition for `highlight-mail-quotes', like the gnus-treat ones.")
 
-;; the news and Reddit stores fill while Emacs runs, whether Gnus runs or not
+;; the news store fills while Emacs runs, whether Gnus runs or not
 (add-hook 'emacs-startup-hook #'start-news-fetch-timer)
-(add-hook 'emacs-startup-hook #'start-reddit-fetch-timer)
 ;; Gmail's syncs only in the Emacs that owns the server, which
 ;; `init-server-h' starts at depth 0
 (add-hook 'doom-after-init-hook #'start-mail-sync-timer 90)
@@ -142,9 +129,7 @@ Any other label's chip takes the face `mail-label'.")
         `((nnmaildir "gmail" (directory ,gmail-maildir) (get-new-mail nil))
           ;; a search names a hit's group by its path under remove-prefix
           (nnmaildir "news" (directory ,news-maildir) (get-new-mail nil)
-                     (gnus-search-engine gnus-search-notmuch (remove-prefix ,news-maildir)))
-          (nnmaildir "reddit" (directory ,reddit-maildir) (get-new-mail nil)
-                     (gnus-search-engine gnus-search-notmuch (remove-prefix ,reddit-maildir))))
+                     (gnus-search-engine gnus-search-notmuch (remove-prefix ,news-maildir))))
         ;; asked for new groups, nnmaildir registers every label it has
         ;; not read, and such a label then opens empty
         gnus-check-new-newsgroups nil
@@ -191,16 +176,7 @@ Any other label's chip takes the face `mail-label'.")
           ("\\`nnmaildir\\+gmail:archive\\'" (display . 200))
           ;; a year of a list; a followup posts to the server it came from
           ("\\`nnmaildir\\+news:" (display . 500) (gnus-use-scoring t)
-           (post-method nntp ,news-server))
-          ;; most messages are comments, so it takes 5000 to show weeks of
-          ;; threads.  An older post heads its thread once its header is
-          ;; fetched too; `some' would have nnmaildir hand over every header.
-          ;; The fetch delivers old comments read, and a thread reads whole
-          ("\\`nnmaildir\\+reddit:" (display . 5000) (gnus-fetch-old-headers 2000)
-           (mail-thread-unfold-read . t))
-          ;; Reddit names no language for a code block, and r/emacs
-          ;; mostly shares Emacs Lisp
-          ("\\`nnmaildir\\+reddit:r\\.emacs\\'" (mail-code-major-mode . emacs-lisp-mode)))
+           (post-method nntp ,news-server)))
         ;; the function already puts the newest thread first; (not ...)
         ;; would sort oldest first
         gnus-thread-sort-functions '(gnus-thread-sort-by-most-recent-date)
@@ -238,30 +214,15 @@ Any other label's chip takes the face `mail-label'.")
   (advice-add 'gnus-draft-send :around #'send-queued-article-a)
   ;; entering a group or searching needs the groups nnmaildir holds
   (advice-add 'gnus-group-read-ephemeral-search-group :around #'wait-for-mail-loads-a)
-  ;; a feed is read from its downloaded copy, so a group never waits on
-  ;; the network; the download itself runs in the background
-  (add-hook 'gnus-started-hook #'start-feed-fetches 95)
-  ;; the news and Reddit stores are filled the same way, by a batch Emacs
+  ;; the news store is filled in the background, by a batch Emacs
   (add-hook 'gnus-started-hook #'fetch-stale-news 95)
-  (add-hook 'gnus-started-hook #'fetch-stale-reddit 95)
   ;; a fetch and a batch read of one folder would number its messages
   ;; twice, so each waits for the other
   (add-hook 'mail-load-parked-functions #'news-group-parked-p)
-  (add-hook 'mail-load-parked-functions #'reddit-group-parked-p)
   (add-hook 'mail-load-finished-hook #'fetch-pending-news)
-  (add-hook 'mail-load-finished-hook #'fetch-pending-reddit)
-  (add-hook 'mail-load-finished-hook #'fetch-pending-reddit-thread)
-  ;; a Reddit thread on view fetches its newest replies
-  (add-hook 'mail-thread-open-hook #'fetch-reddit-thread-h)
-  ;; a Reddit message's line shows its score, drawn again as a fetch ends
-  (add-hook 'mail-thread-line-functions #'reddit-score-line)
-  (add-hook 'reddit-fetch-end-hook #'redraw-reddit-scores)
   (add-hook 'mail-sync-hook #'fetch-news)
-  (add-hook 'mail-sync-hook #'fetch-feeds)
-  (add-hook 'mail-sync-hook #'fetch-reddit)
   ;; Gnus gives up on a server whose directory is missing
   (add-hook 'gnus-before-startup-hook #'ensure-news-folders)
-  (add-hook 'gnus-before-startup-hook #'ensure-reddit-folders)
   (add-hook 'gnus-subscribe-newsgroup-functions #'defer-news-group-h)
 
   (defun bind-mail-keys (mode &rest _)
@@ -274,16 +235,12 @@ are applied again from `evil-collection-setup-hook'."
       ;; a key reads the same wherever a message is read; the thread
       ;; view's map exists once its file loads, and general waits for it
       (map! :map (gnus-summary-mode-map gnus-article-mode-map mail-thread-mode-map)
-            ;; both quote the message; the capital answers everyone.  On
-            ;; Reddit both draft a reply in the thread view
-            :n "r" (cmds! (reddit-on-screen-p) #'reply-on-reddit #'reply-to-sender)
-            :n "R" (cmds! (reddit-on-screen-p) #'reply-on-reddit #'reply-to-everyone)
+            ;; both quote the message; the capital answers everyone
+            :n "r" #'reply-to-sender
+            :n "R" #'reply-to-everyone
             ;; no state, so insert state reaches it too
             "C-c C-o" #'open-mail-on-web
             (:localleader
-             ;; Reddit's arrows, as vim's up and down
-             :desc "upvote"           "k" #'reddit-upvote
-             :desc "downvote"         "j" #'reddit-downvote
              :desc "sync"             "u" #'sync-mail
              :desc "search all mail"  "/" #'search-mail-live
              :desc "search like this" "?" #'search-mail-like-this
@@ -297,8 +254,7 @@ are applied again from `evil-collection-setup-hook'."
               :desc "on the newsgroup" "n" #'follow-up-on-newsgroup)
              (:prefix ("o" . "open")
               :desc "in Gmail"         "g" #'open-message-in-gmail
-              :desc "in list archive"  "l" #'open-message-in-list-archive
-              :desc "in its subreddit" "r" #'show-in-subreddit)))
+              :desc "in list archive"  "l" #'open-message-in-list-archive)))
       (map! :map gnus-summary-mode-map
             :n "RET" #'open-mail-thread
             :n "<return>" #'open-mail-thread
@@ -387,7 +343,6 @@ are applied again from `evil-collection-setup-hook'."
         :n "j" #'evil-next-visual-line
         :n "k" #'evil-previous-visual-line
         :n "q" #'mail-thread-quit
-        :n "gr" #'refetch-reddit-thread
         ;; the summary's , n narrows as well
         (:localleader :desc "narrow to a query" "n" #'mail-thread-filter)
         ;; the summary's mark keys, on the message at point or its
@@ -399,31 +354,7 @@ are applied again from `evil-collection-setup-hook'."
         :n "u" (cmd! (run-in-mail-summary #'mail-unmark t))
         :n "U" (cmd! (run-in-mail-summary #'mail-unmark-thread t))
         :n "!" (cmd! (run-in-mail-summary #'mail-toggle-read t))
-        :n "=" (cmd! (run-in-mail-summary #'mail-toggle-star t)))
-
-  ;; a thread view holding a reply draft edits as text, read-only but for
-  ;; the draft: the letters the view takes for marks edit again, and so do
-  ;; the commands evil-collection turns off in special-mode buffers
-  (map! :after reddit-reply
-        :map reddit-reply-mode-map
-        :n "d" #'evil-delete
-        :n "D" #'evil-delete-line
-        :n "a" #'evil-append
-        :n "A" #'evil-append-line
-        :n "u" #'evil-undo
-        :n "r" #'evil-replace
-        :n "R" #'evil-enter-replace-state
-        :n "RET" #'evil-ret
-        :n "<return>" #'evil-ret)
-  (after! (reddit-reply evil-collection)
-    (when-let* ((special (evil-get-auxiliary-keymap special-mode-map 'normal))
-                (off (lookup-key special [remap]))
-                ((keymapp off)))
-      (map-keymap (lambda (command _)
-                    (evil-define-key* 'normal reddit-reply-mode-map (vector 'remap command) command))
-                  off)))
-  ;; the mode turns on in a view already in normal state
-  (add-hook 'reddit-reply-mode-hook #'evil-normalize-keymaps))
+        :n "=" (cmd! (run-in-mail-summary #'mail-toggle-star t))))
 
 (use-package gnus-win
   :ensure nil

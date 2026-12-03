@@ -9,7 +9,6 @@
 (require 'cl-lib)
 (require 'color)
 (require 'dom)
-(require 'gnus)
 (require 'mm-decode)
 (require 'shr)
 
@@ -51,37 +50,17 @@ Each level adds one to the `mail-quote-depth' of the text it holds."
                            (1+ (or (get-text-property pos 'mail-quote-depth) 0)))
         (setq pos next)))))
 
-(defun fontify-mail-code (start end mode)
-  "Give the code from START to END the faces the font lock of MODE gives it."
-  (let ((code (buffer-substring-no-properties start end))
-        (pos 0))
-    (with-temp-buffer
-      (insert code)
-      ;; its hooks start what editing needs, such as linters
-      (delay-mode-hooks (funcall mode))
-      (font-lock-ensure)
-      (setq code (buffer-string)))
-    (while (< pos (length code))
-      (let ((next (next-single-property-change pos 'face code (length code))))
-        (when-let* ((face (get-text-property pos 'face code)))
-          (add-face-text-property (+ start pos) (+ start next) face))
-        (setq pos next)))))
-
 (defun mail-shr-tag-pre (dom)
   "Render the pre DOM as shr does, in fixed pitch.
-A pre holding code is a code block in `mail-code-block', highlighted as
-the major mode the group parameter `mail-code-major-mode' names."
+A pre holding code is a code block in `mail-code-block'."
   (shr-ensure-newline)
   (let ((start (point)))
     (shr-tag-pre dom)
     ;; `draw-mail-html-quotes' leaves the indentation of this text alone
     (put-text-property start (point) 'mail-preformatted t)
-    (if (not (dom-child-by-tag dom 'code))
-        (add-face-text-property start (point) 'fixed-pitch t)
-      (when-let* ((group gnus-newsgroup-name)
-                  (mode (gnus-group-find-parameter group 'mail-code-major-mode)))
-        (fontify-mail-code start (point) mode))
-      (add-face-text-property start (point) 'mail-code-block t))))
+    (add-face-text-property start (point)
+                            (if (dom-child-by-tag dom 'code) 'mail-code-block 'fixed-pitch)
+                            t)))
 
 (defun mail-shr-tag-code (dom)
   "Render the code DOM as shr does, in `mail-code' outside a code block."

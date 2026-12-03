@@ -26,10 +26,6 @@
 (defvar mail-load-parked-functions)
 (defvar mail-load-finished-hook)
 (defvar mail-sync-hook)
-;; thread.el and reddit.el define these, and the Reddit specs bind them
-(defvar mail-thread-open-hook)
-(defvar mail-thread-line-functions)
-(defvar reddit-fetch-end-hook)
 
 (defun email-tests--load ()
   "Load the module config with `use-package' reduced to its :init forms.
@@ -107,18 +103,10 @@ in this process, which the mail suite performs."
     (expect news-maildir :to-equal (expand-file-name "~/.mail/news/"))
     (expect news-server :to-equal "news.gmane.io")
     (expect (assq 'nntp gnus-secondary-select-methods) :to-be nil))
-  (it "reads the subreddits from the store a batch Emacs fills, threaded by reply"
-    ;; Reddit's feeds carry no References, so nnatom could not thread them
-    (let ((server (seq-find (lambda (method) (equal (cadr method) "reddit"))
-                            gnus-secondary-select-methods)))
-      (expect (car server) :to-be 'nnmaildir)
-      (expect (cadr (assq 'directory (cddr server))) :to-equal reddit-maildir)
-      (expect (assq 'get-new-mail (cddr server)) :to-equal '(get-new-mail nil))
-      (expect (cdr (assq 'gnus-search-engine (cddr server)))
-              :to-equal `(gnus-search-notmuch (remove-prefix ,reddit-maildir))))
-    (expect reddit-maildir :to-equal (expand-file-name "~/.mail/reddit/"))
-    (expect (assq 'nnatom gnus-secondary-select-methods) :to-be nil)
-    (expect (member "nnmaildir+reddit:r.emacs" mail-groups) :to-be-truthy))
+  (it "reads the Gmail and news stores and no other server"
+    (expect (mapcar (lambda (method) (list (car method) (cadr method)))
+                    gnus-secondary-select-methods)
+            :to-equal '((nnmaildir "gmail") (nnmaildir "news"))))
   (it "never asks a server for new groups or saves the killed list"
     (expect gnus-check-new-newsgroups :to-be nil)
     (expect gnus-save-killed-list :to-be nil)
@@ -134,8 +122,6 @@ in this process, which the mail suite performs."
           (gnus-server-method-cache nil))
       (expect (slot-value (gnus-search-server-to-engine "nnmaildir:news") 'remove-prefix)
               :to-equal news-maildir)
-      (expect (slot-value (gnus-search-server-to-engine "nnmaildir:reddit") 'remove-prefix)
-              :to-equal reddit-maildir)
       (expect (slot-value (gnus-search-server-to-engine "nnmaildir:gmail") 'remove-prefix)
               :to-equal gmail-maildir)))
   (it "hands the search parser each message's inbox copy"
@@ -175,47 +161,19 @@ in this process, which the mail suite performs."
     (require 'gnus-sum)
     (email-tests--with-empty-newsrc
       (dolist (group '("nnmaildir+gmail:inbox" "nnmaildir+gmail:emacs"
-                       "nnmaildir+gmail:archive"))
+                       "nnmaildir+gmail:archive" "nnmaildir+news:gmane.emacs.devel"))
         (expect (gnus-group-find-parameter group 'gnus-fetch-old-headers t) :to-be nil)))
     (expect (default-value 'gnus-fetch-old-headers) :to-be nil))
   (it "shows the archive as a newest slice, overriding the general entry"
     (email-tests--with-empty-newsrc
       (expect (gnus-group-find-parameter "nnmaildir+gmail:archive" 'display) :to-equal 200)))
-  (it "shows a news group's newest 500 messages and a Reddit group's newest 5000, read and unread"
+  (it "shows a news group's newest 500 messages, read and unread"
     ;; a number, not `all': past `gnus-large-newsgroup' articles, `all'
     ;; asks for a count on every entry
     (email-tests--with-empty-newsrc
       (expect (gnus-group-find-parameter "nnmaildir+news:gmane.emacs.devel" 'display)
               :to-equal 500)
-      (expect (gnus-group-find-parameter "nnmaildir+reddit:r.emacs" 'display) :to-equal 5000)
       (expect (gnus-group-find-parameter "nnmaildir+gmail:inbox" 'display) :to-be 'all)))
-  (it "heads a Reddit thread with its post, though the post sits below the newest 5000"
-    (email-tests--with-empty-newsrc
-      (with-temp-buffer
-        (gnus-summary-set-local-parameters "nnmaildir+reddit:r.emacs")
-        (expect gnus-fetch-old-headers :to-equal 2000))
-      (with-temp-buffer
-        (gnus-summary-set-local-parameters "nnmaildir+news:gmane.emacs.devel")
-        (expect gnus-fetch-old-headers :to-be nil))))
-  (it "opens a Reddit thread whole, and a mail or news thread on its unread messages"
-    (email-tests--with-empty-newsrc
-      (expect (gnus-group-find-parameter "nnmaildir+reddit:r.emacs" 'mail-thread-unfold-read)
-              :to-be t)
-      (expect (gnus-group-find-parameter "nnmaildir+gmail:inbox" 'mail-thread-unfold-read)
-              :to-be nil)
-      (expect (gnus-group-find-parameter "nnmaildir+news:gmane.emacs.devel"
-                                         'mail-thread-unfold-read)
-              :to-be nil)))
-  (it "highlights the code blocks of r/emacs as Emacs Lisp, and of no other group"
-    ;; Reddit's HTML names no language for a code block
-    (email-tests--with-empty-newsrc
-      (expect (gnus-group-find-parameter "nnmaildir+reddit:r.emacs" 'mail-code-major-mode)
-              :to-be 'emacs-lisp-mode)
-      (dolist (group '("nnmaildir+reddit:r.clojure" "nnmaildir+gmail:inbox"
-                       "nnmaildir+news:gmane.emacs.devel"))
-        (expect (gnus-group-find-parameter group 'mail-code-major-mode) :to-be nil))
-      ;; the entry of every subreddit still applies to r/emacs
-      (expect (gnus-group-find-parameter "nnmaildir+reddit:r.emacs" 'display) :to-equal 5000)))
   (it "posts a followup from a news group to the server it came from"
     (require 'gnus-msg)
     (email-tests--with-empty-newsrc
@@ -373,11 +331,6 @@ KEYS holds a prefix's key and the key under it apart by a space, as
                 ("[[" function mail-thread-previous-message)
                 ("q" function mail-thread-quit)))))
 
-  (it "fetches a Reddit thread again on g r, as g r reads a summary's group again"
-    (let ((pairs (mapcan #'map-form-key-pairs
-                         (map-form-groups config 'mail-thread-mode-map))))
-      (expect (assoc "gr" pairs) :to-equal '("gr" function refetch-reddit-thread))))
-
   (it "marks from the thread buffer through the summary, which draws the marks"
     (let ((pairs (mapcan #'map-form-key-pairs
                          (map-form-groups config 'mail-thread-mode-map))))
@@ -412,26 +365,15 @@ KEYS holds a prefix's key and the key under it apart by a space, as
       (let ((pairs (mapcan #'map-form-key-pairs (map-form-groups config map)))
             (leader (email-tests--localleader-pairs config map)))
         (expect (list (cdr (assoc "r" pairs)) (cdr (assoc "R" pairs)))
-                :to-equal '((cmds! (reddit-on-screen-p) #'reply-on-reddit #'reply-to-sender)
-                            (cmds! (reddit-on-screen-p) #'reply-on-reddit #'reply-to-everyone)))
+                :to-equal '((function reply-to-sender) (function reply-to-everyone)))
         (expect (mapcar (lambda (keys) (cdr (assoc keys leader)))
-                        '("u" "/" "?" "c" "f" "r l" "r n" "o g" "o l" "o r"))
+                        '("u" "/" "?" "c" "f" "r l" "r n" "o g" "o l"))
                 :to-equal '((function sync-mail) (function search-mail-live)
                             (function search-mail-like-this)
                             (function compose-new-mail) (function forward-mail)
                             (function reply-to-list) (function follow-up-on-newsgroup)
                             (function open-message-in-gmail)
-                            (function open-message-in-list-archive)
-                            (function show-in-subreddit))))))
-
-  (it "votes on , k and , j wherever a message is read, as vim's up and down"
-    (dolist (map '(gnus-summary-mode-map gnus-article-mode-map mail-thread-mode-map))
-      (let ((leader (email-tests--localleader-pairs config map))
-            (pairs (mapcan #'map-form-key-pairs (map-form-groups config map))))
-        (expect (list (cdr (assoc "k" leader)) (cdr (assoc "j" leader)))
-                :to-equal '((function reddit-upvote) (function reddit-downvote)))
-        ;; evil's own + and - stay
-        (expect (list (assoc "+" pairs) (assoc "-" pairs)) :to-equal '(nil nil)))))
+                            (function open-message-in-list-archive))))))
 
   (it "opens the message on the web on C-c C-o wherever a message is read, in any state"
     (dolist (map '(gnus-summary-mode-map gnus-article-mode-map mail-thread-mode-map))
@@ -444,33 +386,6 @@ KEYS holds a prefix's key and the key under it apart by a space, as
       (let ((states (email-tests--key-states config map)))
         (expect (list (cdr (assoc "r" states)) (cdr (assoc "R" states)))
                 :to-equal '(:n :n)))))
-
-  (it "drafts a reply on Reddit for r and R on a Reddit message, and mails one elsewhere"
-    (let ((pairs (mapcan #'map-form-key-pairs (map-form-groups config 'mail-thread-mode-map))))
-      (pcase-dolist (`(,key . ,mail) '(("r" . reply-to-sender) ("R" . reply-to-everyone)))
-        (let ((filter (plist-get (cdddr (eval (cdr (assoc key pairs)) t)) :filter)))
-          (cl-letf (((symbol-function 'reddit-on-screen-p) (lambda () t)))
-            (expect (funcall filter) :to-be 'reply-on-reddit))
-          (cl-letf (((symbol-function 'reddit-on-screen-p) #'ignore))
-            (expect (funcall filter) :to-be mail))))))
-
-  (it "edits a reply drafted in the thread view with evil's own keys"
-    (let ((pairs (mapcan #'map-form-key-pairs (map-form-groups config 'reddit-reply-mode-map))))
-      (expect (mapcar (lambda (key) (cdr (assoc key pairs)))
-                      '("d" "D" "a" "A" "u" "r" "R" "RET" "<return>"))
-              :to-equal '((function evil-delete) (function evil-delete-line)
-                          (function evil-append) (function evil-append-line)
-                          (function evil-undo) (function evil-replace)
-                          (function evil-enter-replace-state)
-                          (function evil-ret) (function evil-ret)))
-      (expect (seq-uniq (mapcar #'cdr (email-tests--key-states config 'reddit-reply-mode-map)))
-              :to-equal '(:n)))
-    ;; evil-collection's special-mode turns its editing commands off
-    (expect (seq-find (lambda (form) (equal (seq-take form 2) '(after! (reddit-reply evil-collection))))
-                      config)
-            :to-be-truthy)
-    (expect (member '(add-hook 'reddit-reply-mode-hook #'evil-normalize-keymaps) config)
-            :to-be-truthy))
 
   (it "folds threads with vim's fold keys"
     (let ((pairs (mapcan #'map-form-key-pairs
@@ -775,7 +690,7 @@ window and deletes the summary's."
                    '(("thread.el" reply-to-sender reply-to-everyone reply-to-list
                       follow-up-on-newsgroup forward-mail compose-new-mail
                       run-in-mail-summary mail-on-screen mail-thread-update-header-line
-                      mail-render-message mail-thread-draw-labels mail-thread-draw-lines)
+                      mail-render-message mail-thread-draw-labels)
                      ("mail.el" sort-mail-by-date sort-mail-by-author
                       sort-mail-by-subject toggle-mail-thread-fold open-mail-on-web
                       ;; a search, an advice or a sibling file calls these
@@ -806,8 +721,7 @@ window and deletes the summary's."
                       rename-mail-label-a delete-mail-label-a)
                      ;; the first group line draws through the format function
                      ("groups.el" gnus-user-format-function-C apply-mail-topics
-                      put-group-in-topic add-mail-group defer-news-group-h
-                      read-atom-feed fetch-feeds start-feed-fetches)
+                      put-group-in-topic add-mail-group defer-news-group-h)
                      ("marks.el" mail-mark-thread-read quit-mail-summary
                       note-entry-marks-h carry-search-marks-h
                       activate-search-hit-groups-h keep-newer-read-marks-a
@@ -820,14 +734,6 @@ window and deletes the summary's."
                      ("news.el" fetch-news fetch-stale-news start-news-fetch-timer
                       ensure-news-folders news-group-p make-news-folder news-active-groups
                       news-group-parked-p fetch-pending-news)
-                     ("reddit.el" fetch-reddit fetch-stale-reddit start-reddit-fetch-timer
-                      ensure-reddit-folders reddit-group-p reddit-group-parked-p
-                      fetch-pending-reddit fetch-pending-reddit-thread fetch-reddit-thread-h
-                      ;; g r in a Reddit thread's view
-                      refetch-reddit-thread)
-                     ;; the thread view's line, the end of a fetch, , k and , j call these
-                     ("reddit-scores.el" reddit-score-line redraw-reddit-scores
-                      reddit-upvote reddit-downvote)
                      ;; , u, the hook that starts the timer, and the label commands
                      ("sync.el" sync-mail start-mail-sync start-mail-sync-timer
                       mail-sync-running-p start-gmail-label-change)
@@ -840,11 +746,7 @@ window and deletes the summary's."
                       start-mail-queue stop-mail-queue)
                      ;; the thread view shades its faces through it
                      ("html.el" mail-shade)
-                     ("similar.el" count-mail)
-                     ;; r and R on a Reddit message go through these
-                     ("reddit-reply.el" reply-on-reddit reddit-on-screen-p)
-                     ;; a reply posts through it, and so does a vote
-                     ("reddit-api.el" reddit-api-post reddit-thing-id)))
+                     ("similar.el" count-mail)))
       (with-temp-buffer
         (insert-file-contents
          (expand-file-name (concat "modules/email/autoload/" file) test-config-root))
@@ -978,12 +880,11 @@ window and deletes the summary's."
       (expect recentered :to-equal (list summary)))))
 
 (describe "email module subscriptions"
-  (it "subscribes the inbox, emacs-devel, emacs-orgmode, r/emacs and the login's Reddit on startup"
+  (it "subscribes the inbox, emacs-devel and emacs-orgmode on startup"
     ;; the start creates the folders of these groups, which the fetch fills
     (expect mail-groups :to-equal
             '("nnmaildir+gmail:inbox" "nnmaildir+news:gmane.emacs.devel"
-              "nnmaildir+news:gmane.emacs.orgmode" "nnmaildir+reddit:r.emacs"
-              "nnmaildir+reddit:inbox" "nnmaildir+reddit:mine"))
+              "nnmaildir+news:gmane.emacs.orgmode"))
     (expect (member mail-inbox-group mail-groups) :to-be-truthy)))
 
 (describe "email module group buffer"
@@ -999,17 +900,9 @@ window and deletes the summary's."
       (dolist (topic mail-topics)
         (dolist (entry (cdr topic))
           (expect (< (length (gnus-group-real-name (car entry))) width) :to-be t)))))
-  (it "lists every Reddit group under Reddit, the inbox first, and under no other topic"
-    (expect (mapcar #'car (cdr (assoc "Reddit" mail-topics)))
-            :to-equal '("nnmaildir+reddit:inbox" "nnmaildir+reddit:mine"
-                        "nnmaildir+reddit:r.emacs"))
-    (expect (seq-filter (lambda (group) (string-prefix-p "nnmaildir+reddit:" group))
-                        (mapcan (lambda (topic) (mapcar #'car (cdr topic)))
-                                (remove (assoc "Reddit" mail-topics) mail-topics)))
-            :to-be nil))
-  (it "names each group once, under four topics, the startup subscriptions among them"
+  (it "names each group once, under three topics, the startup subscriptions among them"
     (let ((groups (mapcan (lambda (topic) (mapcar #'car (cdr topic))) mail-topics)))
-      (expect (mapcar #'car mail-topics) :to-equal '("Gmail" "Labels" "Lists" "Reddit"))
+      (expect (mapcar #'car mail-topics) :to-equal '("Gmail" "Labels" "Lists"))
       (expect (length groups) :to-equal (length (seq-uniq groups)))
       (dolist (group mail-groups)
         (expect (member group groups) :to-be-truthy))
@@ -1046,14 +939,12 @@ window and deletes the summary's."
     (expect mail-bulk-groups :to-have-same-items-as
             '("nnmaildir+gmail:archive" "nnmaildir+gmail:emacs"
               "nnmaildir+gmail:org-mode"
-              "nnmaildir+news:gmane.emacs.devel" "nnmaildir+news:gmane.emacs.orgmode"
-              "nnmaildir+reddit:r.emacs" "nnmaildir+reddit:inbox" "nnmaildir+reddit:mine")))
+              "nnmaildir+news:gmane.emacs.devel" "nnmaildir+news:gmane.emacs.orgmode")))
   (it "keeps every group a fetch fills that it subscribes on startup out of the routine scan"
     ;; a scan reads every message it has no overview for: a year of a list
-    (let ((fetched (seq-filter (lambda (group)
-                                 (string-match-p "\\`nnmaildir\\+\\(news\\|reddit\\):" group))
+    (let ((fetched (seq-filter (lambda (group) (string-prefix-p "nnmaildir+news:" group))
                                mail-groups)))
-      (expect (length fetched) :to-equal 5)
+      (expect (length fetched) :to-equal 2)
       (dolist (group fetched)
         (expect (member group mail-bulk-groups) :to-be-truthy))))
   (it "leaves every bulk group inside the group buffer's list level"
@@ -1150,8 +1041,7 @@ window and deletes the summary's."
           (eval form t)))
       (expect gnus-started-hook
               :to-equal '(drop-vanished-mail-groups subscribe-mail-groups apply-mail-topics
-                          load-all-mail-groups start-mail-queue
-                          start-feed-fetches fetch-stale-news fetch-stale-reddit))))
+                          load-all-mail-groups start-mail-queue fetch-stale-news))))
   (it "renames and deletes a label's group in Gmail too, never its folder alone"
     ;; mbsync's sync state would point at a label Gmail lacks
     (require 'gnus-group)
@@ -1199,7 +1089,7 @@ window and deletes the summary's."
         (advice-remove 'gnus-summary-read-group #'wait-for-mail-group-a)
         (advice-remove 'gnus-summary-refer-thread #'wait-for-mail-loads-a)
         (advice-remove 'gnus-group-read-ephemeral-search-group #'wait-for-mail-loads-a))))
-  (it "creates the news and Reddit stores before Gnus opens their servers"
+  (it "creates the news store before Gnus opens its server"
     ;; Gnus gives up on a server whose directory is missing
     (require 'gnus-start)
     (let ((gnus-before-startup-hook nil))
@@ -1207,10 +1097,9 @@ window and deletes the summary's."
         (when (and (eq (car-safe form) 'add-hook)
                    (equal (cadr form) ''gnus-before-startup-hook))
           (eval form t)))
-      (expect gnus-before-startup-hook :to-equal '(ensure-reddit-folders ensure-news-folders))))
-  (it "fetches news and Reddit while Emacs runs, whether Gnus runs or not"
-    (expect (memq #'start-news-fetch-timer emacs-startup-hook) :to-be-truthy)
-    (expect (memq #'start-reddit-fetch-timer emacs-startup-hook) :to-be-truthy))
+      (expect gnus-before-startup-hook :to-equal '(ensure-news-folders))))
+  (it "fetches news while Emacs runs, whether Gnus runs or not"
+    (expect (memq #'start-news-fetch-timer emacs-startup-hook) :to-be-truthy))
   (it "syncs Gmail from the end of init, after the server starts, and not at config load"
     (expect (memq #'start-mail-sync-timer doom-after-init-hook) :to-be-truthy)
     (expect (bound-and-true-p mail-sync-timer) :to-be nil)
@@ -1229,7 +1118,7 @@ window and deletes the summary's."
       (add-hook 'doom-after-init-hook #'ignore)
       (eval form t)
       (expect doom-after-init-hook :to-equal '(ignore start-mail-sync-timer))))
-  (it "keeps each fetch and the batch read of its folders apart, and , u starts every fetch"
+  (it "keeps the news fetch and the batch read of its folders apart, and , u starts the fetch"
     ;; both would number the messages a fetch delivers
     (let ((mail-load-parked-functions nil)
           (mail-load-finished-hook nil)
@@ -1239,28 +1128,9 @@ window and deletes the summary's."
                    (member (cadr form) '('mail-load-parked-functions 'mail-load-finished-hook
                                          'mail-sync-hook)))
           (eval form t)))
-      (expect mail-load-parked-functions
-              :to-have-same-items-as '(news-group-parked-p reddit-group-parked-p))
-      (expect mail-load-finished-hook
-              :to-have-same-items-as '(fetch-pending-news fetch-pending-reddit
-                                       fetch-pending-reddit-thread))
-      (expect mail-sync-hook :to-have-same-items-as '(fetch-news fetch-feeds fetch-reddit))))
-  (it "fetches the newest replies of a Reddit thread as the thread view opens it"
-    (let ((mail-thread-open-hook nil))
-      (dolist (form (email-tests--config-forms 'gnus))
-        (when (and (eq (car-safe form) 'add-hook)
-                   (equal (cadr form) ''mail-thread-open-hook))
-          (eval form t)))
-      (expect mail-thread-open-hook :to-equal '(fetch-reddit-thread-h))))
-  (it "shows a Reddit message's score on its line, drawn again as each fetch ends"
-    (let ((mail-thread-line-functions nil)
-          (reddit-fetch-end-hook nil))
-      (dolist (form (email-tests--config-forms 'gnus))
-        (when (and (eq (car-safe form) 'add-hook)
-                   (member (cadr form) '('mail-thread-line-functions 'reddit-fetch-end-hook)))
-          (eval form t)))
-      (expect mail-thread-line-functions :to-equal '(reddit-score-line))
-      (expect reddit-fetch-end-hook :to-equal '(redraw-reddit-scores))))
+      (expect mail-load-parked-functions :to-equal '(news-group-parked-p))
+      (expect mail-load-finished-hook :to-equal '(fetch-pending-news))
+      (expect mail-sync-hook :to-equal '(fetch-news))))
   (it "loads the advice and the hook functions before any command of their file ran"
     (pcase-dolist (`(,file . ,fns)
                    '(("mail.el" defer-mail-server-scan-a scan-mail-group-on-miss-a)

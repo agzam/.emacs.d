@@ -394,8 +394,7 @@ mark, lent the queue."
     (user-error "%s is still loading; the queue stays"
                 (gnus-group-short-name mail-trash-group)))
   (let* ((post-p (lambda (article) (local-only-group-p (mail-article-group article))))
-         ;; Gmail never sees a news post or a Reddit message, so none
-         ;; goes to the trash
+         ;; Gmail never sees a news post, so none goes to the trash
          (posts (seq-filter post-p (mail-marked-articles 'delete)))
          (deletes (seq-remove post-p (mail-marked-articles 'delete)))
          (archives (mail-marked-articles 'archive))
