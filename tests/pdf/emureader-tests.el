@@ -10,6 +10,7 @@
 ;; emureader isn't installed in the batch tier.
 (defvar save-place-alist nil)
 (defvar emureader-current-doc-pagecount nil)
+(defvar emureader-directory nil)
 
 (load-module-file "modules/pdf/autoload/emureader.el")
 
@@ -153,5 +154,38 @@ mutool exits with STATUS; return the text and mutool's arguments."
                              ("\\.txt\\'" . text-mode))))
       (expect (skip-large-file-prompt-for-documents-a 1 "open" "SCAN.PDF") :to-be nil)
       (expect (skip-large-file-prompt-for-documents-a 1 "open" "notes.txt") :to-be t))))
+
+(describe "installed-mupdf-version"
+  (it "reads the version mutool -v reports"
+    (cl-letf (((symbol-function 'executable-find) (lambda (&rest _) "/usr/bin/mutool"))
+              ((symbol-function 'call-process)
+               (lambda (&rest _) (insert "mutool version 1.28.7\n") 0)))
+      (expect (installed-mupdf-version) :to-equal "1.28.7"))))
+
+(defun emureader-tests--drop-module (built-for installed)
+  "Run `drop-stale-emureader-module-a' on a module built for MuPDF BUILT-FOR.
+mutool reports INSTALLED; return which of the module and its object remain."
+  (let* ((dir (make-temp-file "emureader-module" t))
+         (module (file-name-concat dir (concat "emureader-dyn" module-file-suffix)))
+         (object (file-name-concat dir "render" "render-core.o")))
+    (unwind-protect
+        (let ((coding-system-for-write 'binary)
+              (emureader-directory dir))
+          (make-directory (file-name-directory object))
+          (write-region (concat "header\0" built-for "\0rest") nil module nil 'silent)
+          (write-region "object" nil object nil 'silent)
+          (cl-letf (((symbol-function 'installed-mupdf-version) (lambda () installed)))
+            (drop-stale-emureader-module-a))
+          (list :module (file-exists-p module) :object (file-exists-p object)))
+      (delete-directory dir t))))
+
+(describe "drop-stale-emureader-module-a"
+  (it "deletes a module built for another MuPDF, with its objects"
+    (expect (emureader-tests--drop-module "1.28.6" "1.28.7")
+            :to-equal '(:module nil :object nil)))
+
+  (it "keeps a module built for the installed MuPDF"
+    (expect (emureader-tests--drop-module "1.28.7" "1.28.7")
+            :to-equal '(:module t :object t))))
 
 ;;; emureader-tests.el ends here

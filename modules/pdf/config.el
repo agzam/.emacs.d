@@ -183,6 +183,7 @@
               :before-while #'emureader-saveplace-skip-foreign-a)
   :config
   (keep-pdf-viewer)
+  (advice-add 'emureader-ensure-module :before #'drop-stale-emureader-module-a)
   (setq emureader-default-fit #'fit-emureader-page)
   ;; An evil-collection without its emureader module never runs the hook.
   (bind-emureader-keys-h 'emureader))

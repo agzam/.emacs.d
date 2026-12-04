@@ -71,3 +71,32 @@ It reads saveplace-pdf-view's records as bookmarks and errors on them."
   (not (memq (let ((case-fold-search t))
                (assoc-default filename auto-mode-alist #'string-match-p))
              '(emureader-mode pdf-view-mode))))
+
+(defun installed-mupdf-version ()
+  "Return the MuPDF version mutool reports, or nil without mutool."
+  (when-let* ((mutool (executable-find "mutool")))
+    (with-temp-buffer
+      (call-process mutool nil '(t t) nil "-v")
+      (goto-char (point-min))
+      (when (re-search-forward "version \\(\\S-+\\)" nil t)
+        (match-string 1)))))
+
+;;;###autoload
+(defun drop-stale-emureader-module-a (&rest _)
+  "Delete emureader's module and objects if built for another MuPDF version.
+MuPDF refuses such a module, and emureader offers to build only a missing one."
+  (when-let* (((not (featurep 'emureader-dyn)))
+              (module (file-name-concat emureader-directory
+                                        (concat "emureader-dyn" module-file-suffix)))
+              ((file-exists-p module))
+              (version (installed-mupdf-version))
+              ((not (with-temp-buffer
+                      (set-buffer-multibyte nil)
+                      (insert-file-contents-literally module)
+                      (search-forward (concat version "\0") nil t)))))
+    (message "emureader: the module was built for another MuPDF than %s" version)
+    ;; make would link the old objects again
+    (thread-last (file-name-concat emureader-directory "render" "*.o")
+                 (file-expand-wildcards)
+                 (cons module)
+                 (mapc #'delete-file))))
