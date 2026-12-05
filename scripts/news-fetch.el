@@ -12,6 +12,7 @@
 (require 'gnus-sum)
 (require 'nnmaildir)
 (require 'nntp)
+(require 'nsm)
 (require 'seq)
 
 (defconst news-fetch-server "news"
@@ -251,6 +252,11 @@ The group list goes into ACTIVE-FILE when it is stale.  Returns one
         (gnus-verbose-backends 0)
         ;; the server needs no login, and ~/.authinfo.gpg would want gpg
         (auth-sources nil)
+        ;; nsm pins the key a STARTTLS server shows first, and no one here
+        ;; can accept the key of a renewed certificate; verify-cert checks
+        ;; that one against the CAs
+        (network-security-protocol-checks
+         (cl-remove 'same-cert network-security-protocol-checks :key #'car))
         (defs `((directory ,store) (get-new-mail nil))))
     (unless (nnmaildir-open-server news-fetch-server defs)
       (error "No store %s to deliver into: %s" store
@@ -285,6 +291,10 @@ The group list goes into ACTIVE-FILE when it is stale.  Returns one
       (setf (alist-get news-fetch-server nnmaildir--servers nil 'remove #'equal) nil)
       (setq nnmaildir--cur-server nil))))
 
+(defun news-fetch-report-refusal-a (_host _port _status _what _problems message)
+  "Print MESSAGE, the question nsm answers no to without asking in batch."
+  (message "news-fetch: %s" message))
+
 (defun news-fetch-main (store active-file address &optional port)
   "Fetch the news groups under STORE from ADDRESS at PORT, report, and exit.
 ACTIVE-FILE receives the server's group list once a day."
@@ -292,6 +302,8 @@ ACTIVE-FILE receives the server's group list once a day."
                (lambda ()
                  (message "news-fetch: no end after %d s" news-fetch-watchdog)
                  (kill-emacs 2)))
+  ;; a refused connection leaves nntp's report empty
+  (advice-add 'nsm-query :before #'news-fetch-report-refusal-a)
   (let (failed)
     (condition-case err
         (dolist (row (news-fetch-run store active-file address port))

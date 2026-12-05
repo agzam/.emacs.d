@@ -152,6 +152,29 @@ BODY sees `store', `active' and `port'."
   "Fetch STORE's groups from the stand-in at PORT, saving the group list in ACTIVE."
   (news-fetch-run store active "127.0.0.1" port))
 
+(defun news-fetch-tests--main (sandbox store active port)
+  "Run the script on STORE and ACTIVE against the stand-in at PORT, under SANDBOX.
+Return (EXIT-STATUS . OUTPUT)."
+  (let* ((output (generate-new-buffer " *news-fetch-main*"))
+         (process
+          (make-process
+           :name "news-fetch-main" :buffer output :noquery t
+           :command (list (expand-file-name invocation-name invocation-directory)
+                          "-Q" "--batch" "--init-directory" sandbox
+                          "-l" news-fetch-tests--script
+                          "--eval" (format "(news-fetch-main %S %S %S %d)"
+                                           store active "127.0.0.1" port)))))
+    (unwind-protect
+        (progn
+          ;; a wait on a process, not a sequence: the stand-in answers
+          ;; from this Emacs while it waits
+          (with-timeout (60)
+            (while (process-live-p process)
+              (accept-process-output nil 0.05)))
+          (cons (process-exit-status process)
+                (with-current-buffer output (buffer-string))))
+      (kill-buffer output))))
+
 (defun news-fetch-tests--files (store)
   "gmane.test's message files under STORE, by subject, as (SUBJECT . FLAGS)."
   (let ((cur (expand-file-name "gmane.test/cur" store)))
@@ -338,6 +361,23 @@ BODY sees `store', `active' and `port'."
         (expect (length (news-fetch-tests--files store)) :to-equal 3)
         (expect (news-fetch-read-mark store "gmane.test") :to-equal 4))))
 
+  (it "lets a renewed certificate through and still verifies it"
+    ;; a batch Emacs cannot accept the key of a renewed certificate
+    (let ((news-fetch-tests--posts news-fetch-tests--year)
+          (news-fetch-tests--by-id nil)
+          checks)
+      (news-fetch-tests--with-server
+        (advice-add 'nntp-open-server :before
+                    (lambda (&rest _)
+                      (setq checks (mapcar #'car network-security-protocol-checks)))
+                    '((name . news-fetch-tests)))
+        (unwind-protect
+            (news-fetch-tests--run store active port)
+          (advice-remove 'nntp-open-server 'news-fetch-tests)))
+      (expect checks :not :to-contain 'same-cert)
+      (expect checks :to-contain 'verify-cert)
+      (expect (assq 'same-cert network-security-protocol-checks) :to-be-truthy)))
+
   (it "keeps the mark where it was when the server fails"
     (let ((news-fetch-tests--posts news-fetch-tests--year)
           (news-fetch-tests--by-id nil))
@@ -397,28 +437,32 @@ BODY sees `store', `active' and `port'."
     (let ((news-fetch-tests--posts news-fetch-tests--year)
           (news-fetch-tests--by-id nil))
       (news-fetch-tests--with-server
-        (let* ((sandbox (make-temp-file "news-fetch-init" t))
-               (output (generate-new-buffer " *news-fetch-main*"))
-               (process
-                (make-process
-                 :name "news-fetch-main" :buffer output :noquery t
-                 :command (list (expand-file-name invocation-name invocation-directory)
-                                "-Q" "--batch" "--init-directory" sandbox
-                                "-l" news-fetch-tests--script
-                                "--eval" (format "(news-fetch-main %S %S %S %d)"
-                                                 store active "127.0.0.1" port)))))
+        (let ((sandbox (make-temp-file "news-fetch-init" t)))
           (unwind-protect
-              (progn
-                ;; the stand-in answers from this Emacs while it waits
-                (with-timeout (60)
-                  (while (process-live-p process)
-                    (accept-process-output nil 0.05)))
-                (expect (process-exit-status process) :to-equal 0)
-                (expect (with-current-buffer output (buffer-string))
-                        :to-match "^gmane.test: 3 new, 0 older for replies")
+              (pcase-let ((`(,status . ,output)
+                           (news-fetch-tests--main sandbox store active port)))
+                (expect status :to-equal 0)
+                (expect output :to-match "^gmane.test: 3 new, 0 older for replies")
                 (expect (length (news-fetch-tests--files store)) :to-equal 3))
-            (kill-buffer output)
             (delete-directory sandbox t))))))
+
+  (it "says why the security manager refused the connection"
+    ;; in batch it refuses without a word, and nntp reports nothing
+    (assume (gnutls-available-p) "without GnuTLS no connection meets nsm")
+    (news-fetch-tests--with-server
+      (let ((sandbox (make-temp-file "news-fetch-init" t)))
+        ;; a fingerprint on record makes the plain stand-in look like a
+        ;; server whose STARTTLS was stripped
+        (with-temp-file (expand-file-name (file-name-nondirectory nsm-settings-file) sandbox)
+          (prin1 `((:id ,(nsm-id "127.0.0.1" port) :fingerprints ("sha1:00") :conditions nil))
+                 (current-buffer)))
+        (unwind-protect
+            (pcase-let ((`(,status . ,output)
+                         (news-fetch-tests--main sandbox store active port)))
+              (expect status :to-equal 1)
+              (expect output :to-match
+                      "^news-fetch: The connection to 127.0.0.1:[0-9]+ used to be an encrypted"))
+          (delete-directory sandbox t)))))
 
   (it "exits 1 when the server cannot be reached"
     (let* ((store (file-name-as-directory (make-temp-file "news-store" t)))
