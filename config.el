@@ -237,8 +237,10 @@
       :nv "C-e" (cmd! () (ultra-scroll-down 45))
       :nv "C-y" (cmd! () (ultra-scroll-up 45))
       :i "M-/" #'completion-preview-next-candidate
-      :i "M-?" #'completion-preview-prev-candidate
+      :i "M-h" #'completion-preview-prev-candidate
+      :i "s-h" #'completion-preview-prev-candidate
       :i "M-l" #'completion-preview-accept-or-slurp
+      :i "s-l" #'completion-preview-accept-or-slurp
       :i "C-/" #'completion-at-point
       :n "gI" #'ibuffer-sidebar-jump
       :i "C-v" #'evil-paste-after
