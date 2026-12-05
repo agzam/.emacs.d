@@ -2,7 +2,7 @@
 
 (defvar modeline-segments
   '((bar window-number buffer-info)
-    (major-mode lsp misc-info process pdf-pages matches selection-info
+    (major-mode lsp misc-info process reader-pages matches selection-info
                 input-method buffer-position))
   "LHS and RHS segment lists for the `main' doom-modeline layout.
 Segments must exist in doom-modeline's registries at apply time -
