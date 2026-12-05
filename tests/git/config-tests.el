@@ -82,6 +82,22 @@
       (expect (car layout) :to-be nil)
       (expect (cdr layout) :to-equal '("o")))))
 
+(defvar magit-status-mode-hook)
+(defvar magit-credential-hook)
+
+(describe "magit status buffer"
+  ;; a quoted mode name in add-hook! names a variable, not the mode's hook
+  (it "wraps long lines through magit-status-mode-hook"
+    (let ((magit-status-mode-hook nil)
+          (magit-credential-hook nil)
+          (magit (cl-find-if (lambda (f)
+                               (and (eq (car-safe f) 'use-package)
+                                    (eq (cadr f) 'magit)))
+                             (git-config-tests--top-level-forms))))
+      (dolist (f (use-package-body-forms (cddr magit) :config))
+        (when (eq (car-safe f) 'add-hook!) (eval f t)))
+      (expect magit-status-mode-hook :to-contain #'visual-line-mode))))
+
 (describe "code-review recipe"
   ;; upstream no longer works with forge; the fork loads at its HEAD again
   (it "follows the HEAD of ag91's fork"
