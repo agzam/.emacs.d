@@ -62,7 +62,12 @@ disturb the other; citar reads both and searches them as one.")
                  :open #'paper-note-visit
                  :create #'paper-note-create
                  :transform #'paper-note-title))
-  (setopt citar-notes-source 'vulpea))
+  (setopt citar-notes-source 'vulpea)
+
+  ;; An entry with no functions makes citar treat eca chats as plain buffers,
+  ;; not markdown: transcripts hold no citations, and the markdown citation
+  ;; finder signals on their unclosed brackets, aborting embark-act past them.
+  (add-to-list 'citar-major-mode-functions '((eca-chat-mode))))
 
 (use-package citar-embark
   :after (citar embark)
