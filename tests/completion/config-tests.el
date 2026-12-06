@@ -126,6 +126,20 @@
   :var* ((forms (completion-config-tests--top-level-forms))
          (has (lambda (form) (completion-config-tests--has-form form forms))))
 
+  (it "refreshes the preview after the DEL of org and of evil's insert state"
+    (let ((config (use-package-body-forms
+                   (cddr (cl-find-if (lambda (f)
+                                       (and (eq (car-safe f) 'use-package)
+                                            (eq (cadr f) 'completion-preview)))
+                                     forms))
+                   :config)))
+      (expect (completion-config-tests--has-form
+               '(add-to-list 'completion-preview-commands cmd) config)
+              :to-be-truthy)
+      (dolist (command '(org-self-insert-command org-delete-backward-char
+                         evil-delete-backward-char-and-join))
+        (expect (completion-config-tests--has-form command config) :to-be-truthy))))
+
   (it "ranks the preview's candidates with hintsight-sort"
     (expect (plist-get (completion-config-tests--settings 'completion-preview)
                        'completion-preview-sort-function)

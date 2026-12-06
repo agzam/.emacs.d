@@ -3,8 +3,9 @@
 ;; buttercup (the name stays clear of *-tests.el so discovery skips it).
 ;;
 ;; Where the bar lands is hintsight.el's own concern, tested there under
-;; tmux.  This flow checks the config's wiring: hintsight-mode on, its bar
-;; drawn while evil's insert state types, and M-3 reaching hintsight-insert.
+;; tmux.  These flows check the config's wiring: hintsight-mode on, its bar
+;; drawn while evil's insert state types, M-3 reaching hintsight-insert, and
+;; DEL taking an insertion back or updating the preview.
 
 (require 'cl-lib)
 
@@ -99,3 +100,74 @@
     (nreverse results)))
 
 (add-to-list 'e2e-scenarios #'completion-preview-bar-e2e)
+
+(defun completion-preview-bar-e2e--type (buf keys)
+  "Type KEYS into BUF in insert state after \"word \"; return (LINE BAR PREVIEW).
+LINE is the first line, BAR the bar's text and PREVIEW the shown candidate."
+  (with-current-buffer buf
+    (erase-buffer)
+    (insert "word \nsome text on the row below the word\nlast\n")
+    (evil-force-normal-state)
+    (goto-char (point-min))
+    (search-forward "word ")
+    (set-window-start (selected-window) (point-min))
+    (discard-input)
+    ;; KEYS in one macro: the next macro's first command hides the preview.
+    (execute-kbd-macro (kbd keys))
+    ;; An idle timer draws the bar, and a macro never idles.
+    (when-let* ((timer (bound-and-true-p hintsight--timer)))
+      (timer-event-handler timer))
+    (list (buffer-substring-no-properties (point-min) (save-excursion
+                                                        (goto-char (point-min))
+                                                        (line-end-position)))
+          (completion-preview-bar-e2e--bar)
+          (when-let* ((preview (hintsight--preview)))
+            (pcase-let ((`(,_ ,index ,common ,suffixes . ,_) preview))
+              (concat common (nth index suffixes)))))))
+
+(defun completion-preview-undo-e2e ()
+  "DEL right after an insertion takes it back; a plain DEL updates the preview."
+  (let* ((file (expand-file-name "candidate-undo" e2e-work-dir))
+         (buf (find-file-noselect file))
+         (results '()))
+    (cl-labels
+        ((record (label ok got)
+           (push (list :label (format "candidate bar: %s" label) :ok ok
+                       :got (format "%S" got))
+                 results)))
+      (unwind-protect
+          (condition-case err
+              (progn
+                (switch-to-buffer buf)
+                (delete-other-windows)
+                (setq-local completion-at-point-functions
+                            (list #'completion-preview-bar-e2e--capf)
+                            truncate-lines t)
+                (let ((got (completion-preview-bar-e2e--type buf "A b a r M-l DEL")))
+                  (record "DEL right after M-l takes the word back, the bar and preview again"
+                          (equal got (list "word bar" completion-preview-bar-e2e-page "barrel"))
+                          got))
+                (let ((got (completion-preview-bar-e2e--type buf "A b a r M-3 DEL")))
+                  (record "DEL right after M-3 brings the bar back with the third word current"
+                          (equal got (list "word bar" completion-preview-bar-e2e-page "barnacle"))
+                          got))
+                (let ((got (completion-preview-bar-e2e--type buf "A b a r M-l SPC DEL")))
+                  (record "DEL after M-l and a space deletes the space only"
+                          (equal got (list "word barrel" nil nil))
+                          got))
+                (let ((got (completion-preview-bar-e2e--type buf "A b a r r DEL")))
+                  (record "a plain DEL in insert state shows the preview of the shorter word"
+                          (equal got (list "word bar" completion-preview-bar-e2e-page "barrel"))
+                          got)))
+            (error (record "undo flow signalled" nil err)))
+        (when (buffer-live-p buf)
+          (with-current-buffer buf
+            (when (fboundp 'evil-force-normal-state)
+              (evil-force-normal-state))
+            (set-buffer-modified-p nil))
+          (kill-buffer buf))
+        (deactivate-mark)
+        (discard-input)))
+    (nreverse results)))
+
+(add-to-list 'e2e-scenarios #'completion-preview-undo-e2e)

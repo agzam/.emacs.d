@@ -42,9 +42,11 @@
   ;; Suppress the built-in "i out of n" cycling echo; hintsight's bar marks
   ;; the current candidate.
   (setopt completion-preview-message-format nil)
-  ;; Org rebinds letters to `org-self-insert-command' (and DEL to
-  ;; `org-delete-backward-char'); teach completion-preview to refresh on them.
-  (dolist (cmd '(org-self-insert-command org-delete-backward-char))
+  ;; Org rebinds letters and DEL, and evil's insert state remaps DEL to
+  ;; `evil-delete-backward-char-and-join'; teach completion-preview to
+  ;; refresh on them.
+  (dolist (cmd '(org-self-insert-command org-delete-backward-char
+                 evil-delete-backward-char-and-join))
     (add-to-list 'completion-preview-commands cmd))
   (map! :map completion-preview-active-mode-map
         ;; Accept the preview even where a major mode grabs <tab> (ECA, Org).
