@@ -29,6 +29,27 @@
   "Return the first top-level config form PRED accepts."
   (cl-find-if pred (writing-config-tests--forms)))
 
+(describe "jinx dictionaries"
+  ;; macOS AppleSpell, the fallback for ru_RU and es_MX, passes most typos
+  (it "take Russian and Spanish from aspell on macOS, by hunspell's tags elsewhere"
+    (let* ((block (writing-config-tests--find
+                   (lambda (f) (and (eq (car-safe f) 'use-package) (eq (cadr f) 'jinx)))))
+           (form (cl-find-if (lambda (f) (and (eq (car-safe f) 'setopt)
+                                              (eq (cadr f) 'jinx-languages)))
+                             (use-package-body-forms (cddr block) :config)))
+           (languages (lambda (system)
+                        (cl-letf (((symbol-function 'featurep)
+                                   (lambda (feature &optional sub)
+                                     (and (eq feature :system) (eq sub system)))))
+                          (eval (nth 2 form) t)))))
+      (expect (funcall languages 'macos) :to-equal "en_US ru es")
+      (expect (funcall languages 'linux) :to-equal "en_US ru_RU es_MX")))
+  (it "reads the word counts for jinx-autocorrect-last once Emacs idles"
+    (let ((block (writing-config-tests--find
+                  (lambda (f) (and (eq (car-safe f) 'use-package) (eq (cadr f) 'jinx))))))
+      (expect (use-package-body-forms (cddr block) :config)
+              :to-contain '(run-with-idle-timer 5 nil #'word-log-count "")))))
+
 (describe "spelling dictionary advice"
   (it "follows the input method `cycle-input-method' switches to"
     (let* ((block (writing-config-tests--find

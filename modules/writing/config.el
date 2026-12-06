@@ -332,7 +332,11 @@
                  '(jinx grid (vertico-grid-annotate . 20)))
     (vertico-multiform-mode 1))
 
-  (setopt jinx-languages "en_US ru_RU es_MX")
+  ;; On macOS ru_RU and es_MX fall to AppleSpell, which passes words of any
+  ;; language, a fifth of English typos too; aspell serves ru and es there.
+  (setopt jinx-languages (if (featurep :system 'macos) "en_US ru es" "en_US ru_RU es_MX"))
+  ;; `jinx-autocorrect-last' ranks with the word counts; read them before it runs.
+  (run-with-idle-timer 5 nil #'word-log-count "")
 
   (map! :map jinx-mode-map
         :i ", SPC" #'insert-comma
