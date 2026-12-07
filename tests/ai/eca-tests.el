@@ -21,6 +21,25 @@
 ;; from here needs the global declaration.
 (defvar eca-archive-dir nil)
 
+(load-module-file "modules/writing/autoload/input-method.el")
+
+(describe "eca-chat-input-method-module-a"
+  (let ((stock (lambda (_session keyword) (format "stock %s" keyword))))
+    (it "renders the input method for the :input-method module"
+      (with-temp-buffer
+        (activate-input-method "russian-computer")
+        (expect (eca-chat-input-method-module-a stock 'session :input-method)
+                :to-equal " RU ")))
+
+    (it "renders nothing for it without an input method"
+      (with-temp-buffer
+        (expect (eca-chat-input-method-module-a stock 'session :input-method)
+                :to-equal "")))
+
+    (it "leaves eca's own modules to eca"
+      (expect (eca-chat-input-method-module-a stock 'session :trust)
+              :to-equal "stock :trust"))))
+
 (describe "eca-chat-delete-confirm-a"
   (it "lets the delete through once confirmed"
     (spy-on 'yes-or-no-p :and-return-value t)

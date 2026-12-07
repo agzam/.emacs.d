@@ -48,7 +48,13 @@
     (let ((block (writing-config-tests--find
                   (lambda (f) (and (eq (car-safe f) 'use-package) (eq (cadr f) 'jinx))))))
       (expect (use-package-body-forms (cddr block) :config)
-              :to-contain '(run-with-idle-timer 5 nil #'word-log-count "")))))
+              :to-contain '(run-with-idle-timer 5 nil #'word-counts-read-all))))
+  (it "order jinx's dialog as ,, cycles"
+    (let ((block (writing-config-tests--find
+                  (lambda (f) (and (eq (car-safe f) 'use-package) (eq (cadr f) 'jinx))))))
+      (expect (use-package-body-forms (cddr block) :config)
+              :to-contain '(advice-add 'jinx--correct-suggestions :around
+                                       #'jinx-rank-suggestions-a)))))
 
 (describe "spelling dictionary advice"
   (it "follows the input method `cycle-input-method' switches to"

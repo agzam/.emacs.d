@@ -34,6 +34,64 @@
      (with-temp-buffer
        ,@body)))
 
+(describe "input-method-indicator"
+  (it "is nil without an input method"
+    (with-temp-buffer
+      (expect (input-method-indicator) :to-be nil)))
+
+  (it "names the method by the letters of its title, as a badge"
+    (with-temp-buffer
+      (activate-input-method "spanish-postfix")
+      (let ((badge (input-method-indicator)))
+        (expect (nth 3 (assoc "spanish-postfix" input-method-alist)) :to-equal "ES<")
+        (expect badge :to-equal " ES ")
+        (expect (get-text-property 1 'face badge) :to-be 'input-method-indicator)))
+    (with-temp-buffer
+      (activate-input-method "russian-computer")
+      (expect (input-method-indicator) :to-equal " RU ")))
+
+  (it "names the method evil holds back in normal state"
+    (cl-letf (((symbol-function 'evil-state-property)
+               (lambda (state prop &optional _)
+                 (and (eq prop :input-method) (memq state '(insert emacs))))))
+      (with-temp-buffer
+        (setq-local evil-local-mode t
+                    evil-state 'normal
+                    evil-input-method "russian-computer")
+        (expect (input-method-indicator) :to-equal " RU "))))
+
+  (it "keeps a title that has no letters"
+    (let ((input-method-alist (cons '("test-emoji" "UTF-8" ignore "😎" "") input-method-alist)))
+      (cl-letf (((symbol-function 'input-method-in-effect) (lambda () "test-emoji")))
+        (expect (input-method-indicator) :to-equal " 😎 ")))))
+
+(describe "input-method-language"
+  (it "is English without an input method, and the method's language with one"
+    (with-temp-buffer
+      (expect (input-method-language) :to-equal "en")
+      (activate-input-method "russian-computer")
+      (expect (input-method-language) :to-equal "ru")))
+
+  (it "is nil for a method of no known language"
+    (with-temp-buffer
+      (activate-input-method "latin-postfix")
+      (expect (input-method-language) :to-be nil))))
+
+(describe "input-method-translate"
+  (it "gives what russian-computer types for a key"
+    (with-temp-buffer
+      (activate-input-method "russian-computer")
+      (expect (input-method-translate ??) :to-equal ?,)
+      (expect (input-method-translate ?/) :to-equal ?.)
+      (expect (input-method-translate ?y) :to-equal ?н)))
+
+  (it "leaves a key without a translation, or a non-character, as it is"
+    (with-temp-buffer
+      (expect (input-method-translate ??) :to-equal ??)
+      (activate-input-method "spanish-postfix")
+      (expect (input-method-translate ??) :to-equal ??)
+      (expect (input-method-translate 'escape) :to-be 'escape))))
+
 (describe "cycle-input-method--ring"
   (it "puts no input method right after a method, the rest by recency"
     (let ((input-method-cycle '("russian-computer" "spanish-postfix"))

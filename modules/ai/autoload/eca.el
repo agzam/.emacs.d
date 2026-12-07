@@ -123,6 +123,14 @@ against re-adding a remap that would stack multiplicatively."
       (face-remap-add-relative face :height 0.7))))
 
 ;;;###autoload
+(defadvice! eca-chat-input-method-module-a (fn session keyword)
+  "Render the `:input-method' module of `eca-chat-mode-line-format'."
+  :around 'eca-chat--mode-line-module
+  (if (eq keyword :input-method)
+      (or (input-method-indicator) "")
+    (funcall fn session keyword)))
+
+;;;###autoload
 (defadvice! eca-chat-new-buffer-name-a (_session)
   "Override chat buffer naming to use a readable title."
   :override 'eca-chat-new-buffer-name

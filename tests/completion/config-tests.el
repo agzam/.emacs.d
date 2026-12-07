@@ -117,6 +117,11 @@
                        'hintsight-llm-log-file)
             :to-equal '(file-name-concat doom-state-dir "hintsight-llm.log")))
 
+  (it "offers the word list of the input method's language first"
+    (expect (plist-get (completion-config-tests--settings 'hintsight)
+                       'hintsight-input-method-languages)
+            :to-equal 'input-method-languages))
+
   (it "leaves the bar to the package: no bar advice or M-digit keys here"
     (let ((symbols (flatten-tree forms)))
       (expect (memq 'completion-preview-refresh-bar symbols) :to-be nil)

@@ -5,9 +5,15 @@
 ;; method off outside insert state, so the switch goes to `evil-input-method'.
 
 (require 'evil nil t)
+(require 'quail)
 
 (defvar input-method-cycle '("russian-computer" "spanish-postfix")
   "Input methods `cycle-input-method' switches to, besides none.")
+
+;;;###autoload
+(defvar input-method-languages '(("russian-computer" . "ru") ("spanish-postfix" . "es"))
+  "Alist from an input method to the code of the language it types.
+No input method types English.")
 
 (defvar input-method-recent nil
   "Members of `input-method-cycle', most recently used first.")
@@ -24,6 +30,42 @@
 (defun input-method-in-effect ()
   "Return the input method of the current buffer, counting one evil holds."
   (if (input-method-held-by-evil-p) evil-input-method current-input-method))
+
+;;;###autoload
+(defun input-method-language ()
+  "Return the code of the language the input method in effect types.
+Nil for a method that `input-method-languages' lacks."
+  (if-let* ((method (input-method-in-effect)))
+      (alist-get method input-method-languages nil nil #'equal)
+    "en"))
+
+;;;###autoload
+(defun input-method-translate (key)
+  "Return the character the active quail input method types for KEY, or KEY.
+Emacs passes only the first key of a key sequence to the input method."
+  (or (and current-input-method
+           (bound-and-true-p quail-current-package)
+           (characterp key)
+           ;; The lookup leaves its findings in these, for a translation.
+           (let* ((quail-current-translations nil)
+                  (quail-current-data nil)
+                  (translation (thread-first key (string) (quail-lookup-key) (car-safe))))
+             (and (characterp translation) translation)))
+      key))
+
+(defface input-method-indicator '((t :inherit mode-line-emphasis :inverse-video t))
+  "Face for the input method shown in a mode line.")
+
+;;;###autoload
+(defun input-method-indicator ()
+  "Return the input method in effect as a mode-line badge, or nil."
+  (when-let* ((method (input-method-in-effect))
+              (title (nth 3 (assoc method input-method-alist))))
+    (let* ((title (if (stringp title) title (format-mode-line title)))
+           (letters (replace-regexp-in-string "[^[:alpha:]]+" "" title)))
+      (propertize (concat " " (if (string-empty-p letters) title letters) " ")
+                  'face 'input-method-indicator
+                  'help-echo (concat "Input method: " method)))))
 
 (defun input-method-note (method)
   "Move METHOD to the front of `input-method-recent' if it is cycled."

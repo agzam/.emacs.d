@@ -89,7 +89,7 @@ aborted by a timer, not left to eat the next scenarios' keys."
          (hintsight--word-cache nil))
     (with-temp-file dict (insert "zebras\n"))
     ;; No idle time passes inside the macros to read the list.
-    (hintsight--word-index)
+    (hintsight--word-index dict)
     (list
      (completion-picker-e2e--result
       "buffer and dictionary words sit under their source titles, with no annotation"

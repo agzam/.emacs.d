@@ -21,6 +21,10 @@
     "an\t1000000000" "wit\t30000000" "whit\t5000000")
   "Word counts for the fixture, taken from the web counts.")
 
+(defconst jinx-autocorrect-e2e-counts-ru
+  '("привет\t177992" "сегодня\t136912" "редко\t1")
+  "Russian word counts for the fixture, a rare word among them.")
+
 (defconst jinx-autocorrect-e2e-abbrevs
   (concat ";;-*-coding: utf-8;-*-\n"
           "(define-abbrev-table 'global-abbrev-table\n"
@@ -38,6 +42,16 @@
     (execute-kbd-macro (kbd keys))
     (evil-force-normal-state)
     (buffer-substring-no-properties (point-min) (point-max))))
+
+(defun jinx-autocorrect-e2e--type-in (buf method keys)
+  "Empty BUF, type KEYS in it from normal state with METHOD; return its text."
+  (with-current-buffer buf
+    (setq evil-input-method method))
+  (unwind-protect
+      (jinx-autocorrect-e2e--type buf keys)
+    (with-current-buffer buf
+      (deactivate-input-method)
+      (setq evil-input-method nil))))
 
 (defun jinx-autocorrect-e2e--end ()
   "End the correction session the way its timer does."
@@ -82,6 +96,8 @@
                 (progn
                   (with-temp-file counts
                     (insert (string-join jinx-autocorrect-e2e-counts "\n") "\n"))
+                  (with-temp-file (word-counts--file "ru")
+                    (insert (string-join jinx-autocorrect-e2e-counts-ru "\n") "\n"))
                   (with-temp-file abbrevs (insert jinx-autocorrect-e2e-abbrevs))
                   (switch-to-buffer buf)
                   (delete-other-windows)
@@ -126,6 +142,39 @@
                             (list got providers)))
                   (jinx-autocorrect-e2e--end)
                   (fresh-log)
+                  (let ((got (list (jinx-autocorrect-e2e--type buf "i a , b")
+                                   (jinx-autocorrect-e2e--type buf "i x , ?"))))
+                    (record "a comma and any other key type both"
+                            (equal got '("a,b" "x,?")) got))
+                  ;; russian-computer: ghtdtn types превет, ? a comma, / a period
+                  (let ((got (jinx-autocorrect-e2e--type-in
+                              buf "russian-computer" "i g h t d t n ? ?")))
+                    (record "the Russian comma twice corrects the Russian typo"
+                            (equal got "привет") got))
+                  (jinx-autocorrect-e2e--end)
+                  (fresh-log)
+                  (let ((got (list (jinx-autocorrect-e2e--type-in
+                                    buf "russian-computer" "i l f ? SPC")
+                                   (jinx-autocorrect-e2e--type-in
+                                    buf "russian-computer" "i l f ? y"))))
+                    (record "the Russian comma before a space or a letter types as a comma"
+                            (equal got '("да, " "да,н")) got))
+                  (let ((got (jinx-autocorrect-e2e--type-in
+                              buf "spanish-postfix" "i c a n c i o n , ,")))
+                    (record ",, under spanish-postfix puts back a dropped accent"
+                            (equal got "canción") got))
+                  (jinx-autocorrect-e2e--end)
+                  (fresh-log)
+                  (let ((cands (with-current-buffer buf
+                                 (mapcar #'substring-no-properties
+                                         (jinx--correct-suggestions "превет")))))
+                    (record "jinx's dialog lists the likeliest word first, no word in another script"
+                            (and (equal (car cands) "привет")
+                                 (seq-every-p (lambda (c)
+                                                (or (string-match-p "\\`[@*/+]" c)
+                                                    (string-match-p "\\`[[:nonascii:]]+\\'" c)))
+                                              cands))
+                            (take 8 cands)))
                   (jinx-autocorrect-e2e--type buf "i w i h t , , , ,")
                   (let ((second (plist-get jinx-autocorrect--session :words)))
                     (jinx-autocorrect-e2e--end)

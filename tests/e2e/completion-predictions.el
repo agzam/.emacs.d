@@ -42,7 +42,7 @@
               (progn
                 (with-temp-file dict (insert "alpine\nalphabet\nalpaca\n"))
                 ;; No idle time passes inside the macro to read the list.
-                (hintsight--word-index)
+                (hintsight--word-index dict)
                 (switch-to-buffer buf)
                 (delete-other-windows)
                 (erase-buffer)

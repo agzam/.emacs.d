@@ -336,12 +336,17 @@
   ;; language, a fifth of English typos too; aspell serves ru and es there.
   (setopt jinx-languages (if (featurep :system 'macos) "en_US ru es" "en_US ru_RU es_MX"))
   ;; `jinx-autocorrect-last' ranks with the word counts; read them before it runs.
-  (run-with-idle-timer 5 nil #'word-log-count "")
+  (run-with-idle-timer 5 nil #'word-counts-read-all)
+  ;; jinx's dialog lists the dictionaries one after another, English first.
+  (advice-add 'jinx--correct-suggestions :around #'jinx-rank-suggestions-a)
 
   (map! :map jinx-mode-map
         :i ", SPC" #'insert-comma
         :i ",," #'jinx-autocorrect-last
-        :i ",." (cmd! (jinx-autocorrect-last :prompt))))
+        :i ",." (cmd! (jinx-autocorrect-last :prompt))
+        ;; Any other key: the comma of russian-computer is Shift+/, and an
+        ;; input method never translates the second key of a sequence.
+        :i ", <t>" #'comma-and-key))
 
 ;; github-topics renders prose-heavy PR listings; spellcheck off there.
 ;; The git module port deferred this hook here - jinx is this module's.

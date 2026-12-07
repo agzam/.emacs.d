@@ -195,6 +195,27 @@
         (eval (ai-tests--keep-awake-form) t)))
     (expect 'keep-awake-mode :not :to-have-been-called)))
 
+(defvar eca-chat-mode-line-format nil)
+
+(describe "eca chat mode line in ai/config.el"
+  :var (form)
+  (before-all
+    (setq form (seq-find (lambda (f) (memq :input-method (flatten-tree f)))
+                         (ai-tests--calls 'let))))
+
+  (it "shows the input method right before :trust, added once"
+    (let ((eca-chat-mode-line-format '(:workspace-folders :spacer :usage " " :trust)))
+      (eval form t)
+      (eval form t)
+      (expect eca-chat-mode-line-format
+              :to-equal '(:workspace-folders :spacer :usage " " :input-method " " :trust))))
+
+  (it "shows it at the end without :trust"
+    (let ((eca-chat-mode-line-format '(:workspace-folders :spacer :usage)))
+      (eval form t)
+      (expect eca-chat-mode-line-format
+              :to-equal '(:workspace-folders :spacer :usage :input-method " ")))))
+
 (describe "local gptel presets"
   (it "exist"
     (expect (ai-tests--local-presets) :not :to-be nil))

@@ -26,20 +26,25 @@
                                    (eq (cadr f) name)))
                   (use-package-body-forms (cddr block) :config)))))
 
-;; doom-modeline is absent from the batch tier: the stock segment reduced to
-;; the branch that runs when evil holds a method outside insert state.
-(defvar-local evil-input-method nil)
+(load-module-file "modules/writing/autoload/input-method.el")
+
+;; doom-modeline is absent from the batch tier; the advice replaces its
+;; input-method segment whole, so stand-ins for it and its spacer do.
 (defun doom-modeline-segment--input-method ()
   "Stand-in for doom-modeline's input-method segment."
-  (and (bound-and-true-p evil-input-method)
-       (nth 3 (assoc default-input-method input-method-alist))))
+  "stock")
+(defun doom-modeline-spc ()
+  "Stand-in for doom-modeline's spacer."
+  " ")
 
-(eval (modeline-config-tests--advice-form 'doom-modeline-evil-input-method-a) t)
+(eval (modeline-config-tests--advice-form 'doom-modeline-input-method-badge-a) t)
 
 (describe "doom-modeline input-method segment"
-  (it "names the method evil holds for the buffer, not the global default"
-    (let ((default-input-method "russian-computer"))
-      (with-temp-buffer
-        (setq-local evil-input-method "spanish-postfix")
-        (expect (doom-modeline-segment--input-method)
-                :to-equal (nth 3 (assoc "spanish-postfix" input-method-alist)))))))
+  (it "shows the buffer's input method as a badge"
+    (with-temp-buffer
+      (activate-input-method "spanish-postfix")
+      (expect (doom-modeline-segment--input-method) :to-equal "  ES  ")))
+
+  (it "shows nothing without an input method"
+    (with-temp-buffer
+      (expect (doom-modeline-segment--input-method) :to-be nil))))

@@ -68,7 +68,9 @@
   ;; The bar's words are small, and medium weight keeps them legible; with
   ;; Fira Code the row under the bar keeps its height.
   (set-face-attribute 'hintsight-bar nil :weight 'medium)
-  (setopt hintsight-llm-log-file (file-name-concat doom-state-dir "hintsight-llm.log"))
+  (setopt hintsight-llm-log-file (file-name-concat doom-state-dir "hintsight-llm.log")
+          ;; the writing module's input methods; each list: C-u M-x hintsight-fetch-words
+          hintsight-input-method-languages input-method-languages)
   (add-hook 'text-mode-hook #'hintsight-llm-mode)
   ;; The buffer whose opening loaded completion-preview ran its hook already.
   (dolist (buffer (buffer-list))

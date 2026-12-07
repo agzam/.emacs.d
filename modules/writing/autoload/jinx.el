@@ -7,26 +7,47 @@
 
 (defconst typo--keys
   (seq-mapcat (lambda (row)
-                (seq-map-indexed (lambda (char col)
-                                   (cons char (cons (+ col (nth row '(0.0 0.25 0.75)))
-                                                    (float row))))
-                                 (nth row '("qwertyuiop" "asdfghjkl" "zxcvbnm"))))
+                (seq-mapcat (lambda (layout)
+                              (seq-map-indexed (lambda (char col)
+                                                 (cons char (cons (+ col (nth row '(0.0 0.25 0.75)))
+                                                                  (float row))))
+                                               (nth row layout)))
+                            '(("qwertyuiop" "asdfghjkl" "zxcvbnm")
+                              ("йцукенгшщзхъ" "фывапролджэ" "ячсмитьбю"))))
               '(0 1 2))
-  "Alist from each letter to the (X . Y) of its key on a QWERTY keyboard.")
+  "Alist from each letter to the (X . Y) of its key on a QWERTY keyboard.
+Cyrillic letters sit on the keys that `russian-computer' gives them.")
+
+(defconst typo--vowels (string-to-list "aeiouyаеёиоуыэюя")
+  "Latin and Cyrillic vowels.")
+
+(defun typo--base (char)
+  "Return the Latin CHAR without its accent, ё as е, any other CHAR as is."
+  (cond ((eq char ?ё) ?е)
+        ((eq (aref char-script-table char) 'latin)
+         ;; A compatibility decomposition starts with a tag, not a letter.
+         (let ((base (car (get-char-code-property char 'decomposition))))
+           (if (characterp base) base char)))
+        (t char)))
 
 (defun typo--neighbors-p (a b)
   "Non-nil when the keys of the characters A and B touch."
   (when-let* (((/= a b))
-              (p (alist-get (downcase a) typo--keys))
-              (q (alist-get (downcase b) typo--keys)))
+              (p (alist-get (typo--base (downcase a)) typo--keys))
+              (q (alist-get (typo--base (downcase b)) typo--keys)))
     (<= (+ (expt (- (car p) (car q)) 2) (expt (- (cdr p) (cdr q)) 2)) 1.5625)))
 
 (defun typo--substitution-cost (a b)
-  "Return the cost of typing the character B for the character A."
-  (cond ((= a b) 0.0)
-        ((typo--neighbors-p a b) 1.0)
-        ((and (memq a '(?a ?e ?i ?o ?u ?y)) (memq b '(?a ?e ?i ?o ?u ?y))) 1.3)
-        (t 1.8)))
+  "Return the cost of typing the character B for the character A.
+Leaving out an accent, or the dots of ё, costs least."
+  (if (= a b)
+      0.0
+    (let ((base-a (typo--base a))
+          (base-b (typo--base b)))
+      (cond ((= base-a base-b) 0.3)
+            ((typo--neighbors-p a b) 1.0)
+            ((and (memq base-a typo--vowels) (memq base-b typo--vowels)) 1.3)
+            (t 1.8)))))
 
 (defun typo--extra-cost (typo j)
   "Return the cost of the character at J of TYPO that the word lacks."
@@ -72,47 +93,66 @@ keys and doubled letters cost less than other edits."
       (at (length a) (length b)))))
 
 (defvar word-counts-file (file-name-concat doom-data-dir "word-counts.txt")
-  "Words with their counts in web text, a tab between, the most frequent first.
-`fetch-word-counts' writes it.")
+  "English words with their counts, a tab between, the most frequent first.
+The counts of the other languages of `word-counts-sources' sit next to it,
+the language in the name.  `fetch-word-counts' writes them all.")
 
-(defconst word-counts-source "https://norvig.com/ngrams/count_1w.txt"
-  "URL of the counts that `fetch-word-counts' reads.")
+(defvar word-counts-sources
+  '(("en" . "https://norvig.com/ngrams/count_1w.txt")
+    ("es" . "https://raw.githubusercontent.com/hermitdave/FrequencyWords/master/content/2018/es/es_50k.txt")
+    ("ru" . "https://raw.githubusercontent.com/hermitdave/FrequencyWords/master/content/2018/ru/ru_50k.txt"))
+  "Languages, coded as jinx's dictionaries are, and the URLs of their counts.
+English counts come from web text, the others from film subtitles.")
 
 (defvar word-counts--cache nil
-  "(FILE TABLE . FLOOR) of the counts read last; see `word-counts--read'.")
+  "Alist from a counts file to what `word-counts--read' read from it.")
 
-(defun word-counts--read ()
-  "Return (TABLE . FLOOR) of `word-counts-file', or nil without the file.
-TABLE maps a word to its count; FLOOR is the log count a missing word
-gets.  The file is read again only when its name changes."
-  (let ((file word-counts-file))
-    (unless (equal file (car word-counts--cache))
-      (setq word-counts--cache
-            (cons file
-                  (when (file-readable-p file)
+(defun word-counts--file (language)
+  "Return the counts file of LANGUAGE, a code of `word-counts-sources'."
+  (if (equal language "en")
+      word-counts-file
+    (concat (file-name-sans-extension word-counts-file) "-" language ".txt")))
+
+(defun word-counts--read (language)
+  "Return (TABLE LOG-TOTAL . FLOOR) for the counts of LANGUAGE, or nil.
+TABLE maps a word to its count, LOG-TOTAL is the log of all counts, and
+FLOOR the log share of the rarest word less 2, which a missing word gets.
+Each file is read once, a missing one too."
+  (let ((file (word-counts--file language)))
+    (if-let* ((cached (assoc file word-counts--cache)))
+        (cdr cached)
+      (let ((data (when (file-readable-p file)
                     (with-temp-buffer
                       (insert-file-contents file)
                       (goto-char (point-min))
-                      (let ((table (make-hash-table :test #'equal :size 100000)))
+                      (let ((table (make-hash-table :test #'equal :size 100000))
+                            (total 0)
+                            (least nil))
                         ;; Matches in place: splitting into lines first is 5x slower.
                         (while (re-search-forward "^\\([^\t\n]+\\)\t\\([0-9]+\\)$" nil t)
-                          (puthash (match-string-no-properties 1)
-                                   (string-to-number (match-string-no-properties 2))
-                                   table))
-                        (goto-char (point-max))
-                        (when (re-search-backward "\t\\([0-9]+\\)$" nil t)
-                          (cons table
-                                (- (log (max 1 (string-to-number (match-string 1)))) 2)))))))))
-    (cdr word-counts--cache)))
+                          (let ((count (string-to-number (match-string-no-properties 2))))
+                            (puthash (match-string-no-properties 1) count table)
+                            (setq total (+ total count)
+                                  least count)))
+                        (when least
+                          (let ((log-total (log total)))
+                            (cons table
+                                  (cons log-total
+                                        (thread-first least (max 1) (log) (- log-total 2)))))))))))
+        (push (cons file data) word-counts--cache)
+        data))))
 
 ;;;###autoload
-(defun word-log-count (word)
-  "Return the log of how often WORD occurs in web text, or 0 without counts.
+(defun word-log-frequency (word language)
+  "Return the log of the share of WORD in the words of LANGUAGE.
+Without counts for LANGUAGE the English ones serve, and without those 0.
 A word of several parts counts as its rarest part, less 2."
-  (pcase (word-counts--read)
-    (`(,table . ,floor)
+  (pcase (or (word-counts--read language) (word-counts--read "en"))
+    (`(,table ,log-total . ,floor)
      (let ((logs (mapcar (lambda (part)
-                           (if-let* ((count (gethash part table))) (log count) floor))
+                           (if-let* ((count (gethash part table)))
+                               (- (log count) log-total)
+                             floor))
                          (split-string (downcase word) "[ '’-]" t))))
        (cond ((null logs) floor)
              ((cdr logs) (- (apply #'min logs) 2))
@@ -120,18 +160,34 @@ A word of several parts counts as its rarest part, less 2."
     (_ 0.0)))
 
 ;;;###autoload
+(defun word-counts-read-all ()
+  "Read the counts of every language of `word-counts-sources'."
+  (mapc #'word-counts--read (mapcar #'car word-counts-sources)))
+
+;;;###autoload
 (defun fetch-word-counts ()
-  "Write `word-counts-file' with the 100,000 most frequent web words."
+  "Write the counts of each language of `word-counts-sources'.
+Each file keeps the 100,000 most frequent words of its source."
   (interactive)
   (require 'url-handlers)
-  (let ((lines (with-temp-buffer
-                 (url-insert-file-contents word-counts-source)
-                 (take 100000 (split-string (buffer-string) "\n" t)))))
-    (make-directory (file-name-directory word-counts-file) t)
-    (with-temp-file word-counts-file
-      (insert (string-join lines "\n") "\n"))
+  (let ((written
+         (mapcar (lambda (source)
+                   (let ((file (word-counts--file (car source)))
+                         (lines (with-temp-buffer
+                                  (url-insert-file-contents (cdr source))
+                                  (thread-last (split-string (buffer-string) "\n" t)
+                                               (take 100000)
+                                               (mapcar (lambda (line)
+                                                         (pcase-let ((`(,word ,count)
+                                                                      (split-string line "[ \t]+" t)))
+                                                           (concat word "\t" count))))))))
+                     (make-directory (file-name-directory file) t)
+                     (with-temp-file file
+                       (insert (string-join lines "\n") "\n"))
+                     (format "%s %d" (car source) (length lines))))
+                 word-counts-sources)))
     (setq word-counts--cache nil)
-    (message "Wrote %d words to %s" (length lines) word-counts-file)))
+    (message "Wrote word counts (%s) next to %s" (string-join written ", ") word-counts-file)))
 
 ;;; Correcting the last misspelling
 
@@ -168,12 +224,32 @@ ranked, :index of the word shown, :presses, :jinx in jinx's order, and
   (car (last (sort (jinx--force-overlays beg end t)
                    (lambda (a b) (< (overlay-start a) (overlay-start b)))))))
 
+(defvar jinx-autocorrect-language-bonus 1.0
+  "Score a word gets for being of the language the input method types.
+A higher bonus ranks Spanish typed without an input method worse.")
+
+(defun jinx-autocorrect--script (word)
+  "Return the script of the first letter of WORD, or nil without a letter."
+  (when-let* ((pos (string-match-p "[[:alpha:]]" word)))
+    (aref char-script-table (aref word pos))))
+
 (defun jinx-autocorrect--suggestions (typo)
-  "Return jinx's suggestions for TYPO in its order, without its save actions."
-  (thread-last (jinx--correct-suggestions typo)
-               (seq-remove (lambda (word)
-                             (assq (aref word 0) (bound-and-true-p jinx--save-keys))))
-               (mapcar #'substring-no-properties)))
+  "Return (WORD . LANGUAGE) for jinx's suggestions for TYPO, in its order.
+LANGUAGE is the code of the dictionary that suggests WORD, nil for a word
+of the session.  Words in another script than TYPO are left out."
+  (let ((script (jinx-autocorrect--script typo)))
+    (thread-last
+      (append (seq-mapcat (lambda (dict)
+                            (let ((language (thread-first (jinx--mod-describe dict)
+                                                          (car)
+                                                          (split-string "_")
+                                                          (car))))
+                              (mapcar (lambda (word) (cons word language))
+                                      (jinx--mod-suggest dict typo))))
+                          jinx--dicts)
+              (mapcar #'list (jinx--session-suggestions typo)))
+      (seq-filter (lambda (pair) (eq (jinx-autocorrect--script (car pair)) script)))
+      (mapcar (lambda (pair) (cons (substring-no-properties (car pair)) (cdr pair)))))))
 
 (defun jinx-autocorrect--match-case (typo word)
   "Return WORD capitalized when TYPO is capitalized and WORD all lowercase."
@@ -235,21 +311,57 @@ A capitalized TYPO falls back on the picks of its lowercase form."
                 (word (jinx-autocorrect--past-pick (downcase typo))))
       (jinx-autocorrect--match-case typo word))))
 
-(defun jinx-autocorrect--rank (typo words)
-  "Return WORDS, the suggestions for TYPO, the likeliest fix first.
-A cheap typo and a common word score high, a capital TYPO lacks low;
-the word picked most often for TYPO before comes first."
-  (let ((past (jinx-autocorrect--past-pick typo))
-        (ranked (thread-last words
-                             (mapcar (lambda (word) (jinx-autocorrect--match-case typo word)))
-                             (seq-uniq)
-                             (mapcar (lambda (word)
-                                       (cons word (- (* 0.5 (word-log-count word))
-                                                     (* 4 (typo-cost word typo))
-                                                     (jinx-autocorrect--case-penalty typo word)))))
-                             (seq-sort-by #'cdr #'>)
-                             (mapcar #'car))))
+(defun jinx-autocorrect--score (typo word languages language)
+  "Return how likely WORD, of LANGUAGES, fixes TYPO typed in LANGUAGE.
+A cheap typo and a word common in its languages score high, a word of
+LANGUAGE higher, a capital that TYPO lacks low."
+  (- (+ (thread-last languages
+                     (mapcar (lambda (lang) (word-log-frequency word (or lang language "en"))))
+                     (apply #'max)
+                     (* 0.5))
+        (if (and language (member language languages)) jinx-autocorrect-language-bonus 0.0))
+     (* 4 (typo-cost word typo))
+     (jinx-autocorrect--case-penalty typo word)))
+
+(defun jinx-autocorrect--rank (typo candidates &optional language)
+  "Return the words of CANDIDATES, fixes for TYPO, the likeliest first.
+CANDIDATES are (WORD . LANGUAGE) pairs; LANGUAGE is the one typed.  The
+word picked most often for TYPO before comes first, the rest by
+`jinx-autocorrect--score'."
+  (let* ((past (jinx-autocorrect--past-pick typo))
+         (cased (mapcar (lambda (pair)
+                          (cons (jinx-autocorrect--match-case typo (car pair)) (cdr pair)))
+                        candidates))
+         (ranked (thread-last (seq-uniq (mapcar #'car cased))
+                              (mapcar (lambda (word)
+                                        (let ((languages (thread-last cased
+                                                                      (seq-filter (lambda (pair)
+                                                                                    (equal (car pair) word)))
+                                                                      (mapcar #'cdr)
+                                                                      (seq-uniq))))
+                                          (cons word (jinx-autocorrect--score
+                                                      typo word languages language)))))
+                              (seq-sort-by #'cdr #'>)
+                              (mapcar #'car))))
     (if past (cons past (remove past ranked)) ranked)))
+
+;;;###autoload
+(defun jinx-rank-suggestions-a (suggest word)
+  "Order the suggestions that SUGGEST lists for WORD as `,,' cycles them.
+Words in another script than WORD go; jinx's save actions stay last."
+  (let ((actions (seq-filter (lambda (cand) (assq (aref cand 0) (bound-and-true-p jinx--save-keys)))
+                             (funcall suggest word)))
+        (ranked (jinx-autocorrect--rank word (jinx-autocorrect--suggestions word)
+                                        (input-method-language)))
+        (list (cons nil nil))
+        (seen (make-hash-table :test #'equal)))
+    ;; Copies: jinx numbers each word in place, and a past pick is shared.
+    (dolist (cand ranked)
+      (jinx--add-suggestion list seen (copy-sequence cand) "Suggestions"))
+    (dolist (cand actions)
+      (jinx--add-suggestion list seen cand (get-text-property 0 'jinx--group cand)
+                            (get-text-property 0 'jinx--suffix cand)))
+    (nreverse (car list))))
 
 (defun jinx-autocorrect--append-abbrev (typo word)
   "Add TYPO and WORD to the global table in `abbrev-file-name', comments kept."
@@ -345,7 +457,9 @@ Only a lowercase pair qualifies, and only a TYPO that is no abbrev yet."
     (message "%s%s%s"
              (string-join (take 10 next) ", ")
              (if (< 10 (length next)) ", …" "")
-             (if (word-counts--read) "" "  [M-x fetch-word-counts ranks by word frequency]"))
+             (if (seq-every-p #'word-counts--read (mapcar #'car word-counts-sources))
+                 ""
+               "  [M-x fetch-word-counts ranks by word frequency]"))
     (setq jinx-autocorrect--session
           (thread-first session
                         (plist-put :index index)
@@ -388,8 +502,8 @@ Only a lowercase pair qualifies, and only a TYPO that is no abbrev yet."
   "Put the likeliest fix in place of the misspelling under OVERLAY."
   (let* ((start (overlay-start overlay))
          (typo (buffer-substring-no-properties start (overlay-end overlay)))
-         (jinx-order (jinx-autocorrect--suggestions typo))
-         (words (jinx-autocorrect--rank typo jinx-order)))
+         (candidates (jinx-autocorrect--suggestions typo))
+         (words (jinx-autocorrect--rank typo candidates (input-method-language))))
     (if (null words)
         (message "No suggestions for %s" typo)
       (jinx--correct-guard
@@ -399,7 +513,8 @@ Only a lowercase pair qualifies, and only a TYPO that is no abbrev yet."
             (list :buffer (current-buffer)
                   :start (copy-marker start t)
                   :end (copy-marker (+ start (length (car words))))
-                  :typo typo :words words :index 0 :presses 1 :jinx jinx-order))
+                  :typo typo :words words :index 0 :presses 1
+                  :jinx (seq-uniq (mapcar #'car candidates))))
       (jinx-autocorrect--shown 0)
       (pulse-momentary-highlight-region start (+ start (length (car words)))))))
 
@@ -440,6 +555,20 @@ instead.  Each finished correction goes to `jinx-autocorrect-log-file'."
       (insert ",")
       (forward-char)))
    (t (insert ", "))))
+
+;;;###autoload
+(defun comma-and-key ()
+  "Act on the key typed after a comma, which the input method left as typed.
+The comma and the period of its layout correct as `,,' and `,.' do; any
+other key types the comma, then runs as if typed alone."
+  (interactive)
+  (let ((key last-command-event))
+    (pcase (input-method-translate key)
+      (?, (jinx-autocorrect-last))
+      (?. (jinx-autocorrect-last :prompt))
+      ;; Inserting the comma makes it `last-command-event'.
+      (_ (self-insert-command 1 ?,)
+         (push key unread-command-events)))))
 
 ;;;###autoload
 (defun insert-dash ()

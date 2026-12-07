@@ -49,9 +49,8 @@
     :override #'doom-modeline--font-height
     1)
 
-  (defadvice! doom-modeline-evil-input-method-a (fn &rest args)
-    "Name the input method evil holds for the buffer, not the global default."
-    :around #'doom-modeline-segment--input-method
-    (let ((default-input-method (or (bound-and-true-p evil-input-method)
-                                    default-input-method)))
-      (apply fn args))))
+  (defadvice! doom-modeline-input-method-badge-a ()
+    "Show the buffer's input method, one evil holds too, as a badge."
+    :override #'doom-modeline-segment--input-method
+    (when-let* ((badge (input-method-indicator)))
+      (concat (doom-modeline-spc) badge (doom-modeline-spc)))))

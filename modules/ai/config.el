@@ -231,6 +231,15 @@
           eca-chat-trust-enable t
           eca-api-response-timeout 15
           tab-line-switch-cycling nil)
+  ;; The chat's own mode line hides doom-modeline's input method.  It goes
+  ;; near the end, which never gets elided, but before :trust, as eca trims
+  ;; the badge's last space at the very end.  `setq': the option's type
+  ;; knows only eca's own modules.
+  (let ((fmt eca-chat-mode-line-format))
+    (unless (memq :input-method fmt)
+      (setq eca-chat-mode-line-format
+            (let ((at (or (seq-position fmt :trust) (length fmt))))
+              (append (take at fmt) '(:input-method " ") (nthcdr at fmt))))))
 
   ;; Upstream reuses (replaces) the first visible eca window for every new
   ;; chat and leans on `display-buffer-in-direction' relative to whatever is
