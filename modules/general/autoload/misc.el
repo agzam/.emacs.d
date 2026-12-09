@@ -62,9 +62,13 @@ narrowed to."
   (interactive
    (list (completing-read "Block type: " '("src" "example" "quote" "center" "verse"))))
   (let ((start (if (region-active-p) (region-beginning)
-                 (save-excursion (backward-paragraph) (forward-char) (point))))
+                 (save-excursion (backward-paragraph)
+                                 (skip-chars-forward " \t\n")
+                                 (line-beginning-position))))
         (end (if (region-active-p) (region-end)
-               (save-excursion (forward-paragraph) (backward-char) (point))))
+               (save-excursion (forward-paragraph)
+                               (skip-chars-backward " \t\n")
+                               (point))))
         (block-start (format "#+begin_%s" block-type))
         (block-end (format "#+end_%s" block-type)))
     (save-excursion
@@ -103,6 +107,9 @@ narrowed to."
     (if ediff?
         (ediff-buffers old-buffer new-buffer)
       (diff old-buffer new-buffer nil t))))
+
+;; Special even when this file loads before vertico, so the let below binds it.
+(defvar vertico-preselect)
 
 ;;;###autoload
 (defun find-in-config-dir ()

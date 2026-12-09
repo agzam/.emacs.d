@@ -12,18 +12,14 @@ Signals an error if there is no current project."
   (interactive (list (project-current)))
   (unless proj
     (user-error "There doesn't seem to be a project here"))
-  ;; Load the variables; they are stored buffer-locally, so...
-  (hack-dir-local-variables)
-  ;; Hold onto them...
-  (let ((locals dir-local-variables-alist))
-    (dolist (buffer (buffer-list))
-      (with-current-buffer buffer
-        (when (and (equal proj (project-current))
-                   buffer-file-name)
-          ;; transfer the loaded values to this buffer...
-          (setq-local dir-local-variables-alist locals)
-          ;; and apply them.
-          (hack-local-variables-apply))))))
+  (dolist (buffer (buffer-list))
+    (with-current-buffer buffer
+      (when (and (equal proj (project-current))
+                 buffer-file-name)
+        ;; `hack-local-variables-apply' reads `file-local-variables-alist',
+        ;; which only `hack-dir-local-variables' refills
+        (hack-dir-local-variables)
+        (hack-local-variables-apply)))))
 
 ;;;###autoload
 (defun parse-git-url (url)

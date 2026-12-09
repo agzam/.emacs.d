@@ -252,12 +252,12 @@ ANNOTATION PROMPT)."
              ((symbol-function 'gnus-group-level)
               (lambda (group) (alist-get group ,levels 9 nil #'equal)))
              ((symbol-function 'completing-read)
-              (lambda (prompt collection &rest _)
+              (lambda (prompt collection &rest args)
                 (let ((pick (caar collection)))
                   (setq ,picked (list pick collection
                                       (plist-get completion-extra-properties
                                                  :annotation-function)
-                                      prompt))
+                                      prompt args))
                   pick))))
      ,@body))
 
@@ -281,7 +281,14 @@ ANNOTATION PROMPT)."
         (expect (funcall annotate "nnmaildir+gmail:emacs") :to-equal "  label")
         (expect (funcall annotate "nnmaildir+news:gmane.emacs.help")
                 :to-equal "  25996 articles")
-        (expect prompt :to-equal "Add group: "))))
+        (expect prompt :to-equal "Add group: ")
+        (expect (nth 4 picked) :to-equal '(nil t)))))
+  (it "offers a group at the subscribed level as subscribed"
+    (let ((gnus-level-subscribed 5))
+      (cl-letf (((symbol-function 'gnus-group-level)
+                 (lambda (group) (if (equal group "five") 5 6))))
+        (expect (unsubscribed-p "five") :to-be nil)
+        (expect (unsubscribed-p "six") :to-be-truthy))))
   (it "offers the labels alone until a news fetch saved the server's list, and says so"
     (let (picked)
       (groups-tests-reading '(("nnmaildir+gmail:inbox" . 3)) nil picked

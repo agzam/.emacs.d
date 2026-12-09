@@ -6,6 +6,7 @@
           (locate-dominating-file (or load-file-name buffer-file-name)
                                   "helper.el")))
 (require 'buttercup)
+(require 'test-check)
 
 (defvar gmail-maildir "/nonexistent-similar-tests/gmail/")
 (defvar mail-from-address "agzam.ibragimov@gmail.com")
@@ -98,6 +99,15 @@ With OUTPUT nil, count --batch answers 2, 3, ... for its queries."
                   2)
             :to-equal '((label . "folder:\"gmail/github\"") (label . "folder:\"gmail/job\"")))))
 
+(describe "other-party"
+  (it "finds nobody in a message without From, or one the account sent to nobody"
+    (expect (other-party nil "bob@acme.com") :to-be nil)
+    (expect (other-party "agzam.ibragimov@gmail.com" nil) :to-be nil)))
+
+(describe "similar-mail-queries without a subject"
+  (it "offers no subject query"
+    (expect (similar-tests-kinds '(:from "Bob <bob@acme.com>")) :not :to-contain 'subject)))
+
 (describe "own-address-p"
   (it "matches either own address in any case, and nobody else"
     (expect (own-address-p "Agzam.Ibragimov@gmail.com") :to-be-truthy)
@@ -115,7 +125,14 @@ With OUTPUT nil, count --batch answers 2, 3, ... for its queries."
     (expect (simplified-subject "Re: \"ethically\" running code")
             :to-equal "ethically running code"))
   (it "leaves a subject that starts with a word ending in re alone"
-    (expect (simplified-subject "Score: 10") :to-equal "Score: 10")))
+    (expect (simplified-subject "Score: 10") :to-equal "Score: 10"))
+  (it "gives back the subject under any stack of prefixes, its quotes dropped"
+    (tc/checking "subject prefixes" (:num-tests 100 :max-size 15)
+        [prefixes (gen/list (gen/elements '("Re:" "RE[2]: " "Fwd: " " fw:" "AW:" "sv: " "re :")))
+         words (gen/list (gen/elements '("plan" "\"q\"" "re" "Re:" " " "10")))]
+      (let ((subject (apply #'concat "x " words)))
+        (expect (simplified-subject (apply #'concat (append prefixes (list subject))))
+                :to-equal (string-trim (string-replace "\"" "" subject)))))))
 
 (describe "list-id-value"
   (it "answers the identifier in angle brackets"
@@ -128,7 +145,16 @@ With OUTPUT nil, count --batch answers 2, 3, ... for its queries."
     (expect (notmuch-term "subject" "say \"hi\"") :to-equal "subject:\"say \"\"hi\"\"\""))
   (it "keeps the query on one line, which a counted batch needs"
     (expect (notmuch-term "List" "owner/repo\n <repo.owner.github.com>")
-            :to-equal "List:\"owner/repo <repo.owner.github.com>\"")))
+            :to-equal "List:\"owner/repo <repo.owner.github.com>\""))
+  (it "reads back as the value, on one line, its blank runs made one space"
+    (tc/checking "notmuch term" (:num-tests 100 :max-size 20)
+        [value (gen/fmap (lambda (chars) (apply #'string chars))
+                         (gen/list (gen/elements '(?a ?\s ?\" ?\n ?\t ?\r ?:))))]
+      (let ((term (notmuch-term "subject" value)))
+        (expect (string-search "\n" term) :to-be nil)
+        (expect (string-replace "\"\"" "\""
+                                (string-remove-suffix "\"" (string-remove-prefix "subject:\"" term)))
+                :to-equal (string-join (split-string value "[ \t\n\r]+") " "))))))
 
 (describe "useful-mail-queries"
   (it "drops the queries that find no mail but this message"
@@ -151,6 +177,20 @@ With OUTPUT nil, count --batch answers 2, 3, ... for its queries."
                     :to-equal '("--config=/config/file count --batch"))
             (expect (similar-tests-lines (expand-file-name "queries" dir))
                     :to-equal '("from:\"a@b.org\"" "List:\"x.y\"")))
+        (delete-directory dir t))))
+  (it "reads the counts alone, and fails when notmuch fails"
+    (let* ((dir (make-temp-file "similar-tests" t))
+           (script (expand-file-name "notmuch" dir))
+           (gnus-search-notmuch-program script)
+           (gnus-search-notmuch-config-file "/config/file"))
+      (unwind-protect
+          (progn
+            (with-temp-file script
+              (insert "#!/bin/sh\ncat > /dev/null\necho 'notmuch: warning' >&2\necho 4\necho 5\nexit ${STATUS:-0}\n"))
+            (set-file-modes script #o755)
+            (expect (count-mail '("a" "b")) :to-equal '(4 5))
+            (with-environment-variables (("STATUS" "1"))
+              (expect (count-mail '("a" "b")) :to-throw 'error)))
         (delete-directory dir t)))))
 
 (describe "mail-folders"
@@ -161,6 +201,8 @@ With OUTPUT nil, count --batch answers 2, 3, ... for its queries."
              dir (mapcar (lambda (file) (concat gmail-maildir file))
                          '("inbox/cur/1:2,S" "github/cur/2:2,S" "archive/cur/3:2,S"
                            "sent/cur/4:2,S" "trash/cur/5" "github/new/6" "job/cur/7"))))
+           ;; gnus-msg's own default is a list, once a suite before this one loads it
+           (gnus-message-archive-group "nnmaildir+gmail:sent")
            (gnus-search-notmuch-config-file "/config/file"))
       (unwind-protect
           (progn
@@ -238,7 +280,18 @@ With OUTPUT nil, count --batch answers 2, 3, ... for its queries."
                 :to-equal '("b" "a"))
         (expect (funcall (alist-get 'annotation-function metadata) "from:\"a@b\"")
                 :to-match "from +294\\'"))
-      (expect (all-completions "" table) :to-equal '("List:\"x\"" "from:\"a@b\"")))))
+      (expect (all-completions "" table) :to-equal '("List:\"x\"" "from:\"a@b\""))))
+  (it "asks for mail like this, any input allowed, the annotation aligned past the widest query"
+    (let (asked)
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (prompt collection &rest args)
+                   (setq asked (cons prompt args))
+                   (funcall (alist-get 'annotation-function (cdr (funcall collection "" nil 'metadata)))
+                            "ab"))))
+        (let ((annotation (read-similar-mail-query '(("ab" from 2) ("abcd" list 3)))))
+          (expect (substring-no-properties annotation 0 1) :to-equal " ")
+          (expect (get-text-property 0 'display annotation) :to-equal '(space :align-to 7))))
+      (expect asked :to-equal '("Mail like this: " nil nil nil nil "ab")))))
 
 (describe "search-mail-like-this"
   :var (searched shown)
@@ -264,6 +317,7 @@ With OUTPUT nil, count --batch answers 2, 3, ... for its queries."
     (spy-on 'read-string :and-call-fake (lambda (_prompt initial) (concat initial " and tag:unread")))
     (spy-on 'read-mail-search-limit :and-return-value 800)
     (search-mail-like-this t)
+    (expect (car (spy-calls-args-for 'read-string 0)) :to-equal "Search mail: ")
     (expect searched :to-equal "from:\"bob@acme.com\" or to:\"bob@acme.com\" and tag:unread")
     (expect shown :to-be 800))
   (it "says so when no query finds other mail"
@@ -272,5 +326,9 @@ With OUTPUT nil, count --batch answers 2, 3, ... for its queries."
     (expect (search-mail-like-this) :to-throw 'user-error)
     (expect 'read-similar-mail-query :not :to-have-been-called)
     (expect searched :to-be nil)))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:
 
 ;;; similar-tests.el ends here

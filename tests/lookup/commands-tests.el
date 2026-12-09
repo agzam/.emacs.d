@@ -29,7 +29,20 @@
           (lookup-in-all-docsets)
           (expect (plist-get captured :common)
                   :to-equal '("Python" "Rust" "CSS"))
-          (expect (plist-get captured :term) :to-equal "foobar"))))))
+          (expect (plist-get captured :term) :to-equal "foobar")))))
+
+  (it "loads dash-docs and hands over the symbol without text properties"
+    (provide 'dash-docs)
+    (let (term)
+      (spy-on 'require :and-call-through)
+      (cl-letf (((symbol-function 'dash-docs-installed-docsets) #'ignore)
+                ((symbol-function 'consult-dash) (lambda (&optional s) (setq term s))))
+        (with-temp-buffer
+          (insert (propertize "foobar" 'face 'bold))
+          (goto-char (point-min))
+          (lookup-in-all-docsets)))
+      (expect 'require :to-have-been-called-with 'dash-docs)
+      (expect (text-properties-at 0 term) :to-be nil))))
 
 (describe "lookup-dictionary-definition"
   (it "delegates to the offline sdcv word lookup"

@@ -32,8 +32,7 @@
       (deactivate-mark)
       (insert
        (format "```\n%s\n```\n" content))
-      (search-backward "```" nil :noerror 2)
-      (forward-char 3)
+      (goto-char (+ beg 3))
       (when evil-mode
         (evil-insert-state)))))
 

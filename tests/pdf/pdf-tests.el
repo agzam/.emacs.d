@@ -99,9 +99,10 @@
             (with-current-buffer other
               (setq-local pdf-view-themed-minor-mode t))
             (cl-letf (((symbol-function 'pdf-view-themed-minor-mode)
-                       (lambda (&rest _) (push (current-buffer) reenabled))))
+                       (lambda (arg) (push (list (current-buffer) arg) reenabled))))
               (adjust-pdf-colors-on-theme-change-h nil))
-            (expect (memq themed reenabled) :to-be-truthy)
+            (expect (assq themed reenabled) :to-equal (list themed 1))
+            (setq reenabled (mapcar #'car reenabled))
             (expect (memq plain reenabled) :to-be nil)
             (expect (memq other reenabled) :to-be nil))
         (kill-buffer themed)

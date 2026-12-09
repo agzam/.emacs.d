@@ -6,6 +6,7 @@
           (locate-dominating-file (or load-file-name buffer-file-name)
                                   "helper.el")))
 (require 'buttercup)
+(require 'test-check)
 
 (defvar mail-inbox-group "nnmaildir+gmail:inbox")
 (defvar mail-trash-group "nnmaildir+gmail:trash")
@@ -271,7 +272,13 @@ is the only treatment."
   (it "decodes an encoded name"
     (expect (mail-thread-sender
              (thread-tests-header 1 "s" "=?utf-8?B?SsO8cmdlbg==?= <j@example.com>" "d" "<i>"))
-            :to-equal "Jürgen")))
+            :to-equal "Jürgen"))
+  (it "names nobody for a header without a sender"
+    (expect (mail-thread-sender (thread-tests-header 1 "s" nil "d" "<i>")) :to-equal "")))
+
+(describe "mail-thread-subject"
+  (it "is empty for a header without a subject"
+    (expect (mail-thread-subject (thread-tests-header 1 nil "a@x" "d" "<i>")) :to-equal "")))
 
 (describe "mail-thread-message-line"
   (let ((message (mail-thread-message-create
@@ -293,6 +300,13 @@ is the only treatment."
                  :marker (point-min-marker))
                 "Plan" t))
               :to-match "and the budget"))
+    (it "reads indicator, sender, date, label slot and changed subject, spaced apart"
+      (let* ((header (cdr (nth 2 thread-tests-entries)))
+             (changed (mail-thread-message-create :article 12 :header header
+                                                  :marker (point-min-marker))))
+        (expect (substring-no-properties (mail-thread-message-line changed "Plan" nil))
+                :to-equal (concat "▶ Ann  " (gnus-user-date (mail-header-date header))
+                                  "   Re: Plan, and the budget"))))
     (it "points the indicator at the fold state"
       (expect (substring-no-properties (mail-thread-message-line message "Plan" t))
               :to-match "\\`▼")
@@ -305,6 +319,38 @@ is the only treatment."
         (expect (substring line (1- slot) slot) :to-match "[0-9]")
         (expect (text-property-not-all (1+ slot) (length line) 'mail-labels nil line)
                 :to-be nil)))))
+
+(defconst thread-tests-forest-gen
+  (gen/bind (gen/choose 1 7)
+            (lambda (n)
+              (gen/tuple
+               (gen/fmap (lambda (parents) (append parents nil))
+                         (apply #'gen/tuple
+                                (mapcar (lambda (i)
+                                          (if (= i 0)
+                                              (gen/return nil)
+                                            (gen/one-of (list (gen/return nil)
+                                                              (gen/choose 0 (1- i))))))
+                                        (number-sequence 0 (1- n)))))
+               (gen/vector (gen/choose 0 59) n n)
+               (gen/vector (gen/choose 0 100) n n))))
+  "Replies as (PARENTS MINUTES ORDER): message I answers (nth I PARENTS), nil for a root.
+It was sent MINUTES[I] minutes and I seconds past ten; ORDER sorts the summary.")
+
+(defun thread-tests-forest-entries (forest)
+  "Entries of FOREST, each naming every message above it in its References."
+  (pcase-let ((`[,parents ,minutes ,order] forest))
+    (cl-flet ((id (i) (format "<m%d@x>" i)))
+      (thread-last
+        (number-sequence 0 (1- (length parents)))
+        (mapcar (lambda (i)
+                  (let ((above (cl-loop for up = (nth i parents) then (nth up parents)
+                                        while up collect (id up))))
+                    (cons i (thread-tests-header
+                             i "Re: Plan" "Ann <ann@example.com>"
+                             (format "Mon, 21 Sep 2026 10:%02d:%02d +0000" (aref minutes i) i)
+                             (id i) (and above (string-join (reverse above) " ")))))))
+        (seq-sort-by (lambda (entry) (aref order (car entry))) #'<)))))
 
 (describe "mail-thread-arrange"
   (it "puts each answer right under the message it answers, siblings oldest first"
@@ -326,6 +372,31 @@ is the only treatment."
                    (thread-tests-entry 42 13 "<b1@x>" "<gone@x> <b@x>")
                    (thread-tests-entry 41 12 "<b@x>" "<gone@x>")))
             :to-equal '((40 . 0) (41 . 0) (42 . 1))))
+  (it "starts at the root when a reply's clock ran behind it"
+    (expect (thread-tests-arranged
+             (list (thread-tests-entry 71 11 "<a@x>" "<r@x>")
+                   (thread-tests-entry 70 12 "<r@x>")))
+            :to-equal '((70 . 0) (71 . 1))))
+  (it "gives back the reply tree its References name, siblings oldest first"
+    (tc/checking "tree round trip" (:num-tests 100 :max-size 10) [forest thread-tests-forest-gen]
+      (pcase-let* ((`[,parents ,minutes ,order] forest)
+                   (arranged (thread-tests-arranged (thread-tests-forest-entries forest)))
+                   (seen (make-hash-table)))
+        (expect (sort (mapcar #'car arranged) #'<)
+                :to-equal (number-sequence 0 (1- (length parents))))
+        ;; a message's parent is the nearest one above it a level up
+        (dolist (pair arranged)
+          (let ((parent (gethash (1- (cdr pair)) seen)))
+            (puthash (cdr pair) (car pair) seen)
+            (expect parent :to-equal (nth (car pair) parents))))
+        ;; siblings, roots included, come oldest first
+        (dolist (parent (cons nil (number-sequence 0 (1- (length parents)))))
+          (let ((times (thread-last
+                         arranged
+                         (seq-filter (lambda (pair) (equal (nth (car pair) parents) parent)))
+                         (mapcar (lambda (pair) (+ (* 100 (aref minutes (car pair))) (car pair)))))))
+            (expect times :to-equal (sort (copy-sequence times) #'<))))
+        (ignore order))))
   (it "keeps every message of a References loop"
     (expect (thread-tests-arranged
              (list (thread-tests-entry 51 11 "<y@x>" "<x@x>")
@@ -679,7 +750,9 @@ The guide and sender faces get their colors back after."
                    (lambda (setting &optional force)
                      (push (list setting force gnus-summary-buffer) layouts))))
           (mail-thread-quit))
-        (expect layouts :to-equal `((summary force ,summary)))))))
+        (expect layouts :to-equal `((summary force ,summary)))
+        ;; the next buffer to show is anything but the thread
+        (expect (car (last (buffer-list))) :to-be (current-buffer))))))
 
 (describe "a cancelled fill"
   (it "stops when the reader quits, leaving the rest unread"
@@ -789,9 +862,11 @@ The guide and sender faces get their colors back after."
             (mapcar (pcase-lambda (`(,article . ,header))
                       (gnus-data-make article gnus-unread-mark 1 header 0))
                     (cons (cons 9 ghost) thread-tests-entries))))
-      (cl-letf (((symbol-function 'gnus-summary-top-thread) (lambda () 9))
-                ((symbol-function 'gnus-summary-articles-in-thread)
-                 (lambda (&rest _) '(12 9 10 11))))
+      (cl-letf* ((top nil)
+                 ((symbol-function 'gnus-summary-top-thread) (lambda () (setq top t) 9))
+                 ;; Gnus lists the thread below point, so from its top
+                 ((symbol-function 'gnus-summary-articles-in-thread)
+                  (lambda (&rest _) (if top '(12 9 10 11) '(11)))))
         (expect (mapcar #'car (mail-thread-entries)) :to-equal '(12 10 11))))))
 
 (describe "mail-thread-render"
@@ -827,6 +902,20 @@ The guide and sender faces get their colors back after."
             (let ((text (mail-render-message raw "nnmaildir+gmail:inbox")))
               (expect text :to-match "\\`Agreed\\.")
               (expect text :to-match "^> The plan\\.")))
+        (kill-buffer raw)))))
+
+(describe "mail-render-message on mail without MIME"
+  (it "decodes the body by its declared charset, as Gnus's decode hook does"
+    (let ((raw (generate-new-buffer " *thread-tests raw*"))
+          (gnus-newsrc-hashtb (gnus-make-hashtable)))
+      (unwind-protect
+          (progn
+            (with-current-buffer raw
+              (set-buffer-multibyte nil)
+              (insert "From: a@x\nSubject: s\n"
+                      "Content-Type: text/plain; charset=iso-8859-1\n\ncaf\351\n"))
+            (expect (substring-no-properties (mail-render-message raw "nnmaildir+gmail:inbox"))
+                    :to-equal "café"))
         (kill-buffer raw)))))
 
 (describe "quoted lines in the thread view"
@@ -917,7 +1006,21 @@ The guide and sender faces get their colors back after."
             (with-current-buffer mail-thread-buffer-name
               (expect (thread-tests-open-articles) :to-equal '(11))
               (expect (thread-tests-waiting) :to-equal '(12))
-              (expect (thread-tests-timer-active-p mail-thread-fill-timer) :to-be t)))
+              (expect (thread-tests-timer-active-p mail-thread-fill-timer) :to-be t)
+              (expect major-mode :to-be 'mail-thread-mode)
+              (expect (list mail-thread-summary-buffer mail-thread-group)
+                      :to-equal (list summary "nnmaildir+gmail:inbox"))
+              (expect (point) :to-equal (marker-position
+                                         (mail-thread-message-marker (thread-tests-message 11))))
+              (overlay-put (make-overlay 1 3) 'thread-tests-stale t))
+            ;; the next thread replaces this one, text and overlays
+            (thread-tests-open-thread summary)
+            (with-current-buffer mail-thread-buffer-name
+              (expect (length mail-thread-messages) :to-equal 3)
+              (expect (how-many "^[▼▶]" (point-min) (point-max)) :to-equal 3)
+              (expect (seq-find (lambda (overlay) (overlay-get overlay 'thread-tests-stale))
+                                (overlays-in (point-min) (point-max)))
+                      :to-be nil)))
         (when-let* ((thread (get-buffer mail-thread-buffer-name)))
           (kill-buffer thread))
         (kill-buffer summary)))))
@@ -1214,3 +1317,240 @@ The guide and sender faces get their colors back after."
               (expect (thread-tests-shown) :to-equal '(10 11 12))
               (expect 'message :to-have-been-called-with "notmuch could not filter the thread"))
           (delete-file gnus-search-notmuch-program))))))
+
+(describe "the thread filter's bookkeeping"
+  (it "quotes a double quote inside a Message-ID by doubling it"
+    (let ((thread-tests-entries
+           (list (thread-tests-entry 80 10 "<a\"b@x>"))))
+      (thread-tests-with-buffer 80 nil
+        (let ((gnus-search-notmuch-config-file "/notmuch/config"))
+          (expect (nth 3 (mail-thread-filter-args "from:bob"))
+                  :to-equal "(id:\"a\"\"b@x\")")))))
+  (it "shows the messages a new filter matches, whatever the last one hid"
+    (thread-tests-with-buffer 10 nil
+      (mail-thread-hide-unmatched "from:ann" '("1@x" "3@x"))
+      (mail-thread-hide-unmatched "from:bob" '("2@x"))
+      (expect (thread-tests-shown) :to-equal '(11))))
+  (it "leaves point alone on a message the filter keeps"
+    (thread-tests-with-buffer 12 nil
+      (goto-char (mail-thread-body-start (thread-tests-message 12)))
+      (forward-char 2)
+      (let ((here (point)))
+        (mail-thread-hide-unmatched "from:ann" '("1@x" "3@x"))
+        (expect (point) :to-equal here))))
+  (it "moves point off a message it hides to the next one on show, not a later hidden one"
+    (thread-tests-with-buffer 10 nil
+      (mail-thread-goto-message (thread-tests-message 10))
+      (mail-thread-hide-unmatched "from:bob" '("2@x"))
+      (expect (point) :to-equal (marker-position
+                                 (mail-thread-message-marker (thread-tests-message 11))))))
+  (it "doubles a % of the subject, which the header line would read as a format"
+    (let ((thread-tests-entries
+           (cons (cons 10 (thread-tests-header 10 "100% done" "Ann <ann@example.com>"
+                                               "Mon, 21 Sep 2026 10:00:00 +0000" "<1@x>"))
+                 (cdr thread-tests-entries))))
+      (thread-tests-with-buffer 10 nil
+        (expect header-line-format :to-equal "100%% done   3 messages"))))
+  (it "forgets an exited notmuch whose answer has yet to land"
+    (thread-tests-with-buffer 10 nil
+      (let ((process (make-process :name "thread-tests-done" :command '("true")
+                                   :sentinel #'ignore :noquery t)))
+        (with-timeout (5 (error "The process never exited"))
+          (while (process-live-p process)
+            (accept-process-output process 0.05)))
+        (setq mail-thread-filter-process process)
+        (mail-thread-filter "")
+        (expect mail-thread-filter-process :to-be nil))))
+  (it "stops the notmuch still answering an older query, and forgets it"
+    (thread-tests-with-buffer 10 nil
+      (let ((gnus-search-notmuch-program (thread-tests-notmuch "id:2@x\\n" 5)))
+        (unwind-protect
+            (let ((process (progn (mail-thread-filter "from:bob")
+                                  mail-thread-filter-process)))
+              (expect (process-query-on-exit-flag process) :to-be nil)
+              (mail-thread-filter "")
+              (expect (process-live-p process) :to-be nil)
+              (expect mail-thread-filter-process :to-be nil)
+              (thread-tests-wait-for process)
+              (expect (thread-tests-shown) :to-equal '(10 11 12)))
+          (delete-file gnus-search-notmuch-program))))))
+
+(describe "rendering and folding one message"
+  (it "renders nothing for an article the store raises on"
+    (cl-letf (((symbol-function 'gnus-request-article) (lambda (&rest _) (error "Gone"))))
+      (expect (mail-thread-render "nnmaildir+gmail:inbox" 1) :to-be nil)))
+  (it "says so in place of a body the store no longer holds, and takes an empty one"
+    (thread-tests-with-buffer 11 nil
+      (cl-letf (((symbol-function 'mail-thread-render) #'ignore))
+        (mail-thread-expand (thread-tests-message 10)))
+      (cl-letf (((symbol-function 'mail-thread-render) (lambda (&rest _) "")))
+        (mail-thread-expand (thread-tests-message 12)))
+      (expect (buffer-substring-no-properties (mail-thread-body-start (thread-tests-message 10))
+                                              (mail-thread-body-end (thread-tests-message 10)))
+              :to-equal "[the store no longer holds this message]\n\n")
+      (expect (buffer-substring-no-properties (mail-thread-body-start (thread-tests-message 12))
+                                              (mail-thread-body-end (thread-tests-message 12)))
+              :to-equal "\n\n")))
+  (it "carries the face of a one-character body through its newline"
+    (thread-tests-with-buffer 11 nil
+      (cl-letf (((symbol-function 'mail-thread-render)
+                 (lambda (&rest _) (propertize "x" 'face 'mail-code-block))))
+        (mail-thread-expand (thread-tests-message 10)))
+      (let ((start (mail-thread-body-start (thread-tests-message 10))))
+        (expect (get-text-property (1+ start) 'face) :to-be 'mail-code-block))))
+  (it "turns the indicator and hides the body, leaving the buffer unmodified"
+    (thread-tests-with-buffer 11 nil
+      (let* ((message (thread-tests-message 10))
+             (marker (mail-thread-message-marker message)))
+        (mail-thread-expand message)
+        (expect (get-text-property marker 'display) :to-equal "▼")
+        (expect (buffer-modified-p) :to-be nil)
+        (mail-thread-collapse message)
+        (expect (get-text-property marker 'display) :to-equal "▶")
+        (expect (invisible-p (mail-thread-body-start message)) :to-be-truthy)
+        (expect (buffer-modified-p) :to-be nil))))
+  (it "opens a message folded before it was ever rendered"
+    (thread-tests-with-buffer 11 nil
+      (let ((message (thread-tests-message 10)))
+        (mail-thread-collapse message)
+        (mail-thread-expand message)
+        (expect (mail-thread-message-open-p message) :to-be-truthy))))
+  (it "marks nothing, and says nothing, for an article the summary lacks"
+    (thread-tests-with-buffer 11 nil
+      (spy-on 'gnus-message)
+      (setq thread-tests-marked nil)
+      (mail-thread-mark-read 99)
+      (expect thread-tests-marked :to-be nil)
+      (expect 'gnus-message :not :to-have-been-called)))
+  (it "draws no label over the rest of a message's line"
+    (thread-tests-with-buffer 11 nil
+      (let ((marker (mail-thread-message-marker (thread-tests-message 10))))
+        (expect (get-text-property (+ 2 marker) 'display) :to-be nil)))))
+
+(describe "mail-thread-wrap-guides"
+  (it "draws the whole lines jit-lock touched, and says which"
+    (with-temp-buffer
+      (insert (propertize "one\ntwo\nthree\n" 'line-prefix "│ "))
+      (expect (mail-thread-wrap-guides 6 7) :to-equal '(jit-lock-bounds 5 . 9))
+      (expect (mapcar (lambda (pos) (get-text-property pos 'wrap-prefix)) '(1 5 9))
+              :to-equal '(nil "│ " nil))))
+  (it "stops at a range that ends at the start of a line"
+    (with-temp-buffer
+      (insert (propertize "one\ntwo\nthree\n" 'line-prefix "│ "))
+      (expect (mail-thread-wrap-guides 1 9) :to-equal '(jit-lock-bounds 1 . 9))
+      (expect (get-text-property 9 'wrap-prefix) :to-be nil))))
+
+(describe "the fill's timer"
+  (it "repeats on idleness, calling the fill with its buffer and itself"
+    (thread-tests-with-buffer 11 '(12)
+      (mail-thread-start-fill)
+      (let ((timer mail-thread-fill-timer))
+        (expect (timer--repeat-delay timer) :to-be-truthy)
+        (expect (timer--function timer) :to-be 'mail-thread-fill)
+        (expect (timer--args timer) :to-equal (list (current-buffer) timer))
+        (mail-thread-stop-fill))))
+  (it "cancels an old timer of a buffer whose new fill runs, rendering nothing"
+    (thread-tests-with-buffer 11 '(12)
+      (mail-thread-start-fill)
+      (let ((old mail-thread-fill-timer))
+        (mail-thread-stop-fill)
+        (setq mail-thread-waiting (list (thread-tests-message 12)))
+        (mail-thread-start-fill)
+        (mail-thread-fill (current-buffer) old)
+        (expect (thread-tests-open-articles) :to-equal '(11))
+        (expect (thread-tests-timer-active-p old) :to-be nil)
+        (mail-thread-stop-fill))))
+  (it "lets a quit through while it renders, though timers run with quitting inhibited"
+    (thread-tests-with-buffer 11 '(12)
+      (let (seen)
+        (mail-thread-start-fill)
+        (cl-letf (((symbol-function 'mail-thread-render)
+                   (lambda (&rest _) (setq seen inhibit-quit) "body")))
+          (let ((inhibit-quit t))
+            (mail-thread-fill (current-buffer) mail-thread-fill-timer)))
+        (expect seen :to-be nil))))
+  (it "passes a quit on as Emacs signals it"
+    (thread-tests-with-buffer 11 '(12)
+      (mail-thread-start-fill)
+      (cl-letf (((symbol-function 'mail-thread-render) (lambda (&rest _) (signal 'quit nil))))
+        (expect (condition-case err
+                    (mail-thread-fill (current-buffer) mail-thread-fill-timer)
+                  (quit err))
+                :to-equal '(quit)))))
+  (it "takes a body whose render fails off the queue, so no idle period retries it"
+    (thread-tests-with-buffer 11 '(12)
+      (mail-thread-start-fill)
+      (cl-letf (((symbol-function 'mail-thread-render) (lambda (&rest _) (error "Broken"))))
+        (expect (mail-thread-fill (current-buffer) mail-thread-fill-timer) :to-throw 'error))
+      (expect (thread-tests-waiting) :to-be nil)
+      (mail-thread-stop-fill)))
+  (it "starts the fill on unfolding every message, and keeps one that runs"
+    (thread-tests-with-buffer 11 nil
+      (mail-thread-unfold-all)
+      (expect (thread-tests-timer-active-p mail-thread-fill-timer) :to-be t)
+      (mail-thread-stop-fill))
+    (thread-tests-with-buffer 11 '(12)
+      (mail-thread-start-fill)
+      (let ((timer mail-thread-fill-timer)
+            (timers (length timer-idle-list)))
+        (mail-thread-unfold-all)
+        (expect mail-thread-fill-timer :to-be timer)
+        (expect (length timer-idle-list) :to-equal timers)
+        (mail-thread-stop-fill)))))
+
+(describe "moving in the thread view"
+  (it "goes to the message's own line from the first character of its body"
+    (thread-tests-with-buffer 11 nil
+      (goto-char (mail-thread-body-start (thread-tests-message 11)))
+      (mail-thread-previous-message)
+      (expect (point) :to-equal (marker-position
+                                 (mail-thread-message-marker (thread-tests-message 11))))))
+  (it "stays on the message point is in for a count of zero"
+    (thread-tests-with-buffer 11 nil
+      (goto-char (mail-thread-body-start (thread-tests-message 11)))
+      (forward-line 1)
+      (mail-thread-move 0)
+      (expect (point) :to-equal (marker-position
+                                 (mail-thread-message-marker (thread-tests-message 11))))))
+  (it "puts point on the line of the message a toggle folded"
+    (thread-tests-with-buffer 11 nil
+      (goto-char (mail-thread-body-start (thread-tests-message 11)))
+      (forward-line 1)
+      (mail-thread-toggle-message)
+      (expect (point) :to-equal (marker-position
+                                 (mail-thread-message-marker (thread-tests-message 11))))))
+  (it "puts the message at the top of the window showing the thread"
+    (thread-tests-with-buffer 10 nil
+      (save-window-excursion
+        (set-window-buffer (selected-window) (current-buffer))
+        (mail-thread-goto-message (thread-tests-message 12))
+        (expect (window-start) :to-equal (marker-position
+                                          (mail-thread-message-marker
+                                           (thread-tests-message 12))))))))
+
+(describe "mail-thread-open-article"
+  (it "leaves the thread and reads the message at point in the summary"
+    (thread-tests-with-buffer 11 nil
+      (goto-char (mail-thread-message-marker (thread-tests-message 12)))
+      (let (calls)
+        (cl-letf (((symbol-function 'mail-thread-quit) (lambda () (push 'quit calls)))
+                  ((symbol-function 'pop-to-buffer) (lambda (buffer &rest _) (push buffer calls)))
+                  ((symbol-function 'gnus-summary-goto-subject)
+                   (lambda (article &rest _) (push article calls)))
+                  ((symbol-function 'read-mail-article) (lambda () (push 'read calls))))
+          (mail-thread-open-article)
+          (kill-buffer summary)
+          (mail-thread-open-article))
+        (expect (nreverse calls) :to-equal (list 'quit summary 12 'read 'quit))))))
+
+(describe "mail-summary-call"
+  (it "refuses a message the summary lacks without Gnus's own complaint"
+    (with-temp-buffer
+      (thread-tests-summary-lines '(10))
+      (spy-on 'gnus-message)
+      (expect (mail-summary-call 99 #'ignore) :to-throw 'user-error)
+      (expect 'gnus-message :not :to-have-been-called))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

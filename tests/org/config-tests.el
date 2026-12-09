@@ -165,10 +165,12 @@ neither `use-package' nor general (behind `map!') exists."
 ;; when it is special before the advice is evaluated
 (defvar vulpea-journal-tag "journal")
 
+;; at load time: a load inside a spec would replace a mutant under test
+(load-module-file "modules/org/autoload/journal.el")
+
 (describe "vulpea-journal-tag-from-context-a"
   ;; vulpea-journal reads a single tag, and this config keeps two journals
   (it "hands the wrapped function the tag of the context's journal"
-    (load-module-file "modules/org/autoload/journal.el")
     (org-config-tests--define-advice 'vulpea-journal-tag-from-context-a)
     (let ((vulpea-journal-tag "journal")
           (vulpea-journal--type 'work)

@@ -786,7 +786,16 @@ accept or reject change by change.  Marker-separating newlines carry
                             out)))
                   (ensure-bol ()
                     (when (and out (not (string-suffix-p "\n" (car out))))
-                      (push gptel-rewrite-glue-newline out))))
+                      (push gptel-rewrite-glue-newline out)))
+                  ;; the last original sentence ends bare, so a sentence
+                  ;; appended after it takes the rewrite's separator along
+                  (lower-gap (ob nb)
+                    (when-let* (((< 1 ob))
+                                ((< 1 nb))
+                                ((string-match-p "[^ \t\n]\\'" (aref ovec (- ob 2))))
+                                (sep (aref ivec (- nb 2)))
+                                ((string-match "[ \t\n]+\\'" sep)))
+                      (push (match-string 0 sep) out))))
           (pcase-dolist (`(,ob ,oe ,nb ,ne) hunks)
             (range ovec oi (1- ob))     ;equal run before the hunk
             (ensure-bol)
@@ -796,6 +805,7 @@ accept or reject change by change.  Marker-separating newlines carry
             (ensure-bol)
             (emit "=======")
             (emit gptel-rewrite-glue-newline)
+            (lower-gap ob nb)
             (range ivec nb ne)
             (ensure-bol)
             (emit (concat ">>>>>>> " label))
@@ -1564,7 +1574,7 @@ gptel conversations."
          (initial (if (use-region-p)
                      (buffer-substring-no-properties
                       (region-beginning) (region-end))
-                    (or (when-let ((s (symbol-at-point)))
+                    (or (when-let* ((s (symbol-at-point)))
                           (symbol-name s))
                         "^")))
          (consult-ripgrep-args

@@ -26,7 +26,6 @@
 (defun sp-evil-sexp-go-back ()
   "Find previous sexp."
   (interactive)
-  (backward-char)
   (search-backward-regexp "[])}]\\|[[({]"))
 
 ;;;###autoload
@@ -49,6 +48,9 @@
     (narrow-to-region
      (region-beginning)
      (region-end))))
+
+;; Special before edit-indirect loads, so the let below binds it dynamically.
+(defvar edit-indirect-guess-mode-function)
 
 ;;;###autoload
 (defun sp-edit-indirect-current-sexp ()

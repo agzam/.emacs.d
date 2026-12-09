@@ -344,7 +344,7 @@ re-align the table if necessary. (Necessary because org-mode has a
         (goto-char (point-min))
         (while (not (eobp))
           (org-next-visible-heading 1)
-          (when (outline-invisible-p (line-end-position))
+          (when (org-invisible-p (line-end-position))
             (let ((level (org-outline-level)))
               (when (> level max)
                 (setq max level))))))
@@ -394,7 +394,7 @@ All my (performant) foldings needs are met between this and `org-show-subtree'
                    (or org-cycle-open-archived-trees
                        (not (member org-archive-tag (org-get-tags))))
                    (or (not arg)
-                       (setq invisible-p (outline-invisible-p (line-end-position)))))
+                       (setq invisible-p (org-invisible-p (line-end-position)))))
           (unless invisible-p
             (setq org-cycle-subtree-status 'subtree))
           (org-cycle-internal-local)

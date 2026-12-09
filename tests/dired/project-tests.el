@@ -26,6 +26,16 @@
         (treemacs-project-toggle)
         (expect deleted :to-be 'window-sentinel))))
 
+  (it "loads treemacs before calling into it"
+    (let (required)
+      (cl-letf (((symbol-function 'require)
+                 (lambda (feature &rest _) (push feature required) feature))
+                ((symbol-function 'treemacs-current-visibility) (lambda () 'none))
+                ((symbol-function 'treemacs-add-and-display-current-project-exclusively)
+                 #'ignore))
+        (treemacs-project-toggle))
+      (expect required :to-equal '(treemacs))))
+
   (it "adds and displays the current project exclusively otherwise"
     (let (displayed)
       (cl-letf (((symbol-function 'treemacs-current-visibility)
@@ -66,3 +76,46 @@
                    (lambda (&rest _))))
           (dired-jump-find-in-project)
           (expect opened :to-equal "/tmp/nowhere/"))))))
+
+(defvar dired-subtree-overlays)
+
+(defun project-tests--descend (overlay-ends)
+  "Descend to /r/a/b/c.el in a canned listing; return the stubs' record.
+OVERLAY-ENDS are the ends of `dired-subtree-overlays', newest first."
+  (let ((listing (generate-new-buffer " *project-listing*"))
+        gone-to inserted-at recentered)
+    (unwind-protect
+        (with-temp-buffer
+          (setq buffer-file-name "/r/a/b/c.el")
+          (with-current-buffer listing
+            (insert "hdr\n  a\n  b\n  c.el\n"))
+          (cl-letf (((symbol-function 'project-current) (lambda (&rest _) nil))
+                    ((symbol-function 'dired) (lambda (_dir) (set-buffer listing)))
+                    ((symbol-function 'dired-goto-file)
+                     (lambda (file)
+                       (setq gone-to file)
+                       (goto-char (point-min))
+                       (search-forward "  a")
+                       (backward-char 1)))
+                    ((symbol-function 'dired-subtree-insert)
+                     (lambda () (push (point) inserted-at)))
+                    ((symbol-function 'recenter) (lambda (&rest _) (setq recentered t))))
+            (let ((default-directory "/r/")
+                  (dired-subtree-overlays
+                   (with-current-buffer listing
+                     (mapcar (lambda (end) (make-overlay 1 end)) overlay-ends))))
+              (dired-jump-find-in-project)
+              (list :gone-to gone-to :inserted-at (nreverse inserted-at)
+                    :recentered recentered))))
+      (with-current-buffer listing (set-buffer-modified-p nil))
+      (kill-buffer listing))))
+
+(describe "dired-jump-find-in-project descent"
+  ;; hdr\n is 1-4; "a" ends at 8, "b" at 12, "c.el" at 19
+  (it "goes to the first path part, then expands a subtree after each part"
+    (expect (project-tests--descend nil)
+            :to-equal '(:gone-to "/r/a" :inserted-at (8 12 19) :recentered t)))
+
+  (it "searches no further than the third newest subtree overlay"
+    (expect (plist-get (project-tests--descend '(30 30 10)) :inserted-at)
+            :to-equal '(8 10 10))))

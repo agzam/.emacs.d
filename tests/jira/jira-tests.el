@@ -13,6 +13,10 @@
 ;; (require 'go-jira).
 (load-module-file "modules/jira/autoload/jira.el")
 
+(defun jira-tests--no-prompt (&rest _)
+  "Fail a command that prompts although a ticket is at point."
+  (error "Must not prompt"))
+
 (describe "go-jira-browse-ticket-url"
   (it "activates an already-open browser tab instead of shelling out"
     (with-fake-feature 'go-jira
@@ -86,6 +90,7 @@
       (let (searched)
         (cl-letf (((symbol-function 'go-jira--ticket-arg-or-ticket-at-point)
                    (lambda (arg) (or arg "SAC-42")))
+                  ((symbol-function 'read-string) #'jira-tests--no-prompt)
                   ((symbol-function 'github-topics-find-prs)
                    (lambda (tkt) (setq searched tkt))))
           (go-jira-find-pull-requests-on-github)
@@ -108,6 +113,7 @@
       (let (searched)
         (cl-letf (((symbol-function 'go-jira--ticket-arg-or-ticket-at-point)
                    (lambda (arg) (or arg "SAC-42")))
+                  ((symbol-function 'read-string) #'jira-tests--no-prompt)
                   ((symbol-function 'slacko-search)
                    (lambda (tkt &optional _host) (setq searched tkt))))
           (go-jira-search-slack-threads)
@@ -154,6 +160,7 @@
       (let (started)
         (cl-letf (((symbol-function 'go-jira--ticket-arg-or-ticket-at-point)
                    (lambda (_) "SAC-1"))
+                  ((symbol-function 'read-string) #'jira-tests--no-prompt)
                   ((symbol-function 'completing-read)
                    (lambda (&rest _) "qlik-trial/repo-a"))
                   ((symbol-function 'make-process)
@@ -172,6 +179,90 @@
                    (lambda (&rest args) (setq started (plist-get args :command)))))
           (go-jira-autopilot-submit)
           (expect (member "--repo" started) :to-be nil))))))
+
+(defun jira-tests--requires-go-jira (fn)
+  "Call FN with `require' spied on; return non-nil when it required go-jira."
+  (let ((required nil))
+    (cl-letf* ((real-require (symbol-function 'require))
+               ((symbol-function 'require)
+                (lambda (f &optional file noerr)
+                  (if (eq f 'go-jira)
+                      (setq required t)
+                    (funcall real-require f file noerr)))))
+      (funcall fn))
+    required))
+
+(describe "jira ticket commands"
+  (it "require go-jira and prompt with their own question"
+    (dolist (case '((go-jira-find-pull-requests-on-github github-topics-find-prs
+                     "Gimme the JIRA ticket to search: ")
+                    (go-jira-search-slack-threads slacko-search
+                     "Gimme the JIRA ticket to search: ")))
+      (pcase-let ((`(,command ,target ,question) case))
+        (let (prompt searched)
+          (cl-letf (((symbol-function 'go-jira--ticket-arg-or-ticket-at-point)
+                     (lambda (_) nil))
+                    ((symbol-function 'read-string)
+                     (lambda (p &rest _) (setq prompt p) "SAC-5"))
+                    ((symbol-function target)
+                     (lambda (tkt &rest _) (setq searched tkt))))
+            (expect (jira-tests--requires-go-jira command) :to-be t)
+            (expect prompt :to-equal question)
+            (expect searched :to-equal "SAC-5")))))))
+
+(defun jira-tests--submit (&optional live)
+  "Run `go-jira-autopilot-submit' on stubs; return a plist of what it did.
+LIVE is what the stubbed `process-live-p' answers when the sentinel runs."
+  (let (prompt read-args process-args messages)
+    (cl-letf (((symbol-function 'go-jira--ticket-arg-or-ticket-at-point)
+               (lambda (_) nil))
+              ((symbol-function 'read-string)
+               (lambda (p &rest _) (setq prompt p) "SAC-1"))
+              ((symbol-function 'go-jira--autopilot-repos)
+               (lambda () '("org/repo-a")))
+              ((symbol-function 'completing-read)
+               (lambda (&rest args) (setq read-args args) "org/repo-a"))
+              ((symbol-function 'make-process)
+               (lambda (&rest args) (setq process-args args) 'proc))
+              ((symbol-function 'process-live-p) (lambda (_) live))
+              ((symbol-function 'message)
+               (lambda (fmt &rest args) (push (apply #'format fmt args) messages))))
+      (let* ((required (jira-tests--requires-go-jira #'go-jira-autopilot-submit))
+             (buffer (plist-get process-args :buffer))
+             (buffer-name (buffer-name buffer)))
+        (with-current-buffer buffer (insert "  queued SAC-1\n"))
+        (funcall (plist-get process-args :sentinel) 'proc "finished\n")
+        (prog1 (list :required required :prompt prompt :read-args read-args
+                     :process process-args :messages messages
+                     :buffer-name buffer-name
+                     :buffer-live (buffer-live-p buffer))
+          (when (buffer-live-p buffer) (kill-buffer buffer)))))))
+
+(describe "go-jira-autopilot-submit process"
+  (it "requires go-jira and prompts for the ticket and the repo"
+    (let ((run (jira-tests--submit)))
+      (expect (plist-get run :required) :to-be t)
+      (expect (plist-get run :prompt) :to-equal "Gimme the JIRA ticket to analyze: ")
+      (expect (plist-get run :read-args) :to-equal
+              (list "Repo for SAC-1: " (list go-jira--autopilot-guess "org/repo-a")
+                    nil t nil nil go-jira--autopilot-guess))))
+
+  (it "names the process after the ticket and keeps it out of exit queries"
+    (let* ((run (jira-tests--submit))
+           (process (plist-get run :process)))
+      (expect (plist-get process :name) :to-equal "autopilot-submit-SAC-1")
+      (expect (plist-get process :noquery) :to-be t)
+      (expect (plist-get run :buffer-name) :to-match "\\` \\*autopilot-submit\\*")))
+
+  (it "reports the trimmed output and kills its buffer once the process ends"
+    (let ((run (jira-tests--submit nil)))
+      (expect (plist-get run :messages) :to-equal '("autopilot SAC-1: queued SAC-1"))
+      (expect (plist-get run :buffer-live) :to-be nil)))
+
+  (it "stays quiet while the process lives"
+    (let ((run (jira-tests--submit t)))
+      (expect (plist-get run :messages) :to-be nil)
+      (expect (plist-get run :buffer-live) :to-be t))))
 
 (provide 'jira-tests)
 ;;; tests/jira/jira-tests.el ends here

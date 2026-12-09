@@ -6,6 +6,7 @@
           (locate-dominating-file (or load-file-name buffer-file-name)
                                   "helper.el")))
 (require 'buttercup)
+(require 'test-check)
 
 (load-module-file "modules/papers/autoload/notes.el")
 ;; The note title needs `bibtex-author-family', which import.el owns; at
@@ -56,7 +57,25 @@
             :to-equal '("baez_2009")))
 
   (it "tolerates a missing property"
-    (expect (citekeys-in-roam-refs nil) :to-be nil)))
+    (expect (citekeys-in-roam-refs nil) :to-be nil))
+
+  (it "reads the cite: prefix in lower case only"
+    (let ((case-fold-search t))
+      (expect (citekeys-in-roam-refs "CITE:huet_1997") :to-be nil)))
+
+  (it "returns every key of refs joined in any spelling, in order"
+    (tc/checking "keys round trip" (:num-tests 100 :max-size 20)
+        [keys (gen/list (gen/not-empty gen/string-alphanumeric))
+         spellings (gen/list (gen/elements '("@%s" "cite:%s" "[cite:@%s]" "cite:@%s")))
+         seps (gen/list (gen/elements '(" " "\t" "\n" ", " ";")))]
+      (let ((refs (string-join
+                   (seq-map-indexed
+                    (lambda (key i)
+                      (concat (format (or (nth i spellings) "@%s") key)
+                              (or (nth i seps) " ")))
+                    keys)
+                   " https://example.com/x ")))
+        (expect (citekeys-in-roam-refs refs) :to-equal keys)))))
 
 (describe "paper-notes-by-citekey"
   (let ((notes (list (stub-note "id-1" "Hoare (1978) CSP"
@@ -177,4 +196,48 @@
           (expect (cdr (assoc "ROAM_REFS" properties)) :to-equal "@k")
           (expect (assoc "NOTER_DOCUMENT" properties) :to-be nil))))))
 
+(defun notes-tests--create (fields)
+  "Call `paper-note-create' with citar answering from FIELDS.
+Return a plist of the `vulpea-create' arguments, the visited id and the result."
+  (let (create-args visited)
+    (cl-letf (((symbol-function 'citar-get-value)
+               (lambda (field _entry) (cdr (assoc field fields))))
+              ((symbol-function 'vulpea-create)
+               (lambda (&rest args) (setq create-args args) '(:id "new")))
+              ((symbol-function 'vulpea-note-id) (lambda (n) (plist-get n :id)))
+              ((symbol-function 'vulpea-visit) (lambda (id) (setq visited id))))
+      (let ((result (paper-note-create "k" nil)))
+        (list :args create-args :visited visited :result result)))))
+
+(describe "paper-note-create details"
+  (it "takes the year from the date field when year is missing"
+    (expect (car (plist-get (notes-tests--create
+                             '(("title" . "T") ("author" . "Fong, Brendan")
+                               ("date" . "2018-05")))
+                            :args))
+            :to-equal "Fong (2018-05) T"))
+
+  (it "titles the note with the title alone when the year is unknown"
+    (expect (car (plist-get (notes-tests--create
+                             '(("title" . "T") ("author" . "Fong, Brendan")))
+                            :args))
+            :to-equal "T"))
+
+  (it "lets vulpea pick the file name, visits the note and returns it"
+    (let ((run (notes-tests--create '(("title" . "T")))))
+      (expect (seq-take (plist-get run :args) 2) :to-equal '("T" nil))
+      (expect (plist-get run :visited) :to-equal "new")
+      (expect (plist-get run :result) :to-equal '(:id "new")))))
+
+(describe "paper-note-visit"
+  (it "opens the note through vulpea"
+    (let (visited)
+      (cl-letf (((symbol-function 'vulpea-visit) (lambda (id) (setq visited id))))
+        (paper-note-visit "id-1")
+        (expect visited :to-equal "id-1")))))
+
 ;;; notes-tests.el ends here
+
+;; Local Variables:
+;; read-symbol-shorthands: (("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

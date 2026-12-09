@@ -143,8 +143,8 @@ suffix lists (CLASS :key ... :command CMD ...), plain child lists."
           ((and target (symbolp target)
                 (not (memq target '(ignore undefined digit-argument))))
            (when-let* ((problem (audit-command-problem target)))
-             (push (format "leader \"%s%s\": %s is %s"
-                           (string-trim path) (concat " " desc) target problem)
+             (push (format "leader \"%s\": %s is %s"
+                           (string-trim (concat path " " desc)) target problem)
                    audit-findings)))))))
    map))
 

@@ -45,7 +45,8 @@
 (defun ticket-spec--ticket-at-point ()
   "The ticket id at point, or nil."
   (when-let* ((symbol (thing-at-point 'symbol t))
-              ((string-match-p "\\`[A-Z][A-Z0-9_]+-[0-9]+\\'" symbol)))
+              ((let ((case-fold-search nil))
+                 (string-match-p "\\`[A-Z][A-Z0-9_]+-[0-9]+\\'" symbol))))
     symbol))
 
 (defun ticket-spec--read-ticket ()

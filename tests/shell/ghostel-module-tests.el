@@ -38,7 +38,9 @@
     (fetch-ghostel-module)
     (expect 'url-retrieve :to-have-been-called-with
             "https://example.invalid/v0.60.0/module" #'install-ghostel-module
-            '("/tmp/ghostel/" "0.60.0") t t))
+            '("/tmp/ghostel/" "0.60.0") t t)
+    (expect 'message :to-have-been-called-with
+            "ghostel: downloading native module %s" "0.60.0"))
 
   (it "does nothing once a module is loaded"
     (with-fake-feature 'ghostel-module
@@ -73,12 +75,34 @@
                 (insert-file-contents-literally module)
                 (buffer-string))
               :to-equal body)
-      (expect (file-executable-p module) :to-be t)
+      (expect (file-modes module) :to-equal #o755)
       (expect (directory-files dir nil "\\.part\\.") :to-equal nil)
       (expect 'ghostel--write-module-sidecar-version
               :to-have-been-called-with dir "0.60.0")
       (expect on-disk-at-load :to-be t)
+      (expect 'message :to-have-been-called-with
+              "ghostel: native module %s installed" "0.60.0")
       (expect (buffer-live-p buf) :to-be nil)))
+
+  (it "creates missing parent directories of DIR"
+    (let ((deep (expand-file-name "a/b/ghostel/" root))
+          (buf (ghostel-module-tests--response "HTTP/1.1 200 OK\r\n\r\n" "ELF")))
+      (with-current-buffer buf
+        (install-ghostel-module nil deep "0.60.0"))
+      (expect (file-exists-p
+               (expand-file-name (concat "ghostel-module" module-file-suffix) deep))
+              :to-be t)))
+
+  (it "replaces a module already on disk"
+    (make-directory dir t)
+    (with-temp-file module (insert "old"))
+    (let ((buf (ghostel-module-tests--response "HTTP/1.1 200 OK\r\n\r\n" "new")))
+      (with-current-buffer buf
+        (install-ghostel-module nil dir "0.61.0"))
+      (expect (with-temp-buffer
+                (insert-file-contents-literally module)
+                (buffer-string))
+              :to-equal "new")))
 
   (it "writes and loads nothing when the download failed"
     (let ((buf (ghostel-module-tests--response

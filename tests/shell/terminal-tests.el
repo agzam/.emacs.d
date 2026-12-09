@@ -75,7 +75,13 @@
     (spy-on 'terminal-buffers :and-return-value (list two one))
     (spy-on 'completing-read :and-return-value (buffer-name one))
     (expect (read-terminal-buffer) :to-be one)
-    (expect 'completing-read :to-have-been-called)))
+    (pcase-let ((`(,prompt ,table ,pred ,require-match)
+                 (spy-calls-args-for 'completing-read 0)))
+      (expect prompt :to-equal "Terminal: ")
+      (expect (all-completions "" table)
+              :to-equal (list (buffer-name two) (buffer-name one)))
+      (expect pred :to-be nil)
+      (expect require-match :to-be t))))
 
 (describe "start-new-terminal"
   (it "refuses when the picker started nothing"
@@ -112,7 +118,8 @@
                                              'ghostel-prompt t)))
                       t))
             (expect (start-new-terminal) :to-be term)
-            (expect polls :to-equal 2))
+            (expect polls :to-equal 2)
+            (expect 'accept-process-output :to-have-been-called-with nil 0.05))
         (kill-buffer term))))
 
   (it "gives up on a silent ghostel instead of blocking forever"
@@ -176,9 +183,10 @@
   (it "prefers the region when one is active"
     (with-temp-buffer
       (insert "pick me")
-      (push-mark (point-min) t t)
-      (goto-char (point-max))
-      (expect (send-to-terminal-text) :to-equal "pick me")))
+      (let ((transient-mark-mode t))
+        (push-mark (point-min) t t)
+        (goto-char (point-max))
+        (expect (send-to-terminal-text) :to-equal "pick me"))))
 
   (it "falls back to the code snippet at point"
     (spy-on 'code-snippet-at-point :and-return-value '("ls -la" 5 . 13))

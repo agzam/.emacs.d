@@ -47,18 +47,18 @@
           (gh-notify-current-notification))))
     (remove-hook 'magit-post-display-buffer-hook #'code-review-forge-pr-at-point)))
 
+(defun gh-notify-html-url (url)
+  "Turn GitHub API URL of a notification subject into its github.com page."
+  (thread-last
+    url
+    (replace-regexp-in-string "\\`https://api\\.github\\.com/repos/"
+                              "https://github.com/")
+    (replace-regexp-in-string "/pulls/\\([0-9]+\\)\\'" "/pull/\\1")))
+
 ;;;###autoload
 (defun gh-notify-forge-browse-topic-at-point ()
   "Browse topic straight from the notifications list."
   (interactive)
   (browse-url
-   ;; notification url usually points to api, e.g.:
-   ;; https://api.github.com/repos/advthreat/tenzin/pulls/2030,
-   ;;
-   ;; we need to make it look like: https://github.com/advthreat/tenzin/pulls/2030
-   (replace-regexp-in-string
-    "\\(pull\\)s" "\\1"
-    (replace-regexp-in-string
-     "api\\.\\|repos/" ""
-     (gh-notify-notification-url
-      (gh-notify-current-notification))))))
+   (gh-notify-html-url
+    (gh-notify-notification-url (gh-notify-current-notification)))))

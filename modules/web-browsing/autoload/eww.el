@@ -82,7 +82,7 @@ consider whole buffer."
                            "visible URL"))
            (prompt (format "Jump to %s: " prompt-scope))
            (selection (completing-read prompt links nil t))
-           (position (replace-regexp-in-string "^.*(\\([0-9]+\\))[\s\t]+~" "\\1" selection))
+           (position (replace-regexp-in-string "^[^(]*(\\([0-9]+\\))[\s\t]+~" "\\1" selection))
            (point (string-to-number position)))
       (goto-char point)
       (recenter))))
@@ -100,7 +100,7 @@ consider whole buffer."
   (interactive)
   (let ((url (eww-current-url)))
     (kill-new url)
-    (message url)))
+    (message "%s" url)))
 
 (declare-function consult-hn "consult-hn")
 

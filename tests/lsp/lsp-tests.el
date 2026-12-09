@@ -44,16 +44,33 @@
 
 (describe "lsp lookup handlers"
   (it "definition handler shows xrefs and reports 'deferred"
-    (let (shown)
-      (cl-letf (((symbol-function 'lsp-request) (lambda (&rest _) '(loc)))
+    (let (shown req)
+      (cl-letf (((symbol-function 'lsp-request)
+                 (lambda (&rest args) (setq req args) '(loc)))
                 ((symbol-function 'lsp--text-document-position-params)
                  (lambda () '(:pos t)))
                 ((symbol-function 'lsp--locations-to-xref-items)
                  (lambda (loc) (cons 'xrefs loc)))
                 ((symbol-function 'lsp-show-xrefs)
-                 (lambda (xrefs &rest _) (setq shown xrefs))))
+                 (lambda (&rest args) (setq shown args))))
         (expect (lsp-lookup-definition-handler) :to-equal 'deferred)
-        (expect shown :to-equal '(xrefs loc)))))
+        (expect req :to-equal '("textDocument/definition" (:pos t)))
+        (expect shown :to-equal '((xrefs loc) nil nil)))))
+
+  (it "references handler asks for references and lists them as references"
+    (let (shown method)
+      (cl-letf (((symbol-function 'lsp-request)
+                 (lambda (m _params) (setq method m) '(loc)))
+                ((symbol-function 'lsp--text-document-position-params)
+                 (lambda () '(:pos t)))
+                ((symbol-function 'lsp-json-bool) (lambda (x) (if x t :json-false)))
+                ((symbol-function 'lsp--locations-to-xref-items)
+                 (lambda (loc) (cons 'xrefs loc)))
+                ((symbol-function 'lsp-show-xrefs)
+                 (lambda (&rest args) (setq shown args))))
+        (lsp-lookup-references-handler)
+        (expect method :to-equal "textDocument/references")
+        (expect shown :to-equal '((xrefs loc) nil t)))))
 
   (it "definition handler returns nil when the server finds nothing"
     (cl-letf (((symbol-function 'lsp-request) (lambda (&rest _) nil))
@@ -102,12 +119,13 @@
 
 (describe "lsp-command-map-dispatch"
   (it "loads lsp-mode and installs the transient map"
-    (let (armed)
+    (let (armed required)
       (defvar lsp-command-map)
       (let ((lsp-command-map (make-sparse-keymap)))
         (cl-letf (((symbol-function 'require)
-                   (lambda (&rest _) t))
+                   (lambda (f &rest _) (push f required) t))
                   ((symbol-function 'set-transient-map)
                    (lambda (map &rest _) (setq armed map))))
-          (lsp-command-map-dispatch)
-          (expect armed :to-be lsp-command-map))))))
+          (lsp-command-map-dispatch))
+        (expect required :to-equal '(lsp-mode))
+        (expect armed :to-be lsp-command-map)))))

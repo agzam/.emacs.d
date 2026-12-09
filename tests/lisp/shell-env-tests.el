@@ -66,6 +66,13 @@ from its list right before it runs the sentinel."
               :to-equal
               "printf '%s\\000%s\\000' \"$PATH\" \"$MANPATH\" > /tmp/state\\ dir/shell-env"))))
 
+(describe "shell-environment-start"
+  (it "starts a shell that does not block quitting Emacs"
+    (shell-env-tests--sandboxed
+      (let ((process (shell-environment-start #'ignore)))
+        (expect (process-query-on-exit-flag process) :to-be nil)
+        (shell-env-tests--wait)))))
+
 (describe "import-shell-environment"
   (it "waits for the shell and applies what it wrote when no session cached anything"
     (shell-env-tests--sandboxed
@@ -112,6 +119,17 @@ from its list right before it runs the sentinel."
         (shell-env-tests--wait))
       (expect (getenv "PATH") :to-equal "/cached/bin")
       (expect (getenv "MANPATH") :to-equal "/cached/man")))
+
+  (it "ignores what a failed background shell wrote before it exited"
+    (shell-env-tests--sandboxed
+      (shell-env-tests--seed-cache "/cached/bin" "/cached/man")
+      (let ((shell-environment-arguments
+             (list "-c" (format "printf '/failed\\000/failed\\000' > %s; exit 3"
+                                (shell-quote-argument shell-environment-cache-file))
+                   "--")))
+        (import-shell-environment)
+        (shell-env-tests--wait))
+      (expect (getenv "PATH") :to-equal "/cached/bin")))
 
   (it "is a no-op on a terminal frame"
     (shell-env-tests--sandboxed

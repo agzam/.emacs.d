@@ -6,6 +6,8 @@
           (locate-dominating-file (or load-file-name buffer-file-name)
                                   "helper.el")))
 (require 'buttercup)
+(require 'test-check)
+(require 'spec-test)
 
 ;; let-plist is a lab macro (elisp module); load it first so eager
 ;; macroexpansion of gptel-improve-text resolves cleanly.
@@ -36,7 +38,70 @@
 (defvar gptel-model nil)
 ;; valued: a quoted exchange ends on the prompt prefix of the Org chat
 (defvar gptel-prompt-prefix-alist '((org-mode . "* ")))
+(defvar gptel-default-mode nil)
+(defvar consult-ripgrep-args)
+(defvar consult-async-min-input)
 (provide 'mcp-hub)
+
+(defun gptel-tests--schema-containers (inner)
+  "Generate vectors and plists of values from INNER, as tool schemas nest."
+  (gen/one-of
+   [(gen/fmap #'vconcat (gen/list inner))
+    (gen/bind (gen/set (gen/elements '(:type :items :enum :description)))
+              (lambda (keys)
+                (gen/fmap (lambda (vals) (cl-mapcan #'list keys (append vals nil)))
+                          (gen/vector inner (length keys) (length keys)))))]))
+
+(defconst gptel-tests--schema-gen
+  (gen/recursive-gen #'gptel-tests--schema-containers
+                     (gen/one-of [gen/small-integer gen/string-alphanumeric]))
+  "Schema-shaped plists, the way gptel serializes tool args.")
+
+(defconst gptel-tests--call-tree-gen
+  (gen/recursive-gen #'gptel-tests--schema-containers
+                     (gen/one-of [gen/small-integer gen/small-integer
+                                  (gen/elements '((str "a") (fmt 1)))]))
+  "Schema-shaped plists that may hold calls nothing evaluated.")
+
+(defun gptel-tests--plist->hash (node)
+  "Return plist NODE in parseedn's shape: every plist a hash table."
+  (cond ((vectorp node) (vconcat (mapcar #'gptel-tests--plist->hash node)))
+        ((listp node)
+         (let ((table (make-hash-table :test 'equal)))
+           (cl-loop for (k v) on node by #'cddr
+                    do (puthash k (gptel-tests--plist->hash v) table))
+           table))
+        (t node)))
+
+(s/def :mcp-server/command stringp)
+(s/def :mcp-server/timeout numberp)
+(s/def :mcp-server/env (s/and listp (lambda (%) (cl-evenp (length %)))
+                              (lambda (%) (cl-every #'keywordp
+                                                    (mapcar #'car (seq-partition % 2))))))
+(s/def :mcp-server/props (s/keys :req-un [:mcp-server/command :mcp-server/timeout]
+                                 :opt-un [:mcp-server/env]))
+
+(s/def :mcp-schema/type stringp)
+(s/def :mcp-schema/properties listp)
+(s/def :mcp-schema/required vectorp)
+(s/def :mcp-tool/name stringp)
+(s/def :mcp-tool/description stringp)
+(s/def :mcp-tool/inputSchema (s/keys :req-un [:mcp-schema/type]
+                                     :opt-un [:mcp-schema/properties
+                                              :mcp-schema/required]))
+(s/def :mcp/tool (s/keys :req-un [:mcp-tool/name]
+                         :opt-un [:mcp-tool/description :mcp-tool/inputSchema]))
+
+(s/def :gptel-arg/name stringp)
+(s/def :gptel-arg/type '("string" "integer" "number" "boolean" "array" "object"))
+(s/def :gptel-arg/description stringp)
+(s/def :gptel-arg/optional '(t))
+(s/def :gptel-arg/enum vectorp)
+(s/def :gptel-arg/items listp)
+(s/def :gptel/arg (s/keys :req-un [:gptel-arg/name :gptel-arg/type
+                                   :gptel-arg/description]
+                          :opt-un [:gptel-arg/optional :gptel-arg/enum
+                                   :gptel-arg/items]))
 
 (describe "mcp-servers-from-eca-config"
   :var (config-file)
@@ -67,7 +132,23 @@
 
   (it "returns nil when the config file is missing"
     (expect (mcp-servers-from-eca-config "/nonexistent/eca/config.json")
-            :to-be nil)))
+            :to-be nil))
+
+  (it "returns server entries in the mcp-hub-servers shape"
+    (dolist (server (mcp-servers-from-eca-config config-file))
+      (expect (stringp (car server)) :to-be t)
+      (expect (cdr server) :to-conform-to :mcp-server/props)))
+
+  (it "reads ~/.config/eca/config.json by default"
+    (let* ((home (make-temp-file "eca-home" t))
+           (process-environment (cons (concat "HOME=" home) process-environment)))
+      (unwind-protect
+          (progn
+            (make-directory (expand-file-name ".config/eca" home) t)
+            (copy-file config-file (expand-file-name ".config/eca/config.json" home))
+            (expect (mapcar #'car (mcp-servers-from-eca-config))
+                    :to-equal '("slack" "envy")))
+        (delete-directory home t)))))
 
 (describe "eca-agents-md-content"
   (it "returns file content as a string"
@@ -79,7 +160,18 @@
         (delete-file f))))
 
   (it "returns nil when the file does not exist"
-    (expect (eca-agents-md-content "/nonexistent/AGENTS.md") :to-be nil)))
+    (expect (eca-agents-md-content "/nonexistent/AGENTS.md") :to-be nil))
+
+  (it "reads ~/.config/eca/AGENTS.md by default"
+    (let* ((home (make-temp-file "eca-home" t))
+           (process-environment (cons (concat "HOME=" home) process-environment)))
+      (unwind-protect
+          (progn
+            (make-directory (expand-file-name ".config/eca" home) t)
+            (with-temp-file (expand-file-name ".config/eca/AGENTS.md" home)
+              (insert "# home rules\n"))
+            (expect (eca-agents-md-content) :to-equal "# home rules\n"))
+        (delete-directory home t)))))
 
 (describe "mcp-schema->gptel-args"
   :var (schema)
@@ -138,7 +230,20 @@
            (n (seq-find (lambda (a) (equal (plist-get a :name) "count")) args)))
       (expect (plist-get n :optional) :to-be t)
       (expect (plist-get n :description) :to-equal "")
-      (expect (plist-member q :optional) :to-be nil))))
+      (expect (plist-member q :optional) :to-be nil)))
+
+  (it "returns args gptel can take"
+    (dolist (arg (mcp-schema->gptel-args schema))
+      (expect arg :to-conform-to :gptel/arg)))
+
+  (it "types an argument without a type as a string"
+    (let ((props (make-hash-table :test 'equal))
+          (bare (make-hash-table :test 'equal))
+          (untyped (make-hash-table :test 'equal)))
+      (puthash :bare bare props)
+      (puthash :properties props untyped)
+      (expect (plist-get (car (mcp-schema->gptel-args untyped)) :type)
+              :to-equal "string"))))
 
 (describe "mcp-tool-source-file"
   :var (dir launcher)
@@ -169,6 +274,11 @@
   (it "returns nil when the launched namespace has no source"
     (with-temp-file launcher
       (insert "#!/usr/bin/env bash\nexec clojure -M -m absent.core\n"))
+    (expect (mcp-tool-source-file launcher) :to-be nil))
+
+  (it "returns nil for a launcher that names no namespace"
+    (with-temp-file launcher
+      (insert "#!/usr/bin/env bash\nexec ./server --port 3000\n"))
     (expect (mcp-tool-source-file launcher) :to-be nil))
 
   (it "returns nil for unreadable or non-string commands"
@@ -355,7 +465,142 @@
 
   (it "returns nil for unreadable or non-string commands"
     (expect (mcp-tool-defs-from-source "/nonexistent/server.bb") :to-be nil)
-    (expect (mcp-tool-defs-from-source nil) :to-be nil)))
+    (expect (mcp-tool-defs-from-source nil) :to-be nil))
+
+  (cl-flet ((defs-of (source)
+              (let ((f (make-temp-file "server" nil ".bb")))
+                (unwind-protect
+                    (progn
+                      (with-temp-file f (insert "(ns server)\n" source))
+                      (mcp-tool-defs-from-source f))
+                  (delete-file f)))))
+
+    (it "takes a collected (def tool-def {...}) map as the only tool"
+      (expect (mapcar (lambda (d) (gethash :name d))
+                      (defs-of "(def tool-def {:name \"solo\"})\n"))
+              :to-equal '("solo")))
+
+    (it "returns nil when the collected def holds no literal"
+      (expect (defs-of "(def tools)\n") :to-be nil))
+
+    (it "returns nil when an individual tool def holds no map"
+      (expect (defs-of "(def ping-tool shared)\n") :to-be nil))
+
+    (it "reads tool defs that conform to the MCP tool shape"
+      (dolist (def (defs-of (concat "(def tools\n"
+                                    "  [{:name \"do-thing\" :description \"Does it\"\n"
+                                    "    :inputSchema {:type \"object\"\n"
+                                    "                  :properties {:q {:type \"string\"}}\n"
+                                    "                  :required [\"q\"]}}\n"
+                                    "   {:name \"other-thing\"}])\n")))
+        (expect (mcp-schema-node->plist def) :to-conform-to :mcp/tool)))
+
+    (it "reads a description nothing evaluated as no MCP tool"
+      (expect (mcp-schema-node->plist
+               (car (defs-of "(def tools [{:name \"x\" :description (str (host))}])\n")))
+              :not :to-conform-to :mcp/tool))))
+
+(describe "mcp-read-form-at-point"
+  (before-all (require 'parseedn))
+
+  (it "reads any printed EDN value back, leaving point after it"
+    (tc/checking "edn round trip" (:num-tests 60 :max-size 12)
+        [value (gen/recursive-gen
+                (lambda (inner) (gen/fmap #'vconcat (gen/list inner)))
+                (gen/one-of [gen/small-integer gen/string-alphanumeric
+                             (gen/elements '(:name :type :description))]))
+         pad (gen/elements '("" " " "\n" " \t\n "))]
+      (with-temp-buffer
+        (insert pad (parseedn-print-str value) " )")
+        (goto-char (point-min))
+        (expect (mcp-read-form-at-point) :to-equal value)
+        (expect (buffer-substring (point) (point-max)) :to-equal " )"))))
+
+  (it "yields nil at the paren that closes the def"
+    (with-temp-buffer
+      (insert " \n)")
+      (goto-char (point-min))
+      (expect (mcp-read-form-at-point) :to-be nil)))
+
+  (it "yields nil for a form it cannot read"
+    (with-temp-buffer
+      (insert "(unclosed {:a 1}")
+      (goto-char (point-min))
+      (expect (mcp-read-form-at-point) :to-be nil))))
+
+(describe "mcp-def-value-at-point"
+  (before-all (require 'parseedn))
+
+  (it "takes a lone string as the value when the paren closes on its own line"
+    (with-temp-buffer
+      (insert " \"es.example\"\n  )")
+      (goto-char (point-min))
+      (expect (mcp-def-value-at-point) :to-equal "es.example")))
+
+  (it "takes the form after a docstring as the value"
+    (with-temp-buffer
+      (insert " \"The host.\"\n  \"es.example\")")
+      (goto-char (point-min))
+      (expect (mcp-def-value-at-point) :to-equal "es.example"))))
+
+(describe "mcp-tool-def-bindings"
+  (before-all (require 'parseedn))
+
+  (it "collects the maps and strings of every top-level def, wherever point is"
+    (with-temp-buffer
+      (insert "(def host \"es.example\")\n"
+              "(def schema {:type \"string\"})\n"
+              "(def n 3)\n")
+      (let ((bindings (mcp-tool-def-bindings)))
+        (expect (gethash 'host bindings) :to-equal "es.example")
+        (expect (gethash :type (gethash 'schema bindings)) :to-equal "string")
+        (expect (gethash 'n bindings) :to-be nil)
+        (expect (point) :to-equal (point-max))))))
+
+(describe "mcp-resolve-source-forms"
+  :var (bindings)
+  (before-each
+    (setq bindings (make-hash-table :test 'eq))
+    (puthash 'host "es" bindings)
+    (puthash 'port "9200" bindings))
+
+  (it "substitutes bound names inside vectors"
+    (expect (mcp-resolve-source-forms ["at" host other] bindings)
+            :to-equal ["at" "es" other]))
+
+  (it "agrees with a textual substitution of the bound names"
+    (tc/checking "substitution" (:num-tests 60 :max-size 12)
+        [tree (gen/recursive-gen
+               (lambda (inner) (gen/fmap #'vconcat (gen/list inner)))
+               (gen/one-of [(gen/elements '(host port other))
+                            (gen/fmap #'number-to-string gen/nat)]))]
+      (expect (mcp-resolve-source-forms tree bindings)
+              :to-equal (thread-last
+                          (prin1-to-string tree)
+                          (replace-regexp-in-string "\\_<host\\_>" "\"es\"")
+                          (replace-regexp-in-string "\\_<port\\_>" "\"9200\"")
+                          (read))))))
+
+(describe "mcp-schema-node->plist"
+  (it "turns a vector of maps into a vector of plists"
+    (let ((item (make-hash-table :test 'equal)))
+      (puthash :type "string" item)
+      (expect (mcp-schema-node->plist (vector item)) :to-equal [(:type "string")])))
+
+  (it "turns the parseedn shape of any schema back into its plist"
+    (tc/checking "schema round trip" (:num-tests 80 :max-size 12)
+        [schema gptel-tests--schema-gen]
+      (expect (mcp-schema-node->plist (gptel-tests--plist->hash schema))
+              :to-equal schema))))
+
+(describe "mcp-unevaluated-form"
+  (it "finds the first call nothing evaluated, and nothing in pure data"
+    (tc/checking "first call" (:num-tests 100 :max-size 12)
+        [tree gptel-tests--call-tree-gen]
+      (let ((printed (prin1-to-string tree)))
+        (expect (car-safe (mcp-unevaluated-form tree))
+                :to-be (and (string-match "(\\(str\\|fmt\\) " printed)
+                            (intern (match-string 1 printed))))))))
 
 (describe "ensure-mcp-server"
   :var (got)
@@ -476,7 +721,32 @@
     (expect 'mcp-stop-server :to-have-been-called-with "srv")
     (expect 'mcp-connect-server :to-have-been-called)
     (expect (gethash "srv" ensure-mcp-server--pending-callbacks)
-            :to-equal (list #'ignore))))
+            :to-equal (list #'ignore)))
+
+  (it "purges the connection of an unreported failed start before restarting"
+    (puthash "srv" 'dead mcp-server-connections)
+    (spy-on 'mcp--status :and-return-value 'error)
+    (spy-on 'mcp--server-running-p :and-return-value nil)
+    (spy-on 'mcp-stop-server)
+    ;; this start registers nothing, so only the purge lets it settle
+    (spy-on 'mcp-connect-server)
+    (ensure-mcp-server "srv" (lambda (conn) (setq got conn)))
+    (expect got :to-be nil)
+    (expect (gethash "srv" mcp-server-connections) :to-be nil))
+
+  (it "reports the start and a ready server in the echo area"
+    (stub-mcp-connect-server
+     (lambda (plist) (funcall (plist-get plist :initial-callback) 'conn)))
+    (ensure-mcp-server "srv" #'ignore)
+    (expect 'message :to-have-been-called-with "Starting MCP server %s..." "srv")
+    (expect 'message :to-have-been-called-with "MCP server %s ready" "srv"))
+
+  (it "reports a failed start in the echo area"
+    (stub-mcp-connect-server
+     (lambda (plist) (funcall (plist-get plist :error-callback) -1 "boom")))
+    (ensure-mcp-server "srv" #'ignore)
+    (expect 'message :to-have-been-called-with
+            "MCP server %s failed to start" "srv")))
 
 (describe "lazy-mcp-tool-fn"
   :var (answers call-args)
@@ -633,7 +903,27 @@
                           "(def tools [{:name \"a\" :description (str \"one \" \"two\")}])\n"))))
       (register-mcp-tools-lazy))
     (expect (cdr (assoc "a" descriptions)) :to-equal "one two")
-    (expect 'display-warning :not :to-have-been-called)))
+    (expect 'display-warning :not :to-have-been-called))
+
+  (it "skips a server whose source cannot be read and keeps going"
+    ;; the skip must not hang on what display-warning returns
+    (spy-on 'display-warning :and-return-value "warned")
+    (let ((mcp-hub-servers
+           (list (funcall server "broken" "(def tools [{:name \"a\"}\n")
+                 (funcall server "fine" "(def tools [{:name \"b\"}])\n"))))
+      (register-mcp-tools-lazy))
+    (expect (reverse registered) :to-equal '(("fine" . "b")))
+    (expect (nth 1 (spy-calls-args-for 'display-warning 0))
+            :to-match "\\`broken: skipped all tools - "))
+
+  (it "registers an async tool, its description empty when the source has none"
+    (let ((mcp-hub-servers
+           (list (funcall server "fine" "(def tools [{:name \"a\"}])\n"))))
+      (register-mcp-tools-lazy))
+    (let ((args (spy-calls-args-for 'gptel-make-tool 0)))
+      (expect (plist-get args :description) :to-equal "")
+      (expect (plist-get args :async) :to-be t)
+      (expect (plist-get args :function) :to-be #'ignore))))
 
 (describe "gptel-chat-directive"
   (before-each
@@ -757,7 +1047,20 @@
       (expect (buffer-live-p shown) :to-be t)
       (expect (with-current-buffer shown (buffer-string))
               :to-equal "variant 1\n\n---\n\nvariant 2")
-      (kill-buffer shown)))
+      (kill-buffer shown))
+    (expect 'markdown-mode :to-have-been-called))
+
+  (it "names the side buffer after the request's model, else gptel's"
+    (spy-on 'markdown-mode)
+    (spy-on 'switch-to-buffer-other-window)
+    (let ((gptel-model 'buffer-model))
+      (gptel-improve-text-handle-response "a" '(:data (:model "req-model")))
+      (gptel-improve-text-handle-response "b" '(:status "200")))
+    (expect (mapcar (lambda (call)
+                      (let ((buf (car (spy-context-args call))))
+                        (prog1 (buffer-name buf) (kill-buffer buf))))
+                    (spy-calls-all 'switch-to-buffer-other-window))
+            :to-equal '("* req-model *" "* buffer-model *")))
 
   (it "routes a response with an origin region into the variant picker"
     (spy-on 'switch-to-buffer-other-window)
@@ -801,7 +1104,36 @@
             :to-equal '("Only one.")))
 
   (it "returns nil for blank text"
-    (expect (gptel-improve-text-parse-variants "  \n ") :to-be nil)))
+    (expect (gptel-improve-text-parse-variants "  \n ") :to-be nil))
+
+  (it "returns trimmed, non-empty variants for any text"
+    (stest/checking 'gptel-improve-text-parse-variants
+                    '(:spec-test-check/opts (:num-tests 100))))
+
+  (it "gives back the variants a model joined with ragged separators"
+    (tc/checking "variants round trip" (:num-tests 60 :max-size 10)
+        [[variants seps]
+         (gen/bind
+          (gen/not-empty
+           (gen/list (gen/fmap (lambda (words) (string-join words " - "))
+                               (gen/not-empty
+                                (gen/list (gen/not-empty gen/string-alphanumeric))))))
+          (lambda (vs)
+            (gen/tuple (gen/return vs)
+                       (gen/vector (gen/elements '("\n---\n" "\n\n---\n\n"
+                                                   "\n ----- \n" "\n---\t\n"))
+                                   (1- (length vs)) (1- (length vs))))))]
+      (expect (gptel-improve-text-parse-variants
+               (apply #'concat (car variants)
+                      (seq-mapn #'concat seps (cdr variants))))
+              :to-equal variants))))
+
+(s/fdef gptel-improve-text-parse-variants
+  :args (s/cat :text stringp)
+  :ret (s/coll-of stringp)
+  :fn (lambda (%)
+        (cl-every (lambda (v) (and (not (string-empty-p v)) (equal v (string-trim v))))
+                  (plist-get % :ret))))
 
 (describe "gptel-improve-text-transient"
   ;; The model selector is gptel's suffix, keyed "-m" in its own definition.
@@ -895,6 +1227,12 @@
 
     (it "renders numbered sections carrying their variant index"
       (with-current-buffer picker
+        (expect (point) :to-equal (point-min))
+        (expect (buffer-substring-no-properties (point-min) (point-max))
+                :to-equal (concat " 1 \nAa one. Bb fine.\n\n"
+                                  " 2 \nAa two. Bb fine.\n\n"
+                                  " 3 \nAa  bad. Bb fine.\n\n"))
+        (expect visual-line-mode :to-be t)
         (expect (length gptel-improve-text-variants) :to-equal 3)
         (expect buffer-read-only :to-be t)
         (expect gptel-improve-text-origin :to-be region)
@@ -930,7 +1268,15 @@
         (expect smerge-mode :to-be-truthy)
         ;; point sits inside the first conflict, ready for u/l
         (expect (looking-at-p "Aa bad") :to-be-truthy))
-      (expect opened :to-be t))
+      (expect opened :to-be t)
+      (expect (marker-buffer (car region)) :to-be nil)
+      (expect (marker-buffer (cdr region)) :to-be nil))
+
+    (it "dismissing kills the picker"
+      (save-window-excursion
+        (switch-to-buffer picker)
+        (gptel-improve-text-dismiss-variants))
+      (expect (buffer-live-p picker) :to-be nil))
 
     (it "dispatches on the digit that invoked pick-nth, not on point"
       (with-current-buffer picker
@@ -1100,6 +1446,7 @@
       (cl-letf (((symbol-function 'gptel--rewrite-update-status)
                  (lambda (_ov msg &rest _) (setq captured msg))))
         (gptel-rewrite-ready-banner 'fake-ov)
+        (expect captured :to-match "\\` C-c C-a accept")
         ;; C-c C-m canonicalizes to C-c RET (C-m = RET)
         (dolist (chunk '("C-c C-a accept" "C-c RET merge" "C-c C-d diff"
                          "C-c C-e ediff" "C-c C-r iterate" "C-c C-k reject"))
@@ -1157,7 +1504,68 @@
         (keymap-set map (number-to-string (1+ i)) 'fake-pick))
       (expect (substring-no-properties
                (keymap-hint-segment map 'fake-pick "pick" 'success))
-              :to-equal "1 pick"))))
+              :to-equal "1 pick")))
+
+  (it "breaks the tie the same way whichever key was bound first"
+    (dolist (order '(("1" "2") ("2" "1")))
+      (let ((map (make-sparse-keymap)))
+        (dolist (key order) (keymap-set map key 'fake-pick))
+        (expect (substring-no-properties
+                 (keymap-hint-segment map 'fake-pick "pick" 'success))
+                :to-equal "1 pick"))))
+
+  (it "shows a bound key no other binding beats on length, then on order"
+    (tc/checking "shortest key" (:num-tests 60)
+        [keys (gen/not-empty
+               (gen/set (gen/elements '("a" "b" "1" "2" "C-c x" "C-c y"
+                                        "] ]" "] [" "<f5>"))))]
+      (let ((map (make-sparse-keymap)))
+        (dolist (key keys) (keymap-set map key 'fake-cmd))
+        (let* ((shown (substring-no-properties
+                       (keymap-hint-segment map 'fake-cmd "go" 'success)))
+               (desc (key-description (kbd (string-remove-suffix " go" shown)))))
+          (expect (lookup-key map (kbd desc)) :to-be 'fake-cmd)
+          (expect (seq-filter (lambda (key)
+                                (or (< (length key) (length desc))
+                                    (and (= (length key) (length desc))
+                                         (string< key desc))))
+                              keys)
+                  :to-be nil))))))
+
+(describe "keymap-hint-line"
+  (it "joins the segments with a │ separator"
+    (let ((map (define-keymap "a" 'fake-a "b" 'fake-b)))
+      (expect (substring-no-properties
+               (keymap-hint-line map '((fake-a "one" success) (fake-b "two" error))))
+              :to-equal "a one │ b two"))))
+
+(describe "gptel-rewrite-pending-mode"
+  (it "renormalizes evil's keymaps as it toggles"
+    (spy-on 'evil-normalize-keymaps)
+    (with-temp-buffer
+      (gptel-rewrite-pending-mode 1)
+      (gptel-rewrite-pending-mode -1))
+    (expect (spy-calls-count 'evil-normalize-keymaps) :to-equal 2)))
+
+(describe "gptel-rewrite-pending-key"
+  :var (map)
+  (before-each (setq map (make-sparse-keymap)))
+
+  (it "drops evil's normal-state pseudo-key"
+    (define-key map [normal-state ?,] 'fake-cmd)
+    (let ((gptel-rewrite-pending-mode-map map))
+      (expect (gptel-rewrite-pending-key 'fake-cmd) :to-equal [?,])))
+
+  (it "skips keys bound only in a state other than normal"
+    (define-key map [insert-state ?,] 'fake-cmd)
+    (let ((gptel-rewrite-pending-mode-map map))
+      (expect (gptel-rewrite-pending-key 'fake-cmd) :to-be nil)))
+
+  (it "prefers the shortest key"
+    (define-key map [?\C-c ?\C-k] 'fake-cmd)
+    (define-key map [normal-state ?k] 'fake-cmd)
+    (let ((gptel-rewrite-pending-mode-map map))
+      (expect (gptel-rewrite-pending-key 'fake-cmd) :to-equal [?k]))))
 
 (describe "gptel-rewrite-sentence-split"
   (it "concatenates back to the exact input"
@@ -1172,7 +1580,36 @@
 
   (it "keeps inter-sentence whitespace on the preceding chunk"
     (expect (gptel-rewrite-sentence-split "One. Two.")
-            :to-equal '("One. " "Two."))))
+            :to-equal '("One. " "Two.")))
+
+  (it "splits any string into chunks that concatenate back to it"
+    (stest/checking 'gptel-rewrite-sentence-split
+                    '(:spec-test-check/opts (:num-tests 100))))
+
+  (it "splits prose into non-empty chunks that concatenate back to it"
+    (tc/checking "sentence split" (:num-tests 80 :max-size 20)
+        [pieces (gen/list (gen/elements '("Aa" "bb" "." "?" "!" " " "  " "\n"
+                                          "\n\n" "\"" ")" "e.g." "Dr." "\t")))]
+      (let* ((text (apply #'concat pieces))
+             (chunks (gptel-rewrite-sentence-split text)))
+        (expect (apply #'concat chunks) :to-equal text)
+        (expect (seq-filter #'string-empty-p chunks) :to-be nil)))))
+
+(s/fdef gptel-rewrite-sentence-split
+  :args (s/cat :text stringp)
+  :ret (s/coll-of stringp)
+  :fn (lambda (%)
+        (equal (apply #'concat (plist-get % :ret))
+               (map-nested-elt % '(:args :text)))))
+
+(defun gptel-tests--apply-hunks (old new hunks)
+  "Patch OLD with HUNKS, taking each hunk's replacement lines from NEW."
+  (seq-reduce (pcase-lambda (lines `(,ob ,oe ,nb ,ne))
+                (append (seq-take lines (1- ob))
+                        (seq-subseq new (1- nb) ne)
+                        (seq-drop lines oe)))
+              (reverse hunks)
+              old))
 
 (describe "gptel-rewrite-sentence-hunks"
   (it "returns nil for identical lists"
@@ -1188,11 +1625,42 @@
 
   (it "reports an insertion as an empty old side"
     (expect (gptel-rewrite-sentence-hunks '("a" "c") '("a" "b" "c"))
-            :to-equal '((2 1 2 2)))))
+            :to-equal '((2 1 2 2))))
+
+  (it "reports a change that spans several new lines"
+    (expect (gptel-rewrite-sentence-hunks '("a") '("b" "c"))
+            :to-equal '((1 1 1 2))))
+
+  (it "gives hunks that patch the old lines into the new ones"
+    (tc/checking "patch" (:num-tests 25 :max-size 8)
+        [old (gen/list (gen/elements '("a" "b" "c")))
+         new (gen/list (gen/elements '("a" "b" "c")))]
+      (let ((hunks (gptel-rewrite-sentence-hunks old new)))
+        (expect (gptel-tests--apply-hunks old new hunks) :to-equal new)
+        (expect (null hunks) :to-be (equal old new)))))
+
+  (it "covers everything in one hunk when diff is in trouble"
+    (spy-on 'call-process :and-return-value 2)
+    (expect (gptel-rewrite-sentence-hunks '("a" "b") '("c" "d" "e"))
+            :to-equal '((1 2 1 3))))
+
+  (it "leaves no temp file behind"
+    (let ((temporary-file-directory
+           (file-name-as-directory (make-temp-file "hunks" t))))
+      (unwind-protect
+          (progn
+            (gptel-rewrite-sentence-hunks '("a") '("b"))
+            (expect (directory-files temporary-file-directory nil "\\`[^.]")
+                    :to-be nil))
+        (delete-directory temporary-file-directory t)))))
 
 (describe "gptel-rewrite-sentence-conflicts"
   (it "returns nil when only whitespace differs"
     (expect (gptel-rewrite-sentence-conflicts "A.  B." "A. B." "M") :to-be nil))
+
+  (it "sees a space the rewrite drops inside a sentence"
+    (expect (gptel-rewrite-sentence-conflicts "I am here." "Iam here." "M")
+            :to-be-truthy))
 
   (it "conflicts only the changed sentences, equal runs verbatim"
     (let ((merged (gptel-rewrite-sentence-conflicts
@@ -1269,7 +1737,11 @@
       (expect (resolve-all "Para one baad.\n\nPara two fine. Tail baad."
                            "Para one good.\n\nPara two fine. Tail good."
                            (list #'smerge-keep-lower #'smerge-keep-lower))
-              :to-equal "Para one good.\n\nPara two fine. Tail good.")))
+              :to-equal "Para one good.\n\nPara two fine. Tail good."))
+
+    (it "keeps the space before a sentence the rewrite appends"
+      (expect (resolve-all "Aa." "Aa. Bb." (list #'smerge-keep-lower))
+              :to-equal "Aa. Bb.")))
 
   (it "leaves the buffer alone until the last conflict resolves"
     (with-current-buffer buf
@@ -1283,7 +1755,128 @@
       (run-hooks 'post-command-hook)
       (expect (buffer-string) :to-match "^<<<<<<< original")
       (expect smerge-mode :to-be-truthy)
-      (expect (car-safe header-line-format) :to-equal " REVIEW "))))
+      (expect (car-safe header-line-format) :to-equal " REVIEW ")))
+
+  (it "resolves to the original side by side, and to the rewrite's words"
+    (cl-flet ((resolve (merged keep)
+                (with-temp-buffer
+                  (insert merged)
+                  (smerge-mode 1)
+                  (gptel-rewrite-arm-review-cleanup (point-min) (point-max))
+                  (while (progn (goto-char (point-min))
+                                (re-search-forward "^<<<<<<< " nil t))
+                    (funcall keep)
+                    (run-hooks 'post-command-hook))
+                  (buffer-substring-no-properties (point-min) (point-max)))))
+      (tc/checking "merge round trip" (:num-tests 15 :max-size 4)
+          [old (gen/not-empty (gen/list (gen/elements '("Aa bad. " "Bb fine. " "Cc ok? "
+                                                        "Dd now!\n\n" "Ee here.\n"))))
+           new (gen/not-empty (gen/list (gen/elements '("Aa good. " "Bb fine. " "Cc ok? "
+                                                        "Dd now!\n\n" "Ff new.\n"))))]
+        (let* ((original (string-trim-right (apply #'concat old)))
+               (improved (string-trim-right (apply #'concat new)))
+               (merged (gptel-rewrite-sentence-conflicts original improved "M")))
+          (if merged
+              (progn
+                (expect (resolve merged #'smerge-keep-upper) :to-equal original)
+                (expect (split-string (resolve merged #'smerge-keep-lower))
+                        :to-equal (split-string improved)))
+            (expect (split-string original) :to-equal (split-string improved))))))))
+
+(describe "gptel-rewrite-arm-review-cleanup"
+  :var (buf)
+  (before-all (require 'smerge-mode))
+  (before-each
+    (setq buf (generate-new-buffer " *review*"))
+    (spy-on 'message))
+  (after-each (kill-buffer buf))
+
+  (cl-flet ((conflict ()
+              (mapconcat (lambda (line) (concat line gptel-rewrite-glue-newline))
+                         '("<<<<<<< original" "A" "=======" "B" ">>>>>>> M")
+                         ""))
+            (review-hooks ()
+              (and (local-variable-p 'post-command-hook)
+                   (seq-remove #'symbolp post-command-hook))))
+
+    (it "waits while a conflict remains in the region, wherever point is"
+      (with-current-buffer buf
+        (insert (conflict))
+        (let ((end (point)))
+          (insert "tail")
+          (smerge-mode 1)
+          (setq header-line-format "saved")
+          (gptel-rewrite-arm-review-cleanup (point-min) end))
+        (goto-char (point-max))
+        (run-hooks 'post-command-hook)
+        (expect (car-safe header-line-format) :to-equal " REVIEW ")
+        (expect smerge-mode :to-be-truthy)
+        (expect (review-hooks) :to-be-truthy)))
+
+    (it "finishes once the last conflict goes, glue out, header back, smerge off"
+      (with-current-buffer buf
+        (insert (conflict))
+        (smerge-mode 1)
+        (setq header-line-format "saved")
+        (gptel-rewrite-arm-review-cleanup (point-min) (point-max))
+        ;; the resolution lands where the whole region was
+        (delete-region (point-min) (point-max))
+        (insert "B" gptel-rewrite-glue-newline)
+        (run-hooks 'post-command-hook)
+        (expect (buffer-string) :to-equal "B")
+        (expect header-line-format :to-equal "saved")
+        (expect smerge-mode :to-be nil)
+        (expect (review-hooks) :to-be nil)
+        (expect 'message :to-have-been-called-with "improve-text: review complete")
+        (expect (buffer-substring (car gptel-improve-text-last-region)
+                                  (cdr gptel-improve-text-last-region))
+                :to-equal "B")
+        (expect (marker-insertion-type (cdr gptel-improve-text-last-region))
+                :to-be t)))
+
+    (it "keeps smerge on while a conflict remains elsewhere"
+      (with-current-buffer buf
+        (insert "<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n")
+        (let ((beg (point)))
+          (insert (conflict))
+          (smerge-mode 1)
+          (setq header-line-format "saved")
+          (gptel-rewrite-arm-review-cleanup beg (point-max))
+          (delete-region beg (point-max))
+          (goto-char beg)
+          (insert "B"))
+        (run-hooks 'post-command-hook)
+        (expect header-line-format :to-equal "saved")
+        (expect smerge-mode :to-be-truthy)))))
+
+(describe "gptel-rewrite-review-header"
+  (before-all (require 'smerge-mode))
+
+  (it "opens with the REVIEW badge and a separator before the keys"
+    (expect (mapconcat #'substring-no-properties
+                       (seq-take (gptel-rewrite-review-header) 2) "")
+            :to-equal " REVIEW │ ")))
+
+(describe "gptel-rewrite-review-go"
+  (before-each (spy-on 'smerge-transient))
+
+  (it "lands inside the first conflict after text that precedes it"
+    (with-temp-buffer
+      (insert "pre text\n<<<<<<< original\nA\n=======\nB\n>>>>>>> M\n")
+      (gptel-rewrite-review-go (point-min))
+      (expect (looking-at-p "A$") :to-be-truthy)))
+
+  (it "lands inside a conflict that starts at the position"
+    (with-temp-buffer
+      (insert "pre\n<<<<<<< original\nA\n=======\nB\n>>>>>>> M\n")
+      (gptel-rewrite-review-go 5)
+      (expect (looking-at-p "A$") :to-be-truthy)))
+
+  (it "moves on a line when no conflict follows"
+    (with-temp-buffer
+      (insert "abc\ndef\n")
+      (gptel-rewrite-review-go (point-min))
+      (expect (looking-at-p "def") :to-be-truthy))))
 
 (describe "gptel-rewrite-merge-sentences"
   :var (buf ov rejected)
@@ -1303,6 +1896,8 @@
         (gptel-rewrite-merge-sentences (list ov)))
       (expect (buffer-string) :to-match "^<<<<<<< original\nAa bad. \n")
       (expect (buffer-string) :to-match "^Aa good. \n")
+      ;; no gptel backend here to name the rewrite after
+      (expect (buffer-string) :to-match "^>>>>>>> rewrite$")
       (expect smerge-mode :to-be-truthy)
       (expect rejected :to-equal (list ov))
       ;; surrounding lines untouched
@@ -1611,6 +2206,26 @@
         (expect label :to-equal "Child link")
         (expect (text-properties-at 0 label) :to-be nil))))
 
+  (it "names the subtree without its priority or COMMENT keyword"
+    (with-current-buffer buf
+      (org-mode)
+      (insert "* TODO [#A] COMMENT Child :tag:\nchild text\n* Next\n")
+      (goto-char (point-min))
+      (search-forward "child text")
+      (expect (nth 2 (gptel-summary-bounds)) :to-equal "Child")))
+
+  (it "takes the subtree point is in even when it is folded away"
+    (with-current-buffer buf
+      (org-mode)
+      (insert "* Parent\n** Child\nchild text\n* Next\n")
+      (goto-char (point-min))
+      (org-fold-hide-subtree)
+      (search-forward "child text")
+      (pcase-let ((`(,beg ,end ,label) (gptel-summary-bounds)))
+        (expect label :to-equal "Child")
+        (expect (buffer-substring-no-properties beg end)
+                :to-equal "** Child\nchild text\n"))))
+
   (it "takes the whole buffer before the first org heading"
     (with-current-buffer buf
       (org-mode)
@@ -1702,7 +2317,8 @@
           (goto-char 11)
           (gptel-summarize)
           (expect (region-active-p) :to-be nil))))
-    (expect request :to-equal "these")))
+    (expect request :to-equal "these")
+    (expect 'pulse-momentary-highlight-region :to-have-been-called-with 6 11)))
 
 (describe "gptel-summary-handle-response"
   :var (buf)
@@ -1722,6 +2338,14 @@
     (with-current-buffer buf
       (expect (buffer-string) :to-equal "#+title: Head<\n\n**Gist:** hi>")
       (expect header-line-format :to-be nil)))
+
+  (it "appends at the end wherever point is"
+    (with-current-buffer buf (goto-char (point-min)))
+    (cl-letf (((symbol-function 'gptel--convert-markdown->org) #'identity))
+      (gptel-summary-handle-response "hi" (list :buffer buf)))
+    (with-current-buffer buf
+      (expect (buffer-string) :to-equal "#+title: Head\n\nhi")
+      (expect (point) :to-equal (point-min))))
 
   (it "shows a failure in the header and leaves the text alone"
     (gptel-summary-handle-response nil (list :buffer buf :status "429 Too Many"))
@@ -1757,6 +2381,24 @@
         (with-current-buffer buf (gptel-summary-mode))
         (kill-buffer buf))
       (expect aborted :to-be buf))))
+
+(describe "gptel-clear-buffer"
+  (before-each (spy-on 'evil-insert-state))
+
+  (it "keeps only the last prompt, whatever follows it on its lines"
+    (with-temp-buffer
+      (let ((gptel-default-mode 'org-mode))
+        (insert "* q1\nanswer\n* q2\nreply * not a prompt\n")
+        (gptel-clear-buffer)
+        (expect (buffer-string) :to-equal "* q2\nreply * not a prompt\n")
+        (expect 'evil-insert-state :to-have-been-called))))
+
+  (it "keeps a buffer holding a single prompt whole"
+    (with-temp-buffer
+      (let ((gptel-default-mode 'org-mode))
+        (insert "* only\nreply\n")
+        (gptel-clear-buffer)
+        (expect (buffer-string) :to-equal "* only\nreply\n")))))
 
 (defun gptel-tests--open-gptel (&optional arg)
   "Run `open-gptel' with ARG; return the buffer it switched to, or `agent'."
@@ -1814,6 +2456,15 @@
             (expect (gptel-tests--open-gptel) :to-be new))
         (kill-buffer clone)
         (kill-buffer hidden))))
+
+  (it "displays the chat before switching to it"
+    (mapc #'bury-buffer-internal (list unsaved new old))
+    (let (displayed)
+      (cl-letf (((symbol-function 'display-buffer)
+                 (lambda (b &rest _) (setq displayed b)))
+                ((symbol-function 'switch-to-buffer) #'ignore))
+        (open-gptel))
+      (expect displayed :to-be unsaved)))
 
   (it "starts a gptel-agent session with a prefix arg"
     (expect (gptel-tests--open-gptel t) :to-be 'agent))
@@ -1878,7 +2529,8 @@
             (lambda (&rest _) (error "Prisma: missing tree-sitter grammar(s)")))
     ;; the interpreter looks up the outer call's function before its args
     (spy-on 'prisma-render)
-    (spy-on 'message)
+    ;; message returns its text, which must not become the conversion
+    (spy-on 'message :and-call-fake #'format)
     (with-temp-buffer
       (setq major-mode 'gptel-tests-markdown-mode)
       (with-fake-feature 'prisma
@@ -2027,7 +2679,48 @@
     (with-temp-buffer
       (insert "plain")
       (expect (gptel-region-runs (point-min) (point-max))
-              :to-equal '((nil . "plain"))))))
+              :to-equal '((nil . "plain")))))
+
+  (it "splits any text into maximal runs of one role that rebuild it"
+    (tc/checking "runs" (:num-tests 60 :max-size 10)
+        [segments (gen/list (gen/tuple (gen/elements '(nil ignore response (tool . "id")))
+                                       (gen/not-empty gen/string-alphanumeric)))]
+      (with-temp-buffer
+        (dolist (segment segments)
+          (insert (propertize (aref segment 1) 'gptel (aref segment 0))))
+        (let ((runs (gptel-region-runs (point-min) (point-max))))
+          (expect (apply #'concat (mapcar #'cdr runs))
+                  :to-equal (buffer-substring-no-properties (point-min) (point-max)))
+          (expect (cl-loop for (a b) on runs
+                           thereis (and b (equal (car a) (car b))))
+                  :to-be nil)
+          (expect (cl-loop for (role . text) in runs
+                           for start = (point-min) then end
+                           for end = (+ start (length text))
+                           always (cl-loop for pos from start below end
+                                           always (equal role (get-text-property pos 'gptel))))
+                  :to-be t))))))
+
+(describe "gptel-markdown-run-org"
+  (before-each
+    (spy-on 'gptel-markdown-to-org :and-call-fake (lambda (s) (concat "<" s ">"))))
+
+  (it "converts the text between the blank lines, keeping those lines"
+    (tc/checking "run framing" (:num-tests 60 :max-size 10)
+        [before (gen/elements '("" "\n" "\n\n"))
+         core (gen/fmap (lambda (words) (string-join words "\n"))
+                        (gen/not-empty (gen/list (gen/not-empty gen/string-alphanumeric))))
+         after (gen/elements '("" "\n" "\n\n"))]
+      (expect (gptel-markdown-run-org (concat before core after))
+              :to-equal (concat before "<" core ">" after))))
+
+  (it "returns blank text as it is"
+    (expect (gptel-markdown-run-org "\n \n") :to-equal "\n \n")
+    (expect 'gptel-markdown-to-org :not :to-have-been-called))
+
+  (it "keeps the text when the conversion fails"
+    (spy-on 'gptel-markdown-to-org)
+    (expect (gptel-markdown-run-org "\nsome *md*\n") :to-equal "\nsome *md*\n")))
 
 (describe "gptel-org-fences"
   (it "turns the fences of a reasoning block into Org ones"
@@ -2038,7 +2731,20 @@
     (expect (gptel-org-fences "``` tool (Read :path \"a\")" nil)
             :to-equal '("#+begin_tool (Read :path \"a\")" . tool))
     (expect (gptel-org-fences "\n```\n``` tool (Read :path \"b\")" 'tool)
-            :to-equal '("\n#+end_tool\n#+begin_tool (Read :path \"b\")" . tool))))
+            :to-equal '("\n#+end_tool\n#+begin_tool (Read :path \"b\")" . tool)))
+
+  (it "converts text split at a line break as it converts it whole"
+    (tc/checking "fences split" (:num-tests 80 :max-size 10)
+        [as (gen/list (gen/elements '("``` reasoning" "``` tool (Read)" "```" "text" "")))
+         bs (gen/list (gen/elements '("``` reasoning" "``` tool (Read)" "```" "text" "")))
+         open (gen/elements '(nil reasoning tool))]
+      (let ((a (string-join as "\n"))
+            (b (string-join bs "\n")))
+        (pcase-let* ((`(,x . ,mid) (gptel-org-fences a open))
+                     (`(,y . ,last) (gptel-org-fences b mid))
+                     (`(,whole . ,whole-open) (gptel-org-fences (concat a "\n" b) open)))
+          (expect (cons whole whole-open) :to-equal (cons (concat x "\n" y) last))
+          (expect whole :not :to-match "^```"))))))
 
 (describe "gptel-fold-blocks"
   (it "folds the reasoning and tool blocks, not the rest"
@@ -2053,7 +2759,17 @@
                         (search-forward text)
                         (and (invisible-p (1- (point))) t))
                       '("thinking" "found" "(+ 1 2)" "Q?"))
-              :to-equal '(t t nil nil)))))
+              :to-equal '(t t nil nil))))
+
+  (it "keeps a folded block folded when run again"
+    (with-temp-buffer
+      (org-mode)
+      (insert "Q?\n\n#+begin_reasoning\nthinking\n#+end_reasoning\n")
+      (gptel-fold-blocks)
+      (gptel-fold-blocks)
+      (goto-char (point-min))
+      (search-forward "thinking")
+      (expect (invisible-p (1- (point))) :to-be-truthy))))
 
 (describe "gptel-chat-from-region"
   :var (src chat named shown insert-in backend)
@@ -2077,7 +2793,9 @@
                     chat (get-buffer-create name))
               (with-current-buffer chat
                 (org-mode)
-                (insert (or initial "* ")))
+                (insert (or initial "* "))
+                ;; the command, not gptel, puts point below the quote
+                (goto-char (point-min)))
               chat)))
   (after-each
     (kill-buffer src)
@@ -2094,6 +2812,7 @@
     (expect named :to-equal "*Claude-OAuth*")
     (expect shown :to-be chat)
     (expect insert-in :to-be chat)
+    (expect 'pulse-momentary-highlight-region :to-have-been-called-with 1 7)
     (expect (buffer-local-value 'mark-active src) :to-be nil)
     (with-current-buffer chat
       (expect (buffer-string)
@@ -2109,6 +2828,16 @@
                 (gptel-chat-from-region 1 7))))
         (kill-buffer old)))
     (expect named :to-equal "*Claude-OAuth*<2>"))
+
+  (it "folds the quoted exchange's blocks in the new chat"
+    (let (folded-in)
+      (spy-on 'gptel-fold-blocks :and-call-fake
+              (lambda () (setq folded-in (current-buffer))))
+      (with-current-buffer src
+        (with-fake-feature 'gptel
+          (cl-progv '(gptel-backend) (list backend)
+            (gptel-chat-from-region 1 7))))
+      (expect folded-in :to-be chat)))
 
   (it "refuses to start without a region"
     (with-current-buffer src
@@ -2165,11 +2894,14 @@
   (it "detaches the overlay into the stash and claims the key"
     (with-current-buffer buf
       (setq-local gptel-inline--response-overlay-mode t)
-      (cl-letf (((symbol-function 'gptel-inline--response-overlay-at-point)
-                 (lambda () ov))
-                ((symbol-function 'gptel-inline--response-overlay-mode)
-                 (lambda (&rest _))))
-        (expect (gptel-inline-dismiss-overlay-h) :to-be t))
+      (let (mode-args)
+        (cl-letf (((symbol-function 'gptel-inline--response-overlay-at-point)
+                   (lambda () ov))
+                  ((symbol-function 'gptel-inline--response-overlay-mode)
+                   (lambda (arg) (push arg mode-args))))
+          (expect (gptel-inline-dismiss-overlay-h) :to-be t))
+        (expect (length mode-args) :to-equal 1)
+        (expect (<= (car mode-args) 0) :to-be t))
       (expect (overlay-buffer ov) :to-be nil)
       (pcase-let ((`(,sov ,beg ,end) gptel-inline-stashed-overlay))
         (expect sov :to-be ov)
@@ -2201,7 +2933,7 @@
       (cl-letf (((symbol-function 'gptel-inline--setup-response-overlay-keymap)
                  (lambda (_) (push 'keymap rearmed)))
                 ((symbol-function 'gptel-inline--response-overlay-mode)
-                 (lambda (_) (push 'mode rearmed)))
+                 (lambda (arg) (push (list 'mode arg) rearmed)))
                 ((symbol-function 'gptel-inline--response-overlay-render)
                  (lambda (_) (push 'render rearmed)))
                 ((symbol-function 'evil-set-jump) (lambda (&rest _)))
@@ -2212,7 +2944,31 @@
       (expect (overlay-end ov) :to-equal 9)
       (expect gptel-inline-stashed-overlay :to-be nil)
       (expect (memq 'render rearmed) :to-be-truthy)
-      (expect (memq 'keymap rearmed) :to-be-truthy)))
+      (expect (memq 'keymap rearmed) :to-be-truthy)
+      (expect (member '(mode 1) rearmed) :to-be-truthy)))
+
+  (cl-flet ((restore (visible)
+              ;; returns (JUMPED RECENTERED POINT) and detaches the markers
+              (with-current-buffer buf
+                (let ((beg (copy-marker 12)) (end (copy-marker 16)) jumped recentered)
+                  (setq ov (make-overlay 12 16))
+                  (delete-overlay ov)
+                  (setq-local gptel-inline-stashed-overlay (list ov beg end))
+                  (goto-char (point-min))
+                  (cl-letf (((symbol-function 'gptel-inline--setup-response-overlay-keymap) #'ignore)
+                            ((symbol-function 'gptel-inline--response-overlay-mode) #'ignore)
+                            ((symbol-function 'gptel-inline--response-overlay-render) #'ignore)
+                            ((symbol-function 'pos-visible-in-window-p) (lambda (&rest _) visible))
+                            ((symbol-function 'evil-set-jump) (lambda (&rest _) (setq jumped t)))
+                            ((symbol-function 'recenter) (lambda (&rest _) (setq recentered t))))
+                    (gptel-inline-restore-overlay))
+                  (list jumped recentered (point) (marker-buffer beg) (marker-buffer end))))))
+
+    (it "jumps to an overlay that lands outside the window"
+      (expect (restore nil) :to-equal '(t t 12 nil nil)))
+
+    (it "stays put when the overlay is in view"
+      (expect (restore t) :to-equal '(nil nil 1 nil nil))))
 
   (it "errors when nothing is stashed"
     (with-temp-buffer
@@ -2285,6 +3041,15 @@
                                       (file-name-nondirectory (substring root nil -1)))
                               root))))
 
+  (it "never matches a hidden buffer, whose name starts with a space"
+    (setq chat (generate-new-buffer " *gptel:proj*"))
+    (with-current-buffer chat
+      (setq-local gptel-mode t)
+      (setq default-directory root))
+    (cl-letf (((symbol-function 'project-current) (lambda (&rest _) 'proj))
+              ((symbol-function 'project-root) (lambda (_) root)))
+      (expect (stringp (gptel-inline-project-chat-buffer origin)) :to-be nil)))
+
   (it "proposes a fresh name when the project has no chat"
     (cl-letf (((symbol-function 'project-current) (lambda (&rest _) 'proj))
               ((symbol-function 'project-root) (lambda (_) root)))
@@ -2341,6 +3106,10 @@
     (let ((org-default-folder chat-root)
           (gptel-default-mode 'org-mode))
       (with-current-buffer buf (gptel-persist-history 0 0))
+      (expect (directory-files (expand-file-name "gptel" chat-root) nil "\\`[^.]")
+              :to-have-same-items-as
+              (directory-files (expand-file-name "gptel" chat-root) nil
+                               "\\`gptel-[0-9]\\{4\\}-[0-9][0-9]-[0-9][0-9]-[0-9:]+\\.org\\'"))
       (expect (length (directory-files (expand-file-name "gptel" chat-root)
                                        nil "\\`gptel-.*\\.org\\'"))
               :to-equal 1)))
@@ -2359,6 +3128,78 @@
         (gptel-persist-history 0 0))
       (expect (file-directory-p (expand-file-name "gptel" chat-root))
               :to-be nil))))
+
+(describe "gptel-quick-question-buffer"
+  :var (root quick)
+  (before-each
+    (defvar org-default-folder nil)
+    (setq root (make-temp-file "gptel-quick" t)
+          quick (expand-file-name "gptel/quick.org" root))
+    (make-directory (file-name-directory quick))
+    (with-temp-file quick (insert "* one\n* two\n"))
+    (spy-on 'org-goto-bottommost-heading)
+    (spy-on 'org-narrow-to-subtree)
+    (spy-on 'gptel-mode))
+  (after-each
+    (when-let* ((buf (find-buffer-visiting quick)))
+      (with-current-buffer buf (set-buffer-modified-p nil))
+      (kill-buffer buf))
+    (delete-directory root t))
+
+  (cl-flet ((open ()
+              (let ((org-default-folder root))
+                (save-current-buffer
+                  (save-window-excursion (gptel-quick-question-buffer))))))
+
+    (it "opens the inbox chat at its last heading in gptel-mode"
+      (open)
+      (expect (find-buffer-visiting quick) :to-be-truthy)
+      (expect 'org-goto-bottommost-heading :to-have-been-called)
+      (expect 'org-narrow-to-subtree :to-have-been-called)
+      (expect 'gptel-mode :to-have-been-called-with 1))
+
+    (it "leaves an inbox with unsaved edits where it is"
+      (open)
+      (with-current-buffer (find-buffer-visiting quick) (insert "draft"))
+      (spy-calls-reset 'org-goto-bottommost-heading)
+      (spy-calls-reset 'gptel-mode)
+      (open)
+      (expect 'org-goto-bottommost-heading :not :to-have-been-called)
+      (expect 'gptel-mode :not :to-have-been-called))))
+
+(describe "gptel-log-find"
+  :var (seen)
+  (before-each
+    (defvar org-default-folder nil)
+    ;; consult's defcustoms, special once consult loads, as the command expects
+    (defvar consult-ripgrep-args "rg")
+    (defvar consult-async-min-input 3)
+    (setq seen nil)
+    (spy-on 'consult-ripgrep :and-call-fake
+            (lambda (dir initial)
+              (setq seen (list dir initial consult-ripgrep-args consult-async-min-input)))))
+
+  (cl-flet ((find-from (text pos &optional mark)
+              (with-temp-buffer
+                (insert text)
+                (goto-char pos)
+                (let ((org-default-folder "/notes")
+                      (consult-ripgrep-args "rg --null")
+                      (consult-async-min-input 3)
+                      (transient-mark-mode t))
+                  (when mark (push-mark mark t t))
+                  (with-fake-feature 'consult (gptel-log-find))))
+              seen))
+
+    (it "greps the chat folder, newest first, for the symbol at point"
+      (expect (find-from "some-symbol" 3)
+              :to-equal '("/notes/gptel" "some-symbol" "rg --null --sortr=modified" 0)))
+
+    (it "greps for the active region"
+      (expect (cadr (find-from "pick these words" 11 6)) :to-equal "these"))
+
+    (it "matches every line when nothing is at point"
+      (expect (cadr (find-from "" 1)) :to-equal "^"))))
 
 (describe "gptel-refresh-models"
   :var (claude copilot)
@@ -2388,3 +3229,6 @@
       (with-fake-feature 'gptel
         (expect (gptel-refresh-models)
                 :to-equal "Models: Copilot failed, Claude-OAuth 2")))))
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

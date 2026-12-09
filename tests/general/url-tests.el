@@ -8,6 +8,8 @@
 (require 'buttercup)
 (require 'org)
 (require 'bug-reference)
+(require 'test-check)
+(require 'spec-test)
 
 ;; github-url->bug-reference (git module) backs the bug-reference renderer;
 ;; the git module's installer supplies the production bug-reference regexp.
@@ -47,7 +49,9 @@ in - and the state a bare `with-temp-buffer' never reaches.  The mode is
 enabled before the settings so auto-setup cannot outvote the regexp."
   (declare (indent 2))
   `(let ((bug-reference-bug-regexp bug-reference-bug-regexp)
-         (bug-reference-url-format bug-reference-url-format))
+         (bug-reference-url-format bug-reference-url-format)
+         ;; auto-setup asks git for the remote url on every buffer
+         (bug-reference-auto-setup-functions nil))
      (with-temp-buffer
        (funcall (or ,mode #'fundamental-mode))
        (insert ,text)
@@ -137,7 +141,37 @@ enabled before the settings so auto-setup cannot outvote the regexp."
   (it "types a url inside a markdown link as markdown, not plain"
     (with-live-buffer #'markdown-mode "pre [x](https://example.com) post"
       (search-forward "example")
-      (expect (car (url-get-link-type)) :to-equal 'markdown))))
+      (expect (car (url-get-link-type)) :to-equal 'markdown)))
+
+  (it "types an org link from the second line of its description"
+    (with-live-buffer #'org-mode "pre [[https://example.com][two\nlines]] post"
+      (search-forward "lines")
+      (expect (url-get-link-type)
+              :to-equal (cons 'org-mode (cons 5 (+ 5 (length "[[https://example.com][two\nlines]]")))))))
+
+  (it "types a markdown link from the second line of its label"
+    (with-live-buffer #'markdown-mode "pre [two\nlines](https://example.com) post"
+      (search-forward "lines")
+      (expect (car (url-get-link-type)) :to-equal 'markdown)))
+
+  (it "leaves an org link to anything but the web untyped"
+    (with-live-buffer #'org-mode "pre [[id:abc-123][a note]] post"
+      (search-forward "abc")
+      (expect (url-get-link-type) :to-be nil))))
+
+(describe "embark-target-RFC-number-at-point"
+  (it "targets every spelling of an RFC number with its bounds"
+    (dolist (rfc '("RFC 1234" "rfc-12" "RFC123" "rFc7"))
+      (with-temp-buffer
+        (insert "see " rfc " now")
+        (goto-char 6)
+        (expect (embark-target-RFC-number-at-point)
+                :to-equal `(rfc-number ,rfc . (5 . ,(+ 5 (length rfc))))))))
+  (it "returns nil off an RFC number"
+    (with-temp-buffer
+      (insert "see RFC 1234 now")
+      (goto-char 2)
+      (expect (embark-target-RFC-number-at-point) :to-be nil))))
 
 (describe "embark-target-bug-reference-link-at-point"
   (it "targets an org/repo#N reference with its bounds"
@@ -221,7 +255,18 @@ enabled before the settings so auto-setup cannot outvote the regexp."
         (expect (plist-get parts :label) :to-equal "Ex ample")
         (expect (buffer-substring-no-properties
                  (plist-get parts :beg) (plist-get parts :end))
-                :to-equal "[[https://example.com][Ex ample]]")))))
+                :to-equal "[[https://example.com][Ex ample]]"))))
+
+  (it "gives a link without a description no label"
+    (with-live-buffer #'org-mode "pre [[https://example.com]] post"
+      (search-forward "example")
+      (expect (parse-org-link-at-point)
+              :to-equal '(:url "https://example.com" :label nil :beg 5 :end 28))))
+
+  (it "folds a description that spans lines into one line"
+    (with-live-buffer #'org-mode "pre [[https://example.com][ two\n  lines ]] post"
+      (search-forward "two")
+      (expect (plist-get (parse-org-link-at-point) :label) :to-equal "two lines"))))
 
 (describe "parse-plain-link-at-point"
   (it "reads the url written in the buffer, not the one a reference implies"
@@ -467,3 +512,147 @@ enabled before the settings so auto-setup cannot outvote the regexp."
       (search-forward "#12")
       (expect (link->link-bug-reference) :to-throw 'user-error)
       (expect (buffer-string) :to-equal "fix agzam/foo#12 soon"))))
+
+;;; the odd ones out
+
+(describe "link-org->roam-heading"
+  (it "turns the link into a heading titled by its description"
+    (with-live-buffer #'org-mode "[[https://example.com][Ex ample]]"
+      (search-forward "Ex")
+      (cl-letf (((symbol-function 'org-id-new) (lambda (&rest _) "id-1")))
+        (link-org->roam-heading))
+      (expect (buffer-string)
+              :to-equal (concat "* Ex ample\n:PROPERTIES:\n:id:       id-1\n"
+                                ":roam_refs: https://example.com\n:END:\n"))))
+  (it "titles the heading by the url when the link has no description"
+    (with-live-buffer #'org-mode "[[https://example.com]]"
+      (search-forward "example")
+      (cl-letf (((symbol-function 'org-id-new) (lambda (&rest _) "id-1")))
+        (link-org->roam-heading))
+      (expect (car (split-string (buffer-string) "\n"))
+              :to-equal "* https://example.com"))))
+
+(describe "open-link-in-vlc"
+  (it "opens a file link in VLC"
+    (with-live-buffer #'org-mode "[[file:/tmp/no-such.mp4]]"
+      (search-forward "tmp")
+      (spy-on 'shell-command)
+      (open-link-in-vlc)
+      (expect (spy-calls-all-args 'shell-command)
+              :to-equal '(("open -a VLC \"/tmp/no-such.mp4\"")))))
+  (it "autostarts the playlist of a directory link"
+    (let ((dir (make-temp-file "vlc-probe" t)))
+      (unwind-protect
+          (with-live-buffer #'org-mode (format "[[file:%s]]" dir)
+            (search-forward "vlc-probe")
+            (spy-on 'shell-command)
+            (open-link-in-vlc)
+            (expect (spy-calls-all-args 'shell-command)
+                    :to-equal `((,(format "open -a VLC \"%s\" --args --playlist-autostart"
+                                          dir)))))
+        (delete-directory dir)))))
+
+;;; round trips
+
+(s/def :link/url stringp)
+(s/def :link/label (s/nilable stringp))
+(s/def :link/beg natnump)
+(s/def :link/end natnump)
+(s/def :link/parts (s/keys :req-un [:link/url :link/label :link/beg :link/end]))
+
+(defconst url-tests-word-gen (gen/not-empty gen/string-alphanumeric))
+
+(defconst url-tests-url-gen
+  (gen/let [host url-tests-word-gen
+            path (gen/vector url-tests-word-gen 0 3)]
+    (concat "https://" host ".com" (mapconcat (lambda (s) (concat "/" s)) path "")))
+  "Web urls that thingatpt sees whole.")
+
+(defconst url-tests-label-gen
+  (gen/fmap (lambda (words) (string-join words " "))
+            (gen/vector url-tests-word-gen 1 3))
+  "Labels of single-spaced words, the form a parsed label comes back in.")
+
+(defun url-tests-parse-at (parse offset)
+  "Move OFFSET chars into the link after \"pre \", check what PARSE reads there."
+  (goto-char (+ 5 (mod offset (- (point-max) 10))))
+  (let ((parts (funcall parse)))
+    (expect parts :to-conform-to :link/parts)
+    (expect (buffer-substring-no-properties (plist-get parts :beg) (plist-get parts :end))
+            :to-equal (buffer-substring-no-properties 5 (- (point-max) 5)))
+    parts))
+
+(describe "link conversions round-trip"
+  (it "plain -> org -> plain"
+    (tc/checking "plain org plain" (:num-tests 50 :max-size 10)
+        [url url-tests-url-gen
+         title (gen/one-of [(gen/return nil) url-tests-label-gen])
+         offset gen/nat]
+      (with-live-buffer #'org-mode (concat "pre " url " post")
+        (url-tests-parse-at #'parse-plain-link-at-point offset)
+        (with-title-stubs nil title
+          (link-plain->link-org-mode))
+        (expect (buffer-string)
+                :to-equal (if title
+                              (format "pre [[%s][%s]] post" url title)
+                            (format "pre [[%s]] post" url)))
+        (expect (plist-get (url-tests-parse-at #'parse-org-link-at-point offset) :label)
+                :to-equal title)
+        (link-org->link-plain)
+        (expect (buffer-string) :to-equal (concat "pre " url " post")))))
+
+  (it "plain -> markdown -> plain"
+    (tc/checking "plain markdown plain" (:num-tests 50 :max-size 10)
+        [url url-tests-url-gen
+         title (gen/one-of [(gen/return nil) url-tests-label-gen])
+         offset gen/nat]
+      (with-markdown-stub
+        (with-live-buffer #'markdown-mode (concat "pre " url " post")
+          (url-tests-parse-at #'parse-plain-link-at-point offset)
+          (with-title-stubs nil title
+            (link-plain->link-markdown))
+          (expect (buffer-string)
+                  :to-equal (if title
+                                (format "pre [%s](%s) post" title url)
+                              (format "pre <%s> post" url)))
+          (expect (url-tests-parse-at #'parse-markdown-link-at-point offset)
+                  :to-equal (list :url url :label title :beg 5 :end (- (point-max) 5)))
+          (link-markdown->link-plain)
+          (expect (buffer-string) :to-equal (concat "pre " url " post"))))))
+
+  (it "org -> markdown -> org keeps the url and the label"
+    (tc/checking "org markdown org" (:num-tests 50 :max-size 10)
+        [url url-tests-url-gen
+         label url-tests-label-gen
+         offset gen/nat]
+      (let ((original (format "pre [[%s][%s]] post" url label)))
+        (with-markdown-stub
+          (with-live-buffer #'org-mode original
+            (url-tests-parse-at #'parse-org-link-at-point offset)
+            (with-title-stubs nil nil
+              (link-org->link-markdown)
+              (expect (buffer-string) :to-equal (format "pre [%s](%s) post" label url))
+              (url-tests-parse-at #'parse-markdown-link-at-point offset)
+              (link-markdown->link-org-mode))
+            (expect (buffer-string) :to-equal original))))))
+
+  (it "bug reference -> plain -> bug reference"
+    (tc/checking "reference plain reference" (:num-tests 50 :max-size 10)
+        [org url-tests-word-gen
+         repo url-tests-word-gen
+         n gen/nat
+         offset gen/nat]
+      (let ((ref (format "%s/%s#%d" org repo n)))
+        (cl-letf (((symbol-function 'bug-reference-github-resolve-url) #'identity))
+          (with-live-buffer nil (concat "pre " ref " post")
+            (expect (url-tests-parse-at #'parse-bug-reference-at-point offset)
+                    :to-equal (list :url (format "https://github.com/%s/%s/issues/%d" org repo n)
+                                    :label nil :beg 5 :end (- (point-max) 5)))
+            (link-bug-reference->link-plain)
+            (url-tests-parse-at #'parse-plain-link-at-point offset)
+            (link-plain->link-bug-reference)
+            (expect (buffer-string) :to-equal (concat "pre " ref " post"))))))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

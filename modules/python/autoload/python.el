@@ -16,14 +16,16 @@
   "Insert an ipdb breakpoint."
   (interactive)
   (python-indent-line)
-  (insert "import ipdb; ipdb.set_trace()\n")
-  (python-indent-line)
-  ;; When you hit 'n' (next) in the debugger, it might skip over the
-  ;; next real line of code or behave unexpectedly, especially if the
-  ;; next line is a control flow statement (if, for, return, etc.)
-  ;; So, we need some dummy statement here
-  (insert "pass  # debugger\n")
-  (python-indent-line))
+  (let ((col (current-indentation)))
+    (insert "import ipdb; ipdb.set_trace()\n")
+    (indent-line-to col)
+    ;; When you hit 'n' (next) in the debugger, it might skip over the
+    ;; next real line of code or behave unexpectedly, especially if the
+    ;; next line is a control flow statement (if, for, return, etc.)
+    ;; So, we need some dummy statement here
+    (insert "pass  # debugger\n")
+    ;; python-indent-line would dedent the line after the pass
+    (indent-line-to col)))
 
 ;;;###autoload
 (defun python-edit-imports ()
@@ -32,9 +34,10 @@
   (save-mark-and-excursion
     (goto-char (point-min))
     ;; Skip shebang, encoding declarations, and module docstring
-    (while (or (looking-at "^#")
-               (looking-at "^\"\"\"")
-               (looking-at "^'''"))
+    (while (looking-at "^\\(#\\|\"\"\"\\|'''\\)")
+      (when (< 1 (length (match-string 1)))
+        (goto-char (match-end 0))
+        (search-forward (match-string 1) nil t))
       (forward-line))
     (let ((start (point))
           (end (point)))
@@ -44,19 +47,21 @@
                       (looking-at "^from ")
                       (looking-at "^[ \t]*$")  ; blank lines
                       (looking-at "^[ \t]*#"))) ; comments
-        (forward-line)
-        (unless (looking-at "^[ \t]*\\(#\\|$\\)")  ; Update end unless it's just comment/blank
-          (when (looking-at "^\\(import\\|from\\) ")
-            (setq end (line-end-position)))))
+        (when (looking-at "^\\(import\\|from\\) ")
+          (setq end (line-end-position)))
+        (forward-line))
       ;; If no imports found, position at a reasonable place
       (when (= start end)
         (goto-char start)
         (setq end (point)))
-      (let ((buf (edit-indirect-region start (1+ end) :display-buffer)))
+      (let ((buf (edit-indirect-region start (min (1+ end) (point-max))
+                                       :display-buffer)))
         (with-current-buffer buf
           (python-mode)
           (goto-char (point-max))
           (evil-insert-state)
+          ;; keymap-local-set alone would write into the shared python-mode-map
+          (use-local-map (make-composed-keymap nil (current-local-map)))
           (keymap-local-set "C-c C-k" #'edit-indirect-abort)
           (keymap-local-set "C-c C-c" #'edit-indirect-commit))))))
 
@@ -89,10 +94,10 @@
   "Format Python buffer/region with lsp or ruff."
   (interactive)
   (cond
-   ((and lsp-mode (use-region-p)
+   ((and (bound-and-true-p lsp-mode) (use-region-p)
          (lsp-feature? "textDocument/rangeFormatting"))
     (lsp-format-region))
-   ((and lsp-mode (lsp-feature? "textDocument/formatting"))
+   ((and (bound-and-true-p lsp-mode) (lsp-feature? "textDocument/formatting"))
     (lsp-format-buffer))
    (t (let* ((ruff-cmd (or ruff-cmd "uvx ruff format -"))
              (beg (if (use-region-p) (region-beginning) (point-min)))
@@ -130,11 +135,12 @@
   "Derive Python module from a file URI (for LSP definition results)."
   (when-let* ((path (lsp--uri-to-path uri)))
     (cond
+     ;; before lib/python: a virtualenv's site-packages sits under it
+     ((string-match ".*/site-packages/\\(.*\\)\\.pyi?$" path)
+      (python--path-to-dotted (match-string 1 path)))
      ((string-match ".*/lib/python[0-9.]+/\\(.*\\)\\.pyi?$" path)
       (python--path-to-dotted (match-string 1 path)))
      ((string-match ".*/typestubs[^/]*/stdlib/\\(.*\\)\\.pyi?$" path)
-      (python--path-to-dotted (match-string 1 path)))
-     ((string-match ".*/site-packages/\\(.*\\)\\.pyi?$" path)
       (python--path-to-dotted (match-string 1 path)))
      ((string-match "\\.pyi?$" path)
       (python--resolve-project-module path)))))

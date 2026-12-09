@@ -32,37 +32,55 @@
                (lambda (&rest _) 'parsed-by-json))
               :to-equal 'parsed-by-json))))
 
-(describe "lsp-booster--advice-final-command"
-  (before-each (setq lsp-use-plists t))
+(defun autoload-tests--final (cmd test? bins &optional plists)
+  "Run the final-command advice on CMD; BINS maps names to found paths.
+Return (RESULT MESSAGES)."
+  (let ((lsp-use-plists (if (eq plists :off) nil t))
+        (default-directory "/tmp/")
+        (msgs nil))
+    (cl-letf (((symbol-function 'executable-find)
+               (lambda (bin &rest _) (cdr (assoc bin bins))))
+              ((symbol-function 'message)
+               (lambda (fmt &rest args) (push (apply #'format fmt args) msgs))))
+      (list (lsp-booster--advice-final-command
+             (lambda (c _) (copy-sequence c)) cmd test?)
+            msgs))))
 
+(describe "lsp-booster--advice-final-command"
   (it "wraps the command when the booster binary exists"
     ;; json-rpc-connection (native jsonrpc) is undefined on 30.1 and this
     ;; 31 build - if a future Emacs defines it, the wrap branch dies by
     ;; design and this spec should fail loudly.
     (assume (not (functionp 'json-rpc-connection)))
-    (cl-letf (((symbol-function 'executable-find) (lambda (bin) bin)))
-      (let ((default-directory "/tmp/"))
-        (expect (lsp-booster--advice-final-command
-                 (lambda (cmd _) cmd) '("clojure-lsp") nil)
-                :to-equal '("emacs-lsp-booster" "clojure-lsp")))))
+    (expect (autoload-tests--final
+             '("clojure-lsp" "--stdio") nil
+             '(("emacs-lsp-booster" . "/bin/emacs-lsp-booster")
+               ("clojure-lsp" . "/opt/bin/clojure-lsp")))
+            :to-equal
+            '(("emacs-lsp-booster" "/opt/bin/clojure-lsp" "--stdio")
+              ("Using emacs-lsp-booster for (/opt/bin/clojure-lsp --stdio)!"))))
+
+  (it "keeps the command name when exec-path does not resolve it"
+    (assume (not (functionp 'json-rpc-connection)))
+    (expect (car (autoload-tests--final
+                  '("clojure-lsp") nil
+                  '(("emacs-lsp-booster" . "/bin/emacs-lsp-booster"))))
+            :to-equal '("emacs-lsp-booster" "clojure-lsp")))
 
   (it "passes through under test? (server presence checks)"
-    (cl-letf (((symbol-function 'executable-find) (lambda (bin) bin)))
-      (expect (lsp-booster--advice-final-command
-               (lambda (cmd _) cmd) '("clojure-lsp") t)
-              :to-equal '("clojure-lsp"))))
+    (expect (car (autoload-tests--final
+                  '("clojure-lsp") t
+                  '(("emacs-lsp-booster" . "/bin/emacs-lsp-booster"))))
+            :to-equal '("clojure-lsp")))
 
   (it "passes through without the booster binary"
-    (cl-letf (((symbol-function 'executable-find) (lambda (_) nil)))
-      (let ((default-directory "/tmp/"))
-        (expect (lsp-booster--advice-final-command
-                 (lambda (cmd _) cmd) '("clojure-lsp") nil)
-                :to-equal '("clojure-lsp")))))
+    (expect (autoload-tests--final '("clojure-lsp") nil
+                                   '(("clojure-lsp" . "/opt/bin/clojure-lsp")))
+            :to-equal '(("clojure-lsp") nil)))
 
   (it "passes through when plists are off (mismatch would break parsing)"
-    (setq lsp-use-plists nil)
-    (cl-letf (((symbol-function 'executable-find) (lambda (bin) bin)))
-      (let ((default-directory "/tmp/"))
-        (expect (lsp-booster--advice-final-command
-                 (lambda (cmd _) cmd) '("clojure-lsp") nil)
-                :to-equal '("clojure-lsp"))))))
+    (expect (car (autoload-tests--final
+                  '("clojure-lsp") nil
+                  '(("emacs-lsp-booster" . "/bin/emacs-lsp-booster"))
+                  :off))
+            :to-equal '("clojure-lsp"))))

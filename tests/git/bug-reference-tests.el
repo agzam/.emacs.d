@@ -7,6 +7,8 @@
                                   "helper.el")))
 (require 'buttercup)
 (require 'bug-reference)
+(require 'test-check)
+(require 'url-parse)
 
 (load-module-file "modules/git/autoload/bug-reference.el")
 
@@ -14,19 +16,74 @@
 ;; dynamic lets keep the setqs inside `init-bug-reference-mode-settings'
 ;; from leaking into later suites.
 
+(defvar bug-reference-default-org nil)
+
+(defmacro bug-reference-tests--fresh (&rest body)
+  "Run BODY with the settings unset, so only BODY's init call sets them."
+  `(let ((bug-reference-bug-regexp nil)
+         (bug-reference-url-format nil)
+         (saved-action (get 'bug-reference 'action)))
+     (put 'bug-reference 'action nil)
+     (unwind-protect (progn ,@body)
+       (put 'bug-reference 'action saved-action))))
+
 (describe "init-bug-reference-mode-settings"
   (it "installs a regexp matching org/repo#N references"
-    (let ((bug-reference-bug-regexp bug-reference-bug-regexp)
-          (bug-reference-url-format bug-reference-url-format))
+    (bug-reference-tests--fresh
       (init-bug-reference-mode-settings)
       (expect (string-match-p bug-reference-bug-regexp "see agzam/foo#12 there")
               :to-be-truthy)
       (expect (string-match-p bug-reference-bug-regexp "no reference here")
               :to-be nil)
       (expect bug-reference-url-format :to-be #'bug-reference-url-format-fn)))
+  (it "does not match a reference that starts inside a word"
+    (bug-reference-tests--fresh
+      (init-bug-reference-mode-settings)
+      (expect (string-match-p bug-reference-bug-regexp "naïve/repo#1") :to-be nil)))
   (it "wires an action onto the bug-reference button category"
-    (init-bug-reference-mode-settings)
-    (expect (get 'bug-reference 'action) :to-be #'bug-reference-button-action)))
+    (bug-reference-tests--fresh
+      (init-bug-reference-mode-settings)
+      (expect (get 'bug-reference 'action) :to-be #'bug-reference-button-action))))
+
+(defconst bug-reference-tests--name-gen
+  (gen/let [head (gen/elements (string-to-list "aZ09"))
+            tail (gen/list (gen/elements (string-to-list "aZ09_.-")))]
+    (apply #'string head tail)))
+
+(describe "bug-reference regexp and url round trip"
+  (it "recovers org, repo and number and builds their issue url"
+    (tc/checking "org/repo#N" (:num-tests 100 :max-size 10)
+        [org bug-reference-tests--name-gen
+         repo (gen/one-of [bug-reference-tests--name-gen
+                           (gen/fmap (lambda (s) (concat "." s))
+                                     bug-reference-tests--name-gen)])
+         n gen/nat
+         before (gen/elements '("" "see " "(" "fix: " "\n"))
+         after (gen/elements '("" " " ")" "." ", more"))]
+      (bug-reference-tests--fresh
+        (init-bug-reference-mode-settings)
+        (with-temp-buffer
+          (insert before org "/" repo "#" (number-to-string n) after)
+          (goto-char (point-min))
+          (expect (re-search-forward bug-reference-bug-regexp nil t) :to-be-truthy)
+          (expect (list (match-string 2) (match-string 3) (match-string 4))
+                  :to-equal (list org repo (number-to-string n)))
+          (let ((url (url-generic-parse-url (bug-reference-url-format-fn))))
+            (expect (url-host url) :to-equal "github.com")
+            (expect (url-filename url) :to-equal
+                    (format "/%s/%s/issues/%d" org repo n))))))))
+
+(describe "bug-reference-github-issue-url"
+  (it "falls back to the default org for a nil or blank org"
+    (let ((bug-reference-default-org "dflt"))
+      (expect (bug-reference-github-issue-url nil "r" "1")
+              :to-equal "https://github.com/dflt/r/issues/1")
+      (expect (bug-reference-github-issue-url "" "r" "1")
+              :to-equal "https://github.com/dflt/r/issues/1")
+      (expect (bug-reference-github-issue-url " " "r" "1")
+              :to-equal "https://github.com/dflt/r/issues/1")
+      (expect (bug-reference-github-issue-url "o" "r" "1")
+              :to-equal "https://github.com/o/r/issues/1"))))
 
 (describe "bug-reference-url-format-fn"
   (it "builds the GitHub issue url from the match"
@@ -48,13 +105,14 @@
   (it "swaps /issues/ for the API html_url when the number is a pull request"
     (let (calls)
       (cl-letf (((symbol-function 'ghub-get)
-                 (lambda (resource &rest _)
-                   (push resource calls)
+                 (lambda (&rest args)
+                   (push args calls)
                    '((html_url . "https://github.com/agzam/github-topics/pull/4")))))
         (expect (bug-reference-github-resolve-url
                  "https://github.com/agzam/github-topics/issues/4")
                 :to-equal "https://github.com/agzam/github-topics/pull/4")
-        (expect calls :to-equal '("/repos/agzam/github-topics/issues/4")))))
+        (expect calls :to-equal
+                '(("/repos/agzam/github-topics/issues/4" nil :auth forge))))))
   (it "keeps the url when the number is a real issue"
     (cl-letf (((symbol-function 'ghub-get)
                (lambda (&rest _)
@@ -155,3 +213,7 @@
             (overlay-put ov 'bug-reference-url "https://example.test/12"))
           (push-button (match-beginning 0))))
       (expect browsed :to-equal "https://example.test/12"))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

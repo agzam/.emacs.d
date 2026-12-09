@@ -9,6 +9,10 @@
 (require 'transient)
 (require 'transient-bypass)
 
+(defvar evil-normal-state-map)
+(defvar evil-motion-state-map)
+(defvar evil-visual-state-map)
+
 ;; A minimal prefix fixture with two explicit keys: enough to exercise the
 ;; layout walker and the conflict guard without pulling any module deps.
 (transient-define-prefix transient-bypass-tests--fixture ()
@@ -45,4 +49,34 @@
       (expect (transient-bypass-tests--suffix-prop sfx :command) :to-be 'ignore)))
   (it "rejects keys that collide with the static layout"
     (expect (transient-bypass-keys 'transient-bypass-tests--fixture '("v"))
-            :to-throw 'error)))
+            :to-throw 'error))
+  (it "rejects a (KEY TRANSIENT?) spec whose key collides"
+    (expect (transient-bypass-keys 'transient-bypass-tests--fixture '(("V" t)))
+            :to-throw 'error))
+  (it "describes each suffix by its key"
+    (let ((sfx (car (transient-bypass-keys
+                     'transient-bypass-tests--fixture '(("j" t))))))
+      (expect (transient-bypass-tests--suffix-prop sfx :description) :to-equal "j")))
+  (it "replays an exiting key through general's key simulation"
+    (let* ((sfx (car (transient-bypass-keys
+                      'transient-bypass-tests--fixture '("d"))))
+           (simulated nil))
+      (cl-letf (((symbol-function 'general--simulate-keys)
+                 (lambda (&rest args) (setq simulated args))))
+        (funcall (transient-bypass-tests--suffix-prop sfx :command)))
+      (expect simulated :to-equal '(nil "d"))))
+  (it "runs a staying key's command from the first evil state map that binds it"
+    (let* ((sfx (car (transient-bypass-keys
+                      'transient-bypass-tests--fixture '(("j" t)))))
+           (called nil)
+           (visual (make-sparse-keymap))
+           (evil-normal-state-map (make-sparse-keymap))
+           (evil-motion-state-map (make-sparse-keymap))
+           (evil-visual-state-map visual))
+      (define-key visual "j" (lambda () (interactive) (setq called 'visual)))
+      (cl-letf (((symbol-function 'general--simulate-keys)
+                 (lambda (&rest _) (setq called 'simulated))))
+        (with-temp-buffer
+          (use-local-map (make-sparse-keymap))
+          (funcall (transient-bypass-tests--suffix-prop sfx :command))))
+      (expect called :to-be 'visual))))

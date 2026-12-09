@@ -64,7 +64,6 @@
                           (treemacs-icon-for-file file)))
                   ;; skip lines that already carry an icon
                   (icon? (save-excursion
-                           (goto-char (line-end-position))
                            (re-search-backward "  \\s-*" (line-beginning-position) t)
                            (get-text-property (point) 'display))))
              (unless icon? (insert icon))))

@@ -6,6 +6,7 @@
           (locate-dominating-file (or load-file-name buffer-file-name)
                                   "helper.el")))
 (require 'buttercup)
+(require 'cl-lib)
 
 (load-module-file "scripts/check-root.el")
 
@@ -68,4 +69,43 @@
     (let ((dir (check-root-tests--repo "README.md")))
       (unwind-protect
           (expect (check-root-strays dir) :to-equal nil)
+        (delete-directory dir t)))))
+
+(defun check-root-tests--main (dir &optional arg)
+  "Run `check-root-main' with ARG from `default-directory' DIR.
+Return (EXIT-CODE . MESSAGES), messages in the order they were sent."
+  (let ((default-directory dir) messages)
+    (cl-letf (((symbol-function 'message)
+               (lambda (fmt &rest args) (push (apply #'format fmt args) messages)))
+              ((symbol-function 'kill-emacs)
+               (lambda (code) (throw 'check-root-tests--exit code))))
+      (let ((code (catch 'check-root-tests--exit (check-root-main arg) 'returned)))
+        (cons code (nreverse messages))))))
+
+(describe "check-root-main"
+  (it "exits 0 with a clean message when nothing strays"
+    (let ((dir (check-root-tests--repo "init.el")))
+      (unwind-protect
+          (expect (check-root-tests--main "/" dir)
+                  :to-equal '(0 "check-root: clean"))
+        (delete-directory dir t))))
+
+  (it "scans `default-directory' when given no DIR"
+    (let ((dir (check-root-tests--repo "init.el")))
+      (unwind-protect
+          (progn
+            (make-directory (expand-file-name "elpa" dir))
+            (expect (car (check-root-tests--main dir)) :to-equal 1))
+        (delete-directory dir t))))
+
+  (it "lists every stray and exits 1"
+    (let ((dir (check-root-tests--repo "init.el")))
+      (unwind-protect
+          (progn
+            (make-directory (expand-file-name "elpa" dir))
+            (write-region "" nil (expand-file-name "recentf" dir) nil 'silent)
+            (expect (check-root-tests--main "/" dir)
+                    :to-equal
+                    '(1 "Stray entries at the config root:" "  elpa" "  recentf"
+                        "\nSomething ran Emacs without --init-directory pointing at a sandbox.")))
         (delete-directory dir t)))))

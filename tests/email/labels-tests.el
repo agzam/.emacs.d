@@ -6,6 +6,8 @@
           (locate-dominating-file (or load-file-name buffer-file-name)
                                   "helper.el")))
 (require 'buttercup)
+(require 'test-check)
+(require 'spec-test)
 
 (defvar gmail-maildir "/nonexistent-labels-tests/")
 (defvar news-maildir "/nonexistent-labels-tests-news/")
@@ -25,6 +27,38 @@
 (load-module-file "modules/email/autoload/marks.el")
 (load-module-file "modules/email/autoload/labels.el")
 (load-module-file "modules/email/autoload/sync.el")
+
+;; a message of `notmuch show --format=sexp', as `mail-label-copies' reads it
+(s/def :notmuch/id stringp)
+(s/def :notmuch/filename (s/or :one stringp :many (s/coll-of stringp :min-count 1)))
+(s/def :notmuch/message (s/keys :req-un [:notmuch/id :notmuch/filename]))
+
+;; the remembered keys, as `mail-label-keys-file' keeps them
+(s/def :mail-label/keys
+  (s/coll-of (lambda (pair)
+               (and (consp pair) (stringp (car pair)) (stringp (cdr pair))
+                    (= 1 (length (cdr pair)))))))
+
+(s/def :mail-label/done-item
+  (s/with-gen
+   (s/cat :verb '(add remove) :group stringp :article natnump :result '(t shown))
+   ;; the cat's own generator makes vectors, and the code takes lists
+   (lambda ()
+     (gen/fmap (lambda (item) (append item nil))
+               (gen/tuple (gen/elements '(add remove))
+                          (gen/fmap (lambda (name) (concat "nnmaildir+gmail:" name))
+                                    (gen/not-empty gen/string-alphanumeric))
+                          gen/nat
+                          (gen/elements '(t shown)))))))
+
+(s/fdef mail-label-report
+  :args (s/cat :done (s/coll-of :mail-label/done-item :kind listp))
+  :ret stringp
+  ;; every change counted once
+  :fn (lambda (%)
+        (= (length (plist-get (plist-get % :args) :done))
+           (apply #'+ (mapcar (lambda (words) (string-to-number (nth 3 words)))
+                              (seq-partition (split-string (plist-get % :ret)) 4))))))
 
 (defconst labels-tests-today
   '("Inbox" "clojure" "emacs" "forwarded" "friends" "github" "Health" "job" "kids"
@@ -61,10 +95,50 @@
          (gnus-newsgroup-data-reverse nil))
      ,@body))
 
+(defconst labels-tests-keys
+  (sort (mapcar #'string (seq-difference (append (number-sequence ?a ?z) (number-sequence ?A ?Z)
+                                                 (number-sequence ?0 ?9))
+                                         '(?q ?l)))
+        #'string<)
+  "Every key a label can get.")
+
+(defconst labels-tests-name-gen
+  (gen/fmap (lambda (parts) (apply #'concat parts))
+            (gen/list (gen/elements '("a" "b" "e" "o" "q" "l" "x" "Z" "7" "-" " " "_"))))
+  "Label names of letters, digits and separators, q and l among them.")
+
+(describe "mail-label-sort-key"
+  (it "orders labels by their lowercase names"
+    ;; _ sorts between the capitals and the small letters
+    (expect (sort (mapcar #'labels-tests-group '("ab" "a_b")) :key #'mail-label-sort-key)
+            :to-equal (mapcar #'labels-tests-group '("a_b" "ab"))))
+  (it "puts the inbox before any label"
+    (expect (mail-label-sort-key mail-inbox-group) :to-equal "")))
+
 (describe "mail-label-key-candidates"
   (it "tries the first letters of the words, both shifted, then the other letters"
-    (expect (seq-take (mail-label-key-candidates "job-search") 6)
-            :to-equal '("j" "s" "J" "S" "b" "r")))
+    ;; consonants before vowels, each group shifted after
+    (expect (seq-take (mail-label-key-candidates "job-search") 18)
+            :to-equal '("j" "s" "J" "S" "b" "r" "c" "h" "o" "e" "a"
+                        "B" "R" "C" "H" "O" "E" "A")))
+  (it "offers every letter and digit but q and l, each once, whatever the name"
+    (tc/checking "every key once" (:num-tests 100 :max-size 20) [name labels-tests-name-gen]
+      (let ((keys (mail-label-key-candidates name)))
+        (expect (sort (copy-sequence keys) #'string<) :to-equal labels-tests-keys))))
+  (it "starts with the first initial that is not q or l, else the first one shifted"
+    (tc/checking "first key" (:num-tests 100 :max-size 20) [name labels-tests-name-gen]
+      (let ((initials (mapcar (lambda (word) (downcase (substring word 0 1)))
+                              (split-string name "[- _]+" t))))
+        (expect (car (mail-label-key-candidates name))
+                :to-equal (cond ((seq-find (lambda (key) (not (member key '("q" "l")))) initials))
+                                (initials (upcase (car initials)))
+                                (t "a"))))))
+  (it "skips the separators before the first word"
+    (expect (car (mail-label-key-candidates " job")) :to-equal "j")
+    (expect (car (mail-label-key-candidates "-job")) :to-equal "j"))
+  (it "offers a and A to a name without them"
+    (expect (seq-intersection '("a" "A") (mail-label-key-candidates "xyz"))
+            :to-equal '("a" "A")))
   (it "ends with every letter and digit, so a key is always left"
     (expect (length (mail-label-key-candidates "ab")) :to-equal (+ 26 26 10 -2)))
   (it "never offers q, which quits every menu, or l, which picks by name"
@@ -119,9 +193,64 @@
     (labels-tests-with-keys-file
       (let ((mail-label-keys '(("job" . "x"))))
         (mail-label-keys-for '("job" "kids")))
-      (expect (mail-label-remembered-keys) :to-equal '(("kids" . "k"))))))
+      (expect (mail-label-remembered-keys) :to-equal '(("kids" . "k")))))
+  (it "frees the key a label had before it was pinned to another"
+    (labels-tests-with-keys-file
+      (mail-label-keys-for '("job"))
+      (let* ((mail-label-keys '(("job" . "x")))
+             (keys (mail-label-keys-for '("job" "jazz"))))
+        (expect (cdr (assoc "jazz" keys)) :to-equal "j")
+        (expect (seq-count (lambda (pair) (equal (car pair) "job")) keys) :to-equal 1))))
+  (it "makes the directory of its file"
+    (let* ((dir (make-temp-file "labels-tests-dir" t))
+           (mail-label-keys-file (expand-file-name "state/keys.eld" dir))
+           (mail-label-keys nil))
+      (unwind-protect
+          (progn
+            (mail-label-keys-for '("job"))
+            (expect (mail-label-remembered-keys) :to-equal '(("job" . "j"))))
+        (delete-directory dir t))))
+  (it "keeps a one-character key per label name in its file"
+    (labels-tests-with-keys-file
+      (mail-label-keys-for labels-tests-today)
+      (expect (mail-label-remembered-keys) :to-conform-to :mail-label/keys))))
+
+(defun labels-tests-layout-width (widths rows)
+  "Width of the widest line when labels of WIDTHS fill ROWS rows of columns.
+Each column is as wide as its widest label, two spaces apart."
+  (let* ((columns (seq-partition (mapcar (lambda (width) (make-string width ?x)) widths) rows))
+         (column-widths (mapcar (lambda (column) (apply #'max (mapcar #'length column)))
+                                columns)))
+    (thread-last
+      (number-sequence 0 (1- rows))
+      (mapcar (lambda (row)
+                (string-trim-right
+                 (string-join (seq-mapn (lambda (column width)
+                                          (string-pad (or (nth row column) "") width))
+                                        columns column-widths)
+                              "  "))))
+      (mapcar #'length)
+      (apply #'max))))
 
 (describe "mail-label-rows-for"
+  (it "takes the fewest rows from three up whose lines fit, or one row per label"
+    (tc/checking "rows fit" (:num-tests 100 :max-size 20)
+        [widths (gen/list (gen/choose 1 30)) width (gen/choose 10 120)]
+      (let* ((rows (mail-label-rows-for widths width))
+             (least (max 1 (min 3 (length widths)))))
+        (expect (<= least rows (max least (length widths))) :to-be t)
+        (when (< rows (length widths))
+          (expect (labels-tests-layout-width widths rows) :not :to-be-greater-than width))
+        (when (< least rows)
+          (expect (labels-tests-layout-width widths (1- rows)) :to-be-greater-than width)))))
+  (it "keeps one row for no labels"
+    (expect (mail-label-rows-for nil 100) :to-equal 1))
+  (it "stops at one row per label, however narrow the window"
+    (expect (mail-label-rows-for (make-list 4 50) 10) :to-equal 4))
+  (it "keeps three rows while the columns and their gaps fill the window exactly"
+    ;; three columns of 10, two gaps of 2
+    (expect (mail-label-rows-for (make-list 9 10) 34) :to-equal 3)
+    (expect (mail-label-rows-for (make-list 9 10) 33) :to-equal 5))
   (it "keeps three rows while the columns fit"
     ;; today's labels, " k ✓ name", in the summary beside an article
     (expect (mail-label-rows-for (mapcar (lambda (name) (+ 5 (length name))) labels-tests-today)
@@ -137,6 +266,12 @@
         (expect (< 154 (+ (* 15 fewer) (* 2 (1- fewer)))) :to-be t))))
   (it "takes one row per label when there are fewer than three"
     (expect (mail-label-rows-for '(10 10) 154) :to-equal 2)))
+
+(describe "mail-label-held"
+  (it "says whether every message, some or none carry a label, one missing from the carriers too"
+    (let ((scope (mail-label-scope-make :articles '(1 2) :carriers '(("a" 1 2) ("b" 2)))))
+      (expect (mapcar (lambda (group) (mail-label-held scope group)) '("a" "b" "c"))
+              :to-equal '(all some none)))))
 
 (describe "mail-label-cycle"
   (it "cycles a label some messages have through on, off and back to some"
@@ -166,14 +301,49 @@
                   :want '(("a" . all) ("b" . none) ("c" . some)))))
       (expect (mail-label-items scope)
               :to-equal '((add "a" 2) (add "a" 3)
-                          (remove "b" 1) (remove "b" 2) (remove "b" 3))))))
+                          (remove "b" 1) (remove "b" 2) (remove "b" 3)))))
+  (it "adds a label to every message when no message carries it yet"
+    (expect (mail-label-items (mail-label-scope-make :articles '(1 2) :want '(("new" . all))))
+            :to-equal '((add "new" 1) (add "new" 2))))
+  (it "asks for the changes that leave each label on every message, on none, or as it was"
+    (tc/checking "items apply" (:num-tests 100 :max-size 10)
+        [articles (gen/fmap (lambda (articles) (sort articles #'<))
+                            (gen/set (gen/choose 1 5)))
+         states (gen/tuple (gen/elements '(all none some)) (gen/elements '(all none some))
+                           (gen/elements '(all none some)))
+         held (gen/tuple (gen/set (gen/choose 1 5)) (gen/set (gen/choose 1 5))
+                         (gen/set (gen/choose 1 5)))]
+      (let* ((groups '("a" "b" "c"))
+             (carriers (seq-mapn (lambda (group have) (cons group (seq-intersection have articles)))
+                                 groups (append held nil)))
+             (want (seq-mapn #'cons groups (append states nil)))
+             (items (mail-label-items (mail-label-scope-make :articles articles
+                                                             :carriers carriers :want want))))
+        (expect (seq-drop-while (lambda (item) (eq (car item) 'add)) items)
+                :to-equal (seq-filter (lambda (item) (eq (car item) 'remove)) items))
+        (expect (length items) :to-equal (length (seq-uniq items)))
+        (dolist (group groups)
+          (let* ((have (cdr (assoc group carriers)))
+                 (after (seq-reduce (pcase-lambda (now `(,verb ,_ ,article))
+                                      (if (eq verb 'add)
+                                          (cons article now)
+                                        (remove article now)))
+                                    (seq-filter (lambda (item) (equal (cadr item) group)) items)
+                                    have)))
+            (expect (sort (copy-sequence after) #'<)
+                    :to-equal (pcase (cdr (assoc group want))
+                                ('all articles)
+                                ('none nil)
+                                ('some (sort (copy-sequence have) #'<))))))))))
 
 (describe "mail-label-copies"
   (it "reads each message's files from notmuch, every id in one run"
-    (let (args)
+    (let ((gnus-search-notmuch-program "notmuch")
+          (gnus-search-notmuch-config-file "/notmuch/config")
+          args)
       (cl-letf (((symbol-function 'call-process)
-                 (lambda (_program _infile _buffer _display &rest rest)
-                   (setq args rest)
+                 (lambda (&rest call)
+                   (setq args call)
                    (insert "((((:id \"a@x\" :match t :filename (\"/m/gmail/job/cur/1\" \"/m/gmail/inbox/cur/2\")"
                            " :headers (:Subject \"s\")) ()))"
                            " (((:id \"b@x\" :match t :filename \"/m/gmail/kids/cur/3\") ())))")
@@ -182,7 +352,16 @@
                       (lambda (x y) (string< (car x) (car y))))
                 :to-equal '(("<a@x>" "/m/gmail/job/cur/1" "/m/gmail/inbox/cur/2")
                             ("<b@x>" "/m/gmail/kids/cur/3")))
-        (expect (car (last args)) :to-equal "id:\"a@x\" or id:\"b@x\""))))
+        (expect args :to-equal '("notmuch" nil (t nil) nil "--config=/notmuch/config"
+                                 "show" "--format=sexp" "--format-version=5" "--body=false"
+                                 "--entire-thread=false" "--exclude=false"
+                                 "id:\"a@x\" or id:\"b@x\"")))))
+  (it "reads the messages notmuch shows in the shape the fixtures have"
+    (dolist (message '((:id "a@x" :match t :filename ("/m/gmail/job/cur/1" "/m/gmail/inbox/cur/2")
+                            :headers (:Subject "s"))
+                       (:id "b@x" :match t :filename "/m/gmail/kids/cur/3")))
+      (expect message :to-conform-to :notmuch/message))
+    (expect '(:id "c@x" :match t) :not :to-conform-to :notmuch/message))
   (it "finds nothing in output that is not notmuch's"
     (cl-letf (((symbol-function 'call-process)
                (lambda (&rest _) (insert "/fixture/archive/cur/1\n") 0)))
@@ -258,7 +437,37 @@
               (let ((scope (mail-label-select nil)))
                 (expect (mail-label-scope-summary scope) :to-be summary)
                 (expect (mail-label-scope-articles scope) :to-equal '(7)))))
-        (kill-buffer summary)))))
+        (kill-buffer summary))))
+  (it "takes the thread of the message on screen outside the summary"
+    (let ((summary (generate-new-buffer " *labels-tests-summary*"))
+          at)
+      (unwind-protect
+          (with-temp-buffer
+            (cl-letf (((symbol-function 'mail-on-screen) (lambda () (cons summary 7)))
+                      ((symbol-function 'gnus-summary-goto-subject)
+                       (lambda (article &rest _) (setq at article)))
+                      ((symbol-function 'thread-articles-at-point)
+                       (lambda () (list at 8))))
+              (expect (mail-label-scope-articles (mail-label-select t)) :to-equal '(7 8))))
+        (kill-buffer summary))))
+  (it "refuses when the summary of the message on screen is gone"
+    (let ((summary (generate-new-buffer " *labels-tests-summary*")))
+      (kill-buffer summary)
+      (with-temp-buffer
+        (cl-letf (((symbol-function 'mail-on-screen) (lambda () (cons summary 7))))
+          (expect (mail-label-select nil) :to-throw 'user-error))))))
+
+(describe "label-mail"
+  (it "subscribes new folders, then opens the menu on the selection or its threads"
+    (let (calls)
+      (cl-letf (((symbol-function 'subscribe-mail-groups) (lambda () (push 'subscribe calls)))
+                ((symbol-function 'mail-label-select)
+                 (lambda (whole) (push (list 'select whole) calls) 'scope))
+                ((symbol-function 'mail-label-open) (lambda (scope) (push (list 'open scope) calls))))
+        (label-mail)
+        (label-mail-threads))
+      (expect (nreverse calls)
+              :to-equal '(subscribe (select nil) (open scope) subscribe (select t) (open scope))))))
 
 (describe "mail-label-description"
   (it "checks a label every message has, dashes one some have, and leaves the rest blank"
@@ -281,6 +490,7 @@
 (describe "mail-label-heading"
   (it "names what the menu acts on"
     (dolist (case '((t (1 2 3) "Labels: 3 marked messages")
+                    (t (4) "Labels: 1 marked message")
                     (nil (4) "Labels: the message on screen")
                     (nil (4 5) "Labels: 2 messages")))
       (let ((scope (mail-label-scope-make :marked (nth 0 case) :articles (nth 1 case))))
@@ -293,10 +503,16 @@
       (let* ((groups (cons mail-inbox-group
                            (mapcar #'labels-tests-group (cdr labels-tests-today))))
              (scope (mail-label-scope-make :groups groups)))
+        (spy-on 'mail-label-rows-for :and-call-through)
         (cl-letf (((symbol-function 'transient-scope) (lambda (&rest _) scope))
                   ((symbol-function 'window-body-width) (lambda (&rest _) 168)))
           (let* ((columns (mail-label-children nil))
                  (labels (butlast columns)))
+            ;; " k ✓ name" per label, beside the actions' column
+            (expect (spy-calls-args-for 'mail-label-rows-for 0)
+                    :to-equal (list (mapcar (lambda (name) (+ 5 (length name))) labels-tests-today)
+                                    (- 168 2 (length " + new label"))))
+            (expect (plist-get (cdr (car (aref (car columns) 2))) :transient) :to-be t)
             (expect (length labels) :to-equal 5)
             (dolist (column labels)
               (expect (length (aref column 2)) :to-be-less-than 4))
@@ -354,7 +570,50 @@
               :to-be 'all))
     (it "picks nothing for a name no label has"
       (pick "jbo")
-      (expect (mapcar #'cdr (mail-label-scope-want scope)) :to-equal '(none none all)))))
+      (expect (mapcar #'cdr (mail-label-scope-want scope)) :to-equal '(none none all)))
+    (it "asks by name in the menu's order"
+      (let (props)
+        (cl-letf (((symbol-function 'consult--read)
+                   (lambda (_candidates &rest rest) (setq props rest) "job")))
+          (mail-label-pick))
+        (expect (plist-get props :prompt) :to-equal "Label: ")
+        (expect (plist-member props :sort) :to-be-truthy)
+        (expect (plist-get props :sort) :to-be nil)))
+    (cl-flet ((pick-in-minibuffer (answer)
+                ;; what the minibuffer runs around the answer
+                (cl-letf (((symbol-function 'consult--read)
+                           (lambda (&rest _)
+                             (with-temp-buffer
+                               (run-hooks 'minibuffer-setup-hook)
+                               (run-hooks 'minibuffer-exit-hook))
+                             answer)))
+                  (mail-label-pick))))
+      (it "turns on every label Embark's select picked, and leaves no hook behind"
+        (let ((global (default-value 'minibuffer-exit-hook)))
+          (cl-letf (((symbol-function 'embark-selected-candidates)
+                     (lambda () '(mail-label "job" "Inbox"))))
+            (pick-in-minibuffer "kids"))
+          (expect (want "job") :to-be 'all)
+          (expect (want "kids") :to-be 'all)
+          (expect (alist-get mail-inbox-group (mail-label-scope-want scope) nil nil #'equal)
+                  :to-be 'all)
+          (expect (default-value 'minibuffer-exit-hook) :to-equal global)))
+      (it "turns the name typed on when Embark selected nothing, or is not there"
+        (cl-letf (((symbol-function 'embark-selected-candidates) (lambda () nil)))
+          (pick-in-minibuffer "job"))
+        (expect (want "job") :to-be 'all)
+        (cl-letf (((symbol-function 'embark-selected-candidates) nil))
+          (pick-in-minibuffer "kids"))
+        (expect (want "kids") :to-be 'none)))))
+
+(describe "mail-label-toggle"
+  (it "cycles the label of the key pressed"
+    (let ((scope (mail-label-scope-make :articles '(1) :want (list (cons "g" 'none)))))
+      (cl-letf (((symbol-function 'transient-scope) (lambda (&rest _) scope))
+                ((symbol-function 'transient-suffix-object)
+                 (lambda (&rest _) (mail-label-suffix :group "g"))))
+        (mail-label-toggle))
+      (expect (alist-get "g" (mail-label-scope-want scope) nil nil #'equal) :to-be 'all))))
 
 (describe "closing the label menu"
   :var (scope summary)
@@ -385,7 +644,30 @@
     (expect 'mail-label-items :to-have-been-called-times 1))
   (it "leaves another menu's closing alone"
     (run-hooks 'transient-exit-hook)
-    (expect 'mail-label-items :not :to-have-been-called)))
+    (expect 'mail-label-items :not :to-have-been-called))
+  (it "reads each label's state afresh in the summary and opens the menu on the scope"
+    (setf (mail-label-scope-want scope) '(("stale" . all)))
+    (let (asked setup)
+      (cl-letf (((symbol-function 'mail-label-groups)
+                 (lambda () (push (current-buffer) asked) '("a" "b" "c")))
+                ((symbol-function 'mail-label-carriers)
+                 (lambda (groups articles)
+                   (push (list groups articles) asked)
+                   '(("a" 1) ("b") ("c"))))
+                ((symbol-function 'transient-setup) (lambda (&rest args) (setq setup args))))
+        (mail-label-open scope))
+      (expect (nreverse asked) :to-equal (list summary '(("a" "b" "c") (1))))
+      (expect (mail-label-scope-groups scope) :to-equal '("a" "b" "c"))
+      (expect (mail-label-scope-carriers scope) :to-equal '(("a" 1) ("b") ("c")))
+      (expect (mail-label-scope-want scope) :to-equal '(("c" . none) ("b" . none) ("a" . all)))
+      (expect setup :to-equal (list 'mail-label-menu nil nil :scope scope))
+      (expect mail-label-pending :to-be scope)))
+  (it "says why applying failed, since it runs inside transient"
+    (setq mail-label-pending scope)
+    (let ((debug-on-error nil))
+      (cl-letf (((symbol-function 'mail-label-apply) (lambda (_) (error "Boom"))))
+        (mail-label-apply-pending)))
+    (expect 'message :to-have-been-called-with "Labels: %S" '(error "Boom"))))
 
 (describe "mail-label-copy-number"
   (it "answers nnmaildir's number for the copy"
@@ -415,12 +697,16 @@
                (lambda (n group method action)
                  (push (list n group method action gnus-newsgroup-processable
                              (eq (symbol-function 'gnus-group-get-new-news-this-group)
-                                 #'ignore))
+                                 #'ignore)
+                             ;; no stacked marks, no region, no chatter below level 4
+                             gnus-newsgroup-process-stack mark-active gnus-verbose)
                        calls))))
-      (let ((gnus-newsgroup-processable '(1 2 3)))
+      (let ((gnus-newsgroup-processable '(1 2 3))
+            (gnus-newsgroup-process-stack '((9)))
+            (mark-active t))
         (expect (mail-label-run 'add (labels-tests-group "job") 2) :to-be t)
         (expect gnus-newsgroup-processable :to-equal '(1 2 3)))
-      (expect calls :to-equal `((nil ,(labels-tests-group "job") nil copy (2) t)))))
+      (expect calls :to-equal `((nil ,(labels-tests-group "job") nil copy (2) t nil nil 4)))))
   (it "deletes the summary's own copy through Gnus"
     (cl-letf (((symbol-function 'mail-article-group) (lambda (_) (labels-tests-group "job")))
               ((symbol-function 'gnus-summary-delete-article)
@@ -456,7 +742,9 @@
                                  (add ,(labels-tests-group "job") 2 t)
                                  (add ,(labels-tests-group "job") 1 t)
                                  (add ,mail-inbox-group 1 t)))
-            :to-equal "added Inbox to 1, added job to 2, removed kids from 1")))
+            :to-equal "added Inbox to 1, added job to 2, removed kids from 1"))
+  (it "counts every change once, whatever changes ran"
+    (stest/checking 'mail-label-report '(:spec-test-check/opts (:num-tests 100)))))
 
 (describe "running label changes"
   :var (ran said limited summary)
@@ -502,6 +790,8 @@
                                   (add ,(labels-tests-group "job") 2))))
       (expect ran :to-be nil)
       (expect (timerp mail-label-timer) :to-be t)
+      ;; the next turn is due as soon as Emacs is free
+      (expect (time-less-p (timer--time mail-label-timer) (time-add nil 0.5)) :to-be t)
       (let ((mail-label-slice 10))
         (cancel-timer mail-label-timer)
         (mail-label-step))
@@ -511,8 +801,19 @@
     (let ((mail-label-slice 10))
       (mail-label-start (mail-label-job-make
                          :summary summary
-                         :items `((remove ,(labels-tests-group "job") 9))))
+                         :items `((add ,(labels-tests-group "kids") 1)
+                                  (remove ,(labels-tests-group "job") 9))))
       (expect limited :to-equal (list (list (list gnus-canceled-mark) 'reverse)))))
+  (it "redraws each changed group's line in the group buffer"
+    (spy-on 'gnus-buffer-live-p :and-return-value t)
+    (spy-on 'gnus-group-update-group)
+    (let ((mail-label-slice 10))
+      (mail-label-start (mail-label-job-make
+                         :summary summary
+                         :items `((add ,(labels-tests-group "job") 1)
+                                  (add ,(labels-tests-group "job") 2)))))
+    (expect (spy-calls-all-args 'gnus-group-update-group)
+            :to-equal (list (list (labels-tests-group "job") t))))
   (it "drops the rest when the summary is gone, and says so"
     (let ((mail-label-slice 10))
       (kill-buffer summary)
@@ -546,21 +847,28 @@
     (expect (mail-label-job-items (car started))
             :to-equal `((add ,(labels-tests-group "job") 2)))
     (expect (buffer-local-value 'gnus-newsgroup-processable summary) :to-equal '(9)))
-  (it "waits for a label nnmaildir does not hold yet"
+  (it "waits for every label nnmaildir does not hold yet, read ahead of the rest"
     (let ((scope (mail-label-scope-make
                   :summary summary :articles '(1)
-                  :want `((,(labels-tests-group "travel") . all))))
+                  :want `((,(labels-tests-group "travel") . all)
+                          (,(labels-tests-group "trips") . all))))
           loaded waiting)
-      (cl-letf (((symbol-function 'mail-group-loaded-p) (lambda (_) loaded))
-                ((symbol-function 'load-mail-groups) (lambda (groups &rest _) (push groups waiting)))
+      (cl-letf (((symbol-function 'mail-group-loaded-p) (lambda (group) (member group loaded)))
+                ((symbol-function 'load-mail-groups)
+                 (lambda (&rest args) (push args waiting)))
                 ((symbol-function 'wait-for-mail-load)
-                 (lambda (_key _what predicate action) (push (cons predicate action) waiting))))
+                 (lambda (key what predicate action)
+                   (push (list key what predicate action) waiting))))
         (mail-label-apply scope)
         (expect started :to-be nil)
-        (expect (cadr waiting) :to-equal (list (labels-tests-group "travel")))
-        (pcase-let ((`(,predicate . ,action) (car waiting)))
+        (expect (cadr waiting) :to-equal (list (mapcar #'labels-tests-group '("travel" "trips"))
+                                               t))
+        (pcase-let ((`(,key ,what ,predicate ,action) (car waiting)))
+          (expect (list key what) :to-equal '(labels "for the labels"))
           (expect (funcall predicate) :to-be nil)
-          (setq loaded t)
+          (setq loaded (list (labels-tests-group "travel")))
+          (expect (funcall predicate) :to-be nil)
+          (push (labels-tests-group "trips") loaded)
           (expect (funcall predicate) :to-be t)
           (funcall action)))
       (expect (length started) :to-equal 1)))
@@ -588,9 +896,11 @@
     (let ((gmail-maildir root)
           (gnus-message-archive-group "nnmaildir+gmail:sent")
           (scope (mail-label-scope-make :articles '(1) :want nil :carriers nil))
-          (read nil))
+          (read nil)
+          (prompted nil))
       (cl-letf (((symbol-function 'transient-scope) (lambda (&rest _) scope))
-                ((symbol-function 'read-string) (lambda (&rest _) " travel "))
+                ((symbol-function 'read-string)
+                 (lambda (prompt &rest _) (setq prompted prompt) " travel "))
                 ;; every folder Gnus lacks, the new one's topic included
                 ((symbol-function 'subscribe-mail-groups)
                  (lambda ()
@@ -606,9 +916,13 @@
       (expect subscribed :to-equal (list (labels-tests-group "travel")))
       ;; ahead of every other read, since the menu fills it next
       (expect read :to-equal (list (list (labels-tests-group "travel")) t))
+      (expect prompted :to-equal "New label: ")
       (expect (alist-get (labels-tests-group "travel") (mail-label-scope-want scope)
                          nil nil #'equal)
               :to-be 'all)
+      ;; no message carries it yet
+      (expect (assoc (labels-tests-group "travel") (mail-label-scope-carriers scope))
+              :to-equal (list (labels-tests-group "travel")))
       (expect (member (labels-tests-group "travel") (mail-label-scope-groups scope))
               :to-be-truthy)
       ;; the menu stays open, so closing it later applies the label
@@ -658,10 +972,12 @@
                  (lambda (name) (push (list 'make name) calls) (labels-tests-group name)))
                 ((symbol-function 'gnus-group-jump-to-group)
                  (lambda (group &rest _) (push (list 'jump group) calls)))
-                ((symbol-function 'message) #'ignore))
+                ((symbol-function 'message)
+                 (lambda (format &rest args) (push (apply #'format format args) calls))))
         (new-mail-label "travel"))
       (expect (nreverse calls)
-              :to-equal (list '(make "travel") (list 'jump (labels-tests-group "travel")))))))
+              :to-equal (list '(make "travel") (list 'jump (labels-tests-group "travel"))
+                              "Made label travel; the next sync takes it to Gmail")))))
 
 (describe "mail-label-change-problem"
   (it "takes a label, a nested one too"
@@ -991,6 +1307,10 @@ Each of LINES is (ARTICLE LEVEL): the thread's indent, the slot, the subject."
       (labels-tests-summary (labels-tests-group "lists") '((1 0) (6 0)))
       (draw-mail-labels (point-min) (point-max))
       (expect (labels-tests-shown 1) :to-equal '("Inbox" "job" "lists"))
+      ;; a space parts the chips from the subject
+      (expect (get-text-property (text-property-not-all (point-min) (point-max) 'mail-labels nil)
+                                 'display)
+              :to-match "lists  \\'")
       ;; a line with no labels takes no room
       (expect (labels-tests-shown 6) :to-be nil))
     (with-temp-buffer
@@ -1019,6 +1339,12 @@ Each of LINES is (ARTICLE LEVEL): the thread's indent, the slot, the subject."
       (setq-local gnus-newsgroup-name "nnmaildir+news:gmane.emacs.devel")
       (draw-mail-labels (point-min) (point-max))
       (expect 'mail-label-tables :not :to-have-been-called))))
+
+(describe "draw-mail-labels-h"
+  (it "draws the summary's labels through jit-lock from then on"
+    (with-temp-buffer
+      (draw-mail-labels-h)
+      (expect (memq #'draw-mail-labels jit-lock-functions) :to-be-truthy))))
 
 (defvar mail-live-collect-mode)
 
@@ -1068,9 +1394,14 @@ Each of LINES is (ARTICLE LEVEL): the thread's indent, the slot, the subject."
             (let ((timer mail-label-refresh-timer))
               (expect (timerp timer) :to-be t)
               (expect (timer--function timer) :to-be 'refresh-mail-labels)
+              (expect (time-less-p (timer--time timer) (time-add nil 0.5)) :to-be t)
               (refresh-mail-labels-soon '(1 2) "kids" "gmail" t)
               (expect mail-label-refresh-timer :to-be timer)))
         (when (timerp mail-label-refresh-timer)
           (cancel-timer mail-label-refresh-timer))))))
 
 ;;; labels-tests.el ends here
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

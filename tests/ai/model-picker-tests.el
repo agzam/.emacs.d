@@ -7,6 +7,8 @@
                                   "helper.el")))
 (require 'buttercup)
 (require 'cl-lib)
+(require 'test-check)
+(require 'spec-test)
 
 (load-module-file "modules/ai/autoload/model-picker.el")
 
@@ -60,7 +62,24 @@
 
   (it "drops a provider with no letter left"
     (expect (model-picker-narrowing-keys '("a" "a" "ab"))
-            :to-equal '((?a . "a") (?b . "ab")))))
+            :to-equal '((?a . "a") (?b . "ab"))))
+
+  (it "never keys a provider by the character after z"
+    (expect (model-picker-narrowing-keys '("a" "a{")) :to-equal '((?a . "a"))))
+
+  (it "gives distinct letter keys, each a pin or a letter of its provider"
+    (tc/checking "narrowing keys" (:num-tests 100 :max-size 10)
+      [providers (gen/set (gen/elements '("Claude-OAuth" "Copilot" "Ollama" "OpenAI"
+                                           "anthropic" "github-copilot" "Gemini" "Groq"
+                                           "x-1" "42")))]
+      (let ((keys (model-picker-narrowing-keys providers)))
+        (expect (length (seq-uniq (mapcar #'car keys))) :to-be (length keys))
+        (dolist (entry keys)
+          (expect (member (cdr entry) providers) :to-be-truthy)
+          (expect (or (equal (rassoc (cdr entry) model-picker-narrow-pins) entry)
+                      (and (<= ?a (car entry) ?z)
+                           (seq-contains-p (downcase (cdr entry)) (car entry))))
+                  :to-be-truthy))))))
 
 (describe "model-picker-group"
   :var (title)
@@ -145,13 +164,50 @@
             :to-equal '("Copilot:grok-#" 4 7)))
 
   (it "is nil for a model without a version"
-    (expect (model-picker-version "ollama/nomic-embed-text:latest") :to-be nil)))
+    (expect (model-picker-version "ollama/nomic-embed-text:latest") :to-be nil))
+
+  (it "splits any versioned name into a family that the version fills back in"
+    (tc/checking "version split" (:num-tests 100 :max-size 20)
+      [provider (gen/elements '("anthropic/" "Copilot:" ""))
+       word (gen/not-empty (gen/fmap (lambda (cs) (apply #'string cs))
+                                     (gen/list gen/char-alpha)))
+       parts (gen/vector (gen/choose 0 999) 1 3)
+       sep (gen/elements '("." "-"))
+       suffix (gen/elements '("" "-sol" ":latest"))]
+      (let* ((version (mapconcat #'number-to-string parts sep))
+             (name (concat provider word "-" version suffix))
+             (split (model-picker-version name)))
+        (expect (cdr split) :to-equal (append parts nil))
+        (expect (string-replace "#" version (car split)) :to-equal name))))
+
+  (it "meets its fdef on any string"
+    (stest/checking 'model-picker-version '(:spec-test-check/opts (:num-tests 100)))))
+
+(s/fdef model-picker-version
+  :args (s/cat :candidate stringp)
+  :ret (s/nilable (s/and consp
+                         (lambda (%) (stringp (car %)))
+                         (lambda (%) (seq-every-p #'natnump (cdr %))))))
 
 (defun model-picker-tests--listed (provider &rest models)
   "MODELS as eca lists them under PROVIDER."
   (mapcar (lambda (model) (concat provider "/" model)) models))
 
 (describe "model-picker-latest"
+  (it "keeps, in order, the entries no version of their family outranks"
+    (tc/checking "latest" (:num-tests 100 :max-size 10)
+      [models (gen/list (gen/tuple (gen/elements '("a/opus" "a/sonnet" "b/opus"))
+                                   (gen/choose 0 3) (gen/choose 0 3)))]
+      (let* ((name (lambda (m) (format "%s-%d.%d" (aref m 0) (aref m 1) (aref m 2))))
+             (outranks (lambda (x y) (and (equal (aref x 0) (aref y 0))
+                                          (or (< (aref y 1) (aref x 1))
+                                              (and (= (aref y 1) (aref x 1))
+                                                   (< (aref y 2) (aref x 2)))))))
+             (kept (seq-remove (lambda (m) (seq-some (lambda (o) (funcall outranks o m)) models))
+                               models)))
+        (expect (model-picker-latest (mapcar name models))
+                :to-equal (mapcar name kept)))))
+
   (it "keeps the newest version of each model"
     (expect (model-picker-latest
              (model-picker-tests--listed "github-copilot"
@@ -302,6 +358,29 @@ lexical in the spec that expands this."
         (expect (plist-get narrow :keys)
                 :to-equal '((?a . "Claude-OAuth") (?g . "Copilot"))))))
 
+  (it "loads consult before using it"
+    (with-temp-buffer
+      (let ((this-command 'eca-chat-select-model)
+            (minibuffer-completion-table '("anthropic/x"))
+            (minibuffer-completion-predicate nil)
+            required)
+        (model-picker-tests--with-consult-stub
+          (cl-letf* ((fake-require (symbol-function 'require))
+                     ((symbol-function 'require)
+                      (lambda (feature &rest args)
+                        (push feature required)
+                        (apply fake-require feature args))))
+            (model-picker-setup-h)))
+        (expect (memq 'consult required) :to-be-truthy))))
+
+  (it "keys only the providers, past a bare model name"
+    (with-temp-buffer
+      (let ((this-command 'eca-chat-select-model)
+            (minibuffer-completion-table '("solar" "anthropic/x"))
+            (minibuffer-completion-predicate nil))
+        (model-picker-tests--with-consult-stub (model-picker-setup-h))
+        (expect (plist-get narrow :keys) :to-equal '((?a . "anthropic"))))))
+
   (it "leaves any other command's minibuffer alone"
     (with-temp-buffer
       (let ((this-command 'find-file)
@@ -312,3 +391,7 @@ lexical in the spec that expands this."
         (expect minibuffer-completion-table :to-equal '("claude-opus-4-8" "claude-opus-5")))
       (expect narrow :to-be nil)
       (expect (local-variable-p 'completion-extra-properties) :to-be nil))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

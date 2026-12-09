@@ -13,11 +13,11 @@
 (defun buffer->piper-tts (buffer &optional model)
   "Sends given buffer content to piper-tts."
   (let* ((model (or model piper-voice-model))
-         (piper (executable-find "piper-tts"))
+         (piper (or (executable-find "piper-tts")
+                    (user-error "piper-tts executable not found.")))
          (tmp (make-temp-file "tts-input-"))
          (_ (with-temp-file tmp
               (insert-buffer-substring buffer))))
-    (unless piper (user-error "piper-tts executable not found."))
     (when (get-process "tts")
       (kill-process (get-process "tts")))
     (start-process
@@ -29,7 +29,8 @@
               "--sentence_silence 0.1 "
               "--output_raw | %s")
       (shell-quote-argument tmp)
-      piper model piper-player-command))
+      (shell-quote-argument piper) (shell-quote-argument model)
+      piper-player-command))
     (run-with-timer 2 nil (lambda (tfile) (delete-file tfile)) tmp)))
 
 ;;;###autoload

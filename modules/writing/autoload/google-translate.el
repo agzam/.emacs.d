@@ -6,6 +6,7 @@
 ;; loaddefs make this file lazy, so nothing loads before first use.
 (require 'google-translate)  ; pulls in google-translate-default-ui
 (require 'transient)
+(require 'thingatpt)
 (require 'cape nil t)
 
 ;;;###autoload

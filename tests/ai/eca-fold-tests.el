@@ -6,11 +6,13 @@
           (locate-dominating-file (or load-file-name buffer-file-name)
                                   "helper.el")))
 (require 'buttercup)
+(require 'test-check)
 
 ;; occult is absent here; the only entry point that reaches it is stubbed
-;; per spec, with the three-overlay fold it would build.
-(with-fake-feature 'occult
-  (load-module-file "modules/ai/autoload/eca-fold.el"))
+;; per spec, with the three-overlay fold it would build.  Provided for good,
+;; since mutante's workers load the module a second time.
+(provide 'occult)
+(load-module-file "modules/ai/autoload/eca-fold.el")
 
 ;; eca is absent too, and the fold command reads the symbol eca puts after
 ;; a finished tool call's label.
@@ -179,7 +181,50 @@ is `fold-test-fold-noise', and `occult-reveal-all' opens every fold."
       (let ((block (fold-test-prompt "a question\nover two lines")))
         (insert "next line\n")
         (expect (fold-test-lines (eca-chat--fold-block-region block))
-                :to-equal '(1 . 2))))))
+                :to-equal '(1 . 2)))))
+
+  (it "spans the whole line of a block that starts mid-line"
+    (with-temp-buffer
+      (insert "lead ")
+      (let ((block (fold-test-block "$ ls ✅ 0s")))
+        (insert "next line\n")
+        (expect (eca-chat--fold-block-region block)
+                :to-equal (cons (point-min)
+                                (save-excursion (goto-char (point-min)) (line-end-position)))))))
+
+  (it "ends at the line end of a block that has no content overlay"
+    (with-temp-buffer
+      (let ((ov (make-overlay (point) (point))))
+        (overlay-put ov 'eca-chat--expandable-content-id "id-1")
+        (insert "Thought 1s\nnext line\n")
+        (expect (eca-chat--fold-block-region ov) :to-equal '(1 . 11)))))
+
+  ;; eca deleting a block's text collapses both overlays onto one point
+  (it "stays on the line of a block whose text was deleted"
+    (with-temp-buffer
+      (insert "before\n")
+      (let* ((start (point))
+             (block (fold-test-block "$ ls ✅ 0s" nil "out")))
+        (insert "after\n")
+        (delete-region start (+ start (length "$ ls ✅ 0s\nout\n")))
+        (expect (eca-chat--fold-block-region block)
+                :to-equal (cons start (save-excursion (goto-char start) (line-end-position))))))))
+
+(defconst fold-test-chat-gen
+  (gen/list (gen/elements '(block expanded prompt injected blank prose)))
+  "Chats as the kinds of their parts, in buffer order.")
+
+(defun fold-test-build (parts)
+  "Insert PARTS as chat text; return (OVERLAY . KIND) for each block."
+  (seq-keep (lambda (part)
+              (pcase part
+                ('block (cons (fold-test-block "Thought 1s") part))
+                ('expanded (cons (fold-test-block "$ ls ✅ 0s" nil "out one\nout two") part))
+                ('prompt (cons (fold-test-prompt "a question") part))
+                ('injected (cons (fold-test-injected) part))
+                ('blank (insert "\n") nil)
+                ('prose (insert "Some prose.\n") nil)))
+            parts))
 
 (describe "eca-chat--fold-runs"
   (it "joins blocks separated only by blank lines and stops at prompts and prose"
@@ -205,6 +250,44 @@ is `fold-test-fold-noise', and `occult-reveal-all' opens every fold."
     (with-temp-buffer
       (insert "welcome\n")
       (expect (eca-chat--fold-runs) :to-be nil)))
+
+  (it "takes an expanded block that opens the stretch whole"
+    (with-temp-buffer
+      (fold-test-block "Subagent ✅ 3s" nil "line one\nline two")
+      (insert "\n")
+      (fold-test-block "Thought 1s")
+      (insert "The reply.\n")
+      (expect (mapcar #'fold-test-lines (eca-chat--fold-runs)) :to-equal '((1 . 5)))))
+
+  (it "joins a block that starts on the line the stretch ends on"
+    (with-temp-buffer
+      (let ((ov (make-overlay (point) (point))))
+        (overlay-put ov 'eca-chat--expandable-content-id "id-a")
+        (insert "Thought 1s "))
+      (fold-test-block "$ ls ✅ 0s" nil "out")
+      (insert "The reply.\n")
+      (expect (mapcar #'fold-test-lines (eca-chat--fold-runs)) :to-equal '((1 . 2)))))
+
+  (it "covers every block but the reader's prompts, in ordered stretches apart"
+    (tc/checking "fold runs" (:num-tests 100 :max-size 15)
+        [parts fold-test-chat-gen]
+      (with-temp-buffer
+        (let* ((blocks (fold-test-build parts))
+               (runs (eca-chat--fold-runs)))
+          (pcase-dolist (`(,ov . ,kind) blocks)
+            (let ((region (eca-chat--fold-block-region ov)))
+              (expect (and (seq-find (lambda (run)
+                                       (if (eq kind 'prompt)
+                                           (<= (car run) (car region) (cdr run))
+                                         (and (<= (car run) (car region))
+                                              (<= (cdr region) (cdr run)))))
+                                     runs)
+                           t)
+                      :to-be (not (eq kind 'prompt)))))
+          (seq-mapn (lambda (a b)
+                      (expect (< (cdr a) (car b)) :to-be t)
+                      (expect (string-blank-p (buffer-substring (cdr a) (car b))) :to-be nil))
+                    runs (cdr runs))))))
 
   ;; A background job reports through the chat as a user message.  It is
   ;; not the reader talking, so it folds like any other noise.
@@ -270,6 +353,22 @@ is `fold-test-fold-noise', and `occult-reveal-all' opens every fold."
         (fold-test-open-at-line 6)
         (expect (eca-chat-fold) :to-equal 1)
         (expect (fold-test-lines (car (last hidden))) :to-equal '(6 . 8)))))
+
+  (it "says how many stretches it folded when run as a command, and only then"
+    (with-temp-buffer
+      (fold-test-chat)
+      (spy-on 'message)
+      (fold-test-hiding hidden
+        (eca-chat-fold)
+        (cl-letf (((symbol-function 'called-interactively-p) (lambda (_kind) t)))
+          (fold-test-open-at-line 6)
+          (eca-chat-fold)
+          (eca-chat-reveal)
+          (eca-chat-fold)))
+      (expect (seq-filter (lambda (text) (string-prefix-p "Folded" text))
+                          (mapcar (lambda (args) (apply #'format args))
+                                  (spy-calls-all-args 'message)))
+              :to-equal '("Folded 1 stretch, auto-fold on" "Folded 4 stretches, auto-fold on"))))
 
   (it "arms eca-chat-auto-fold-mode"
     (with-temp-buffer
@@ -423,3 +522,7 @@ is `fold-test-fold-noise', and `occult-reveal-all' opens every fold."
     (expect (advice-member-p 'eca-chat-refold-after-protect-a
                              'eca-chat--protect-non-prompt)
             :to-be nil)))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

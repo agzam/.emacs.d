@@ -71,7 +71,34 @@
   (it "does not abort macro recording"
     (let ((doom-escape-hook nil)
           (defining-kbd-macro t))
-      (expect (doom/escape) :to-be nil))))
+      (expect (doom/escape) :to-be nil)))
+  (it "runs the escape hooks with quitting inhibited"
+    (let* ((seen 'unset)
+           (doom-escape-hook (list (lambda () (setq seen inhibit-quit) t))))
+      (doom/escape)
+      (expect seen :to-be t)))
+  (it "aborts an active minibuffer before any hook, naming the command when interactive"
+    (dolist (interactive '(nil interactive))
+      (let* ((aborted 0)
+             (ran nil)
+             (this-command 'probe)
+             (doom-escape-hook (list (lambda () (setq ran t) t))))
+        (cl-letf (((symbol-function 'minibuffer-window-active-p) (lambda (&rest _) t))
+                  ((symbol-function 'abort-recursive-edit)
+                   (lambda () (setq aborted (1+ aborted)))))
+          (doom/escape interactive))
+        (expect aborted :to-equal 1)
+        (expect ran :to-be nil)
+        (expect this-command :to-be (if interactive 'abort-recursive-edit 'probe)))))
+  (it "names keyboard-quit as the command only when called interactively"
+    (dolist (interactive '(nil interactive))
+      (let ((doom-escape-hook nil)
+            (quits 0)
+            (this-command 'probe))
+        (cl-letf (((symbol-function 'keyboard-quit) (lambda () (setq quits (1+ quits)))))
+          (doom/escape interactive))
+        (expect quits :to-equal 1)
+        (expect this-command :to-be (if interactive 'keyboard-quit 'probe))))))
 
 (describe "file-handling hooks"
   (it "registers the missing-directory creator"
@@ -104,7 +131,60 @@
         (let ((text-mode-local-vars-hook (list (lambda () (cl-incf ran)))))
           (text-mode)
           (doom-run-local-var-hooks-h)
-          (expect ran :to-equal 0))))))
+          (expect ran :to-equal 0)))))
+  (it "skips an indirect buffer of a temporary buffer"
+    (let* ((base (get-buffer-create " doom-defaults-probe-base"))
+           (indirect (make-indirect-buffer base "doom-defaults-probe-indirect"))
+           (ran 0))
+      (unwind-protect
+          (with-current-buffer indirect
+            (let ((text-mode-local-vars-hook (list (lambda () (cl-incf ran)))))
+              (text-mode)
+              (doom-run-local-var-hooks-h)
+              (expect ran :to-equal 0)))
+        (kill-buffer indirect)
+        (kill-buffer base))))
+  (it "defines and documents a mode's hook on first use"
+    (let ((hook 'doom-defaults-probe-mode-local-vars-hook)
+          (buf (get-buffer-create "doom-defaults-local-vars-doc-probe")))
+      (unwind-protect
+          (with-current-buffer buf
+            (setq major-mode 'doom-defaults-probe-mode)
+            (doom-run-local-var-hooks-h)
+            (expect (boundp hook) :to-be t)
+            (expect (symbol-value hook) :to-be nil)
+            (expect (get hook 'variable-documentation)
+                    :to-equal
+                    (concat "Hooks to run after file/dir local variables are set in "
+                            "`doom-defaults-probe-mode', well after "
+                            "`doom-defaults-probe-mode-hook'.\n\n"
+                            "These hooks are defined and executed by "
+                            "`doom-run-local-var-hooks-h'.")))
+        (kill-buffer buf)
+        (makunbound hook)
+        (put hook 'variable-documentation nil))))
+  (it "keeps a hook's own documentation"
+    (let ((hook 'doom-defaults-probe-mode-local-vars-hook)
+          (buf (get-buffer-create "doom-defaults-local-vars-doc-probe")))
+      (unwind-protect
+          (with-current-buffer buf
+            (put hook 'variable-documentation "Own doc.")
+            (setq major-mode 'doom-defaults-probe-mode)
+            (doom-run-local-var-hooks-h)
+            (expect (get hook 'variable-documentation) :to-equal "Own doc."))
+        (kill-buffer buf)
+        (makunbound hook)
+        (put hook 'variable-documentation nil)))))
+
+(describe "doom-run-local-var-hooks-maybe-h"
+  (it "runs the local-vars hooks only when local variables are disabled"
+    (dolist (case '((nil . 1) (t . 0) (:safe . 0)))
+      (let ((enable-local-variables (car case))
+            (runs 0))
+        (cl-letf (((symbol-function 'doom-run-local-var-hooks-h)
+                   (lambda () (setq runs (1+ runs)))))
+          (doom-run-local-var-hooks-maybe-h))
+        (expect runs :to-equal (cdr case))))))
 
 (describe "C-i / C-m translation hack"
   (it "installs key-translation dispatchers for the GUI-only events"

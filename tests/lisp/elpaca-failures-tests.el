@@ -57,6 +57,31 @@
     (expect (reverse elpaca-failures-tests--handled)
             :to-equal '(forge magit-gha-badge gh-notify)))
 
+  (it "hands REASON to every per-waiter call, and only waiter's own entry"
+    (let (calls)
+      (elpaca-resolve-fail-every-waiter-a
+       (lambda (&rest args)
+         (push (cons (gethash '(finished . ghub) elpaca--conditions) args) calls))
+       'finished 'ghub "ghub failed")
+      (expect (reverse calls)
+              :to-equal '(((forge) finished ghub "ghub failed")
+                          ((magit-gha-badge) finished ghub "ghub failed")
+                          ((gh-notify) finished ghub "ghub failed")))))
+
+  (it "calls FN once without a reason argument for a satisfied condition"
+    (let (calls)
+      (elpaca-resolve-fail-every-waiter-a
+       (lambda (&rest args) (push args calls)) 'finished 'ghub)
+      (expect calls :to-equal '((finished ghub)))
+      (expect (gethash '(finished . ghub) elpaca--conditions)
+              :to-equal '(forge magit-gha-badge gh-notify))))
+
+  (it "drops the condition even when FN signals before removing it"
+    (elpaca-resolve-fail-every-waiter-a
+     (lambda (&rest args) (signal 'elpaca-build-error args))
+     'finished 'ghub "ghub failed")
+    (expect (gethash '(finished . ghub) elpaca--conditions) :to-be nil))
+
   (it "is installed around elpaca-resolve"
     (expect (advice-member-p 'elpaca-resolve-fail-every-waiter-a 'elpaca-resolve)
             :to-be-truthy)))

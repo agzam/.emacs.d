@@ -7,6 +7,8 @@
                                   "helper.el")))
 (require 'buttercup)
 (require 'cl-lib)
+(require 'test-check)
+(require 'spec-test)
 
 ;; markdown-mode and gptel are absent from the batch tier.  The stand-in
 ;; parent turns read-only on like the real one, so the streaming specs prove
@@ -115,6 +117,41 @@ lots of noise
            (ticket-tldr-model 'model-a))
        ,@body)))
 
+(defmacro ticket-tldr-tests--recording-gptel-loads (log &rest body)
+  "Run BODY on the corpus at `root', pushing `require' onto LOG for each load of gptel."
+  (declare (indent 1))
+  `(cl-letf* ((real-require (symbol-function 'require))
+              ((symbol-function 'require)
+               (lambda (feature &optional filename noerror)
+                 (if (eq feature 'gptel)
+                     (push 'require ,log)
+                   (funcall real-require feature filename noerror)))))
+     (let ((llm-specs-dir root)
+           (ticket-tldr-prompt-file (expand-file-name "prompt.md" root))
+           (ticket-tldr-backend "Backend A")
+           (ticket-tldr-model 'model-a))
+       ,@body)))
+
+(s/def :ticket-tldr/date (lambda (%) (and (stringp %) (string-match-p "\\`[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}\\'" %))))
+(s/def :ticket-tldr/hash stringp)
+(s/def :ticket-tldr/model symbolp)
+(s/def :ticket-tldr/text stringp)
+(s/def :ticket-tldr/cache
+       (s/keys :req-un [:ticket-tldr/hash :ticket-tldr/model :ticket-tldr/date
+                        :ticket-tldr/text]))
+(s/def :ticket-tldr/status (s/nilable (lambda (%) (and (stringp %) (string-match-p "\\`[a-z-]+\\'" %)))))
+(s/def :ticket-tldr/touched (s/nilable :ticket-tldr/date))
+(s/def :ticket-tldr/input stringp)
+(s/def :ticket-tldr/facts
+       (s/keys :req-un [:ticket-tldr/status :ticket-tldr/touched :ticket-tldr/input]))
+
+(s/fdef ticket-tldr--log-entries
+  :args (s/cat :section stringp)
+  :ret (s/coll-of stringp)
+  :fn (lambda (%)
+        (seq-every-p (lambda (entry) (string-match-p "\\`[-*] " entry))
+                     (plist-get % :ret))))
+
 (describe "ticket-spec-files"
   :var (root)
   (before-each (setq root (ticket-tldr-tests--corpus)))
@@ -135,7 +172,54 @@ lots of noise
 
   (it "is empty for a ticket without a spec"
     (let ((llm-specs-dir root))
-      (expect (ticket-spec-files "XYZ-1") :to-be nil))))
+      (expect (ticket-spec-files "XYZ-1") :to-be nil)))
+
+  (it "lists no directory, even one named like a spec"
+    (make-directory (expand-file-name "org/ABC-123-dir.md" root) t)
+    (let ((llm-specs-dir root))
+      (expect (seq-filter #'file-directory-p (ticket-spec-files "ABC-123"))
+              :to-be nil))))
+
+(describe "ticket-spec--ticket-at-point"
+  (it "returns the ticket id at point without its text properties"
+    (with-temp-buffer
+      (insert (propertize "ABC-123" 'face 'bold))
+      (goto-char 2)
+      (let ((id (ticket-spec--ticket-at-point)))
+        (expect id :to-equal "ABC-123")
+        (expect (text-properties-at 0 id) :to-be nil))))
+
+  (it "takes no lowercase word for a ticket id"
+    (with-temp-buffer
+      (insert "utf-8")
+      (goto-char 2)
+      (expect (ticket-spec--ticket-at-point) :to-be nil)))
+
+  (it "finds a ticket id between words, and nothing in a word that is not one"
+    (tc/checking "ticket at point" (:num-tests 100 :max-size 10)
+        [project (gen/fmap (lambda (cs) (apply #'string ?Q cs))
+                           (gen/not-empty
+                            (gen/list (gen/elements (string-to-list "AZ09_")))))
+         number (gen/choose 0 99999)
+         lower gen/boolean]
+      (let ((word (format "%s-%d" (if lower (downcase project) project) number)))
+        (with-temp-buffer
+          (insert "see " word " now")
+          (goto-char 6)
+          (expect (ticket-spec--ticket-at-point)
+                  :to-equal (unless lower word)))))))
+
+(describe "ticket-spec--choose"
+  (it "asks for one of the files by name, and takes only a listed one"
+    (spy-on 'completing-read :and-return-value "org/repo/ABC-123.md")
+    (let ((llm-specs-dir "/corpus/"))
+      (expect (ticket-spec--choose "ABC-123" '("/corpus/org/repo/ABC-123.md"))
+              :to-equal "/corpus/org/repo/ABC-123.md"))
+    (let ((args (spy-calls-args-for 'completing-read 0)))
+      (expect (nth 0 args) :to-equal "ABC-123 spec: ")
+      (expect (all-completions "" (nth 1 args)) :to-equal '("org/repo/ABC-123.md"))
+      (expect (nth 2 args) :to-be nil)
+      (expect (nth 3 args) :to-be t))))
 
 (describe "ticket-spec--read-ticket"
   ;; always a prompt: embark answers the first one its action opens
@@ -235,7 +319,131 @@ lots of noise
     (ticket-tldr-tests--write root "org/repo/XYZ-1.md" "# XYZ-1\n\n## Synopsis\n\nshort\n")
     (let ((facts (ticket-tldr--read-spec (expand-file-name "org/repo/XYZ-1.md" root))))
       (expect (plist-get facts :status) :to-be nil)
-      (expect (plist-get facts :input) :to-match "\\`# XYZ-1\n\n## Synopsis"))))
+      (expect (plist-get facts :input) :to-match "\\`# XYZ-1\n\n## Synopsis")))
+
+  (it "sends the frontmatter once"
+    (let ((input (plist-get (ticket-tldr--read-spec spec) :input)))
+      (expect (length (split-string input "ticket: ABC-123")) :to-be 2)))
+
+  (it "leaves out every section after the full context"
+    (with-temp-file spec
+      (insert ticket-tldr-tests--spec "\n## Appendix\n\nmore noise\n"))
+    (expect (plist-get (ticket-tldr--read-spec spec) :input)
+            :not :to-match "more noise"))
+
+  (it "returns facts that conform to the facts spec"
+    (expect (ticket-tldr--read-spec spec) :to-conform-to :ticket-tldr/facts)))
+
+(describe "ticket-tldr--body-start"
+  (it "finds the end of the frontmatter wherever point is"
+    (with-temp-buffer
+      (insert "---\nstatus: x\n---\nbody\n")
+      (expect (ticket-tldr--body-start) :to-be 19)
+      (expect (point) :to-be (point-max))))
+
+  (it "starts the body at the buffer start when the text opens with no frontmatter"
+    (with-temp-buffer
+      (insert "# T\n---\nx\n---\ny\n")
+      (expect (ticket-tldr--body-start) :to-be 1)))
+
+  (it "starts the body at the buffer start when the frontmatter never closes"
+    (with-temp-buffer
+      (insert "---\nstatus: x\n")
+      (expect (ticket-tldr--body-start) :to-be 1)))
+
+  (it "returns the position right after the closing line of any frontmatter"
+    (tc/checking "body start" (:num-tests 100 :max-size 10)
+        [front (gen/list (gen/elements '("status: open" "title: a b" "" "x")))
+         body (gen/list (gen/elements '("---" "## A" "text" "")))
+         framed gen/boolean]
+      (let ((head (concat "---\n" (mapconcat (lambda (l) (concat l "\n")) front)
+                          "---\n"))
+            (rest (mapconcat (lambda (l) (concat l "\n")) body)))
+        ;; unframed text that opens with a --- line is frontmatter after all
+        (unless (and (not framed) (string-prefix-p "---\n" rest))
+          (with-temp-buffer
+            (insert (if framed head "") rest)
+            (expect (buffer-substring (ticket-tldr--body-start) (point-max))
+                    :to-equal rest)))))))
+
+(describe "ticket-tldr--chunks"
+  (it "keeps no empty chunk ahead of a heading on the first line"
+    (with-temp-buffer
+      (insert "## A\nx\n")
+      (expect (ticket-tldr--chunks) :to-equal '(("A" . "## A\nx\n")))))
+
+  (it "splits text into non-empty chunks that join back into it, one per heading"
+    (tc/checking "chunks" (:num-tests 100 :max-size 15)
+        [lines (gen/list (gen/elements '("## A" "##  B c  " "## " "text" "" "##x"
+                                         " ## no" "### sub")))]
+      (let ((text (mapconcat (lambda (l) (concat l "\n")) lines)))
+        (with-temp-buffer
+          (insert text)
+          (let ((chunks (ticket-tldr--chunks)))
+            (expect (mapconcat #'cdr chunks) :to-equal text)
+            (expect (seq-every-p (lambda (c) (< 0 (length (cdr c)))) chunks)
+                    :to-be-truthy)
+            (expect (length (seq-filter #'car chunks))
+                    :to-be (seq-count (lambda (l) (string-prefix-p "## " l)) lines))
+            (dolist (chunk chunks)
+              (expect (car chunk)
+                      :to-equal (when (string-prefix-p "## " (cdr chunk))
+                                  (thread-first (cdr chunk)
+                                                (substring 3)
+                                                (split-string "\n")
+                                                car
+                                                string-trim))))))))))
+
+(describe "ticket-tldr--log-entries"
+  (it "gives back the entries a log was written from"
+    (tc/checking "log round trip" (:num-tests 100 :max-size 10)
+        [entries (gen/list
+                  (gen/let [bullet (gen/elements '("- " "* "))
+                            head (gen/not-empty gen/string-alphanumeric)
+                            nested (gen/list (gen/elements '("  - detail" "  more" "")))]
+                    (string-trim-right
+                     (mapconcat #'identity (cons (concat bullet head) nested) "\n"))))]
+      (expect (ticket-tldr--log-entries
+               (concat "## Log\n\n" (mapconcat (lambda (e) (concat e "\n")) entries)))
+              :to-equal entries)))
+
+  (it "meets its function spec"
+    (stest/checking 'ticket-tldr--log-entries
+                    '(:spec-test-check/opts (:num-tests 100 :max-size 20)))))
+
+(defun ticket-tldr-tests--input (text)
+  "The summary input of TEXT, a spec without frontmatter."
+  (with-temp-buffer
+    (insert text)
+    (ticket-tldr--input (point-min))))
+
+(describe "ticket-tldr--input"
+  (it "keeps sections exactly as long as the limit whole"
+    (let ((ticket-tldr-input-limit 9))
+      (expect (ticket-tldr-tests--input "## A\nabc\n") :to-equal "## A\nabc\n")))
+
+  (it "cuts sections one past the limit at the limit"
+    (let ((ticket-tldr-input-limit 8))
+      (expect (ticket-tldr-tests--input "## A\nabc\n") :to-equal "## A\nabc\n[...]\n")))
+
+  (it "moves the log entries under their own heading at the end"
+    (expect (ticket-tldr-tests--input "## Log\n- 2026-01-01: x\n## A\nabc\n")
+            :to-equal "## A\nabc\n\n## Log, newest entries\n\n- 2026-01-01: x\n"))
+
+  (it "keeps each section whole, in order, but dead ends and all from the full context on"
+    (tc/checking "kept sections" (:num-tests 100 :max-size 10)
+        [names (gen/list (gen/elements '("Synopsis" "Root cause" "Dead ends" "dead ends"
+                                         "Full context" "Notes")))]
+      (let* ((text (string-join
+                    (seq-map-indexed (lambda (name i) (format "## %s\n<body-%d>\n" name i))
+                                     names)))
+             (input (ticket-tldr-tests--input text))
+             (cut (or (seq-position names "Full context") (length names))))
+        (seq-do-indexed
+         (lambda (name i)
+           (expect (and (string-search (format "## %s\n<body-%d>\n" name i) input) t)
+                   :to-be (and (< i cut) (not (equal (downcase name) "dead ends")))))
+         names)))))
 
 (describe "ticket-tldr cache"
   :var (root spec)
@@ -253,7 +461,47 @@ lots of noise
   (it "is nil when missing or malformed"
     (expect (ticket-tldr--read-cache spec) :to-be nil)
     (ticket-tldr-tests--write root "org/repo/ABC-123.tldr.md" "no header\n")
-    (expect (ticket-tldr--read-cache spec) :to-be nil)))
+    (expect (ticket-tldr--read-cache spec) :to-be nil))
+
+  (it "reads back any hash, model and trimmed text it wrote, as a cache plist"
+    (tc/checking "cache round trip" (:num-tests 50 :max-size 20)
+        [hash (gen/not-empty gen/string-alphanumeric)
+         model (gen/fmap (lambda (s) (intern (concat "m" s))) gen/string-ascii)
+         text (gen/fmap #'string-trim gen/string)]
+      (let ((written (ticket-tldr--write-cache spec hash model text)))
+        (expect written :to-conform-to :ticket-tldr/cache)
+        (expect (ticket-tldr--read-cache spec) :to-equal written)))))
+
+(describe "ticket-tldr--show"
+  (it "replaces the buffer text with the summary, from its start, and records it"
+    (with-temp-buffer
+      (insert "old summary")
+      (let ((cache (list :hash "h" :model 'm :date "2026-01-01" :text "new")))
+        (ticket-tldr--show cache)
+        (expect (buffer-string) :to-equal "new")
+        (expect (point) :to-be 1)
+        (expect ticket-tldr--shown :to-be cache)))))
+
+(describe "ticket-tldr--abort"
+  (it "drops the request and stops it in gptel"
+    (spy-on 'gptel-abort)
+    (with-temp-buffer
+      (setq ticket-tldr--request (list :phase 'waiting))
+      (ticket-tldr--abort)
+      (expect ticket-tldr--request :to-be nil)
+      (expect 'gptel-abort :to-have-been-called-with (current-buffer))))
+
+  (it "leaves gptel alone when no request runs"
+    (spy-on 'gptel-abort)
+    (with-temp-buffer
+      (ticket-tldr--abort)
+      (expect 'gptel-abort :not :to-have-been-called))))
+
+(describe "ticket-tldr--header-line"
+  (it "starts with the keys in a buffer that names no ticket yet"
+    (with-temp-buffer
+      (expect (string-trim (substring-no-properties (ticket-tldr--header-line)))
+              :to-match "\\`m model"))))
 
 (describe "ticket-tldr"
   :var (root spec calls aborted)
@@ -421,7 +669,8 @@ lots of noise
           (b (gptel--make-backend :name "Backend B" :models '(model-c)))
           names)
       (spy-on 'completing-read :and-call-fake
-              (lambda (_prompt choices &rest _)
+              (lambda (prompt choices predicate require-match &rest _)
+                (expect (list prompt predicate require-match) :to-equal '("Model: " nil t))
                 (setq names (mapcar #'car choices))
                 "Backend B:model-c"))
       (with-current-buffer "*tldr: ABC-123*"
@@ -439,7 +688,65 @@ lots of noise
     (ticket-tldr-tests--with-corpus (ticket-tldr "ABC-123"))
     (with-current-buffer "*tldr: ABC-123*"
       (ticket-tldr-open-spec))
-    (expect 'ticket-spec-open :to-have-been-called-with "ABC-123")))
+    (expect 'ticket-spec-open :to-have-been-called-with "ABC-123"))
+
+  (it "says the model writes while text streams in"
+    (ticket-tldr-tests--with-corpus (ticket-tldr "ABC-123"))
+    (ticket-tldr-tests--answer (car calls) "Part")
+    (with-current-buffer "*tldr: ABC-123*"
+      (expect (substring-no-properties (ticket-tldr--header-line))
+              :to-match "model-a writing")))
+
+  (it "keeps the old summary and says so when the request is stopped"
+    (ticket-tldr-tests--with-corpus (ticket-tldr "ABC-123"))
+    (ticket-tldr-tests--answer (car calls) "Old text." t)
+    (spy-on 'force-mode-line-update)
+    (with-current-buffer "*tldr: ABC-123*"
+      (ticket-tldr-tests--with-corpus (ticket-tldr-regenerate))
+      (ticket-tldr-tests--answer (nth 1 calls) 'abort)
+      (expect ticket-tldr--request :to-be nil)
+      (expect (buffer-string) :to-equal "Old text.")
+      (expect (substring-no-properties (ticket-tldr--header-line))
+              :to-match "  stopped  "))
+    (expect 'force-mode-line-update :to-have-been-called))
+
+  (it "names the model gptel fell back to"
+    (spy-on 'gptel-request :and-call-fake
+            (lambda (&rest _) (setq-local gptel-model 'model-z)))
+    (ticket-tldr-tests--with-corpus (ticket-tldr "ABC-123"))
+    (with-current-buffer "*tldr: ABC-123*"
+      (expect (substring-no-properties (ticket-tldr--header-line))
+              :to-match "model-z waiting")))
+
+  (it "regenerates midway through the first answer, before anything is cached"
+    (ticket-tldr-tests--with-corpus (ticket-tldr "ABC-123"))
+    (ticket-tldr-tests--answer (car calls) "Partial")
+    (with-current-buffer "*tldr: ABC-123*"
+      (ticket-tldr-tests--with-corpus (ticket-tldr-regenerate))
+      (expect (length calls) :to-be 2)
+      (expect (buffer-string) :to-equal "Partial")))
+
+  (it "loads gptel before it calls into gptel"
+    (let (log)
+      (spy-on 'gptel-get-backend :and-call-fake (lambda (_) (push 'backend log) 'backend-a))
+      (spy-on 'gptel-request :and-call-fake (lambda (&rest _) (push 'request log)))
+      (ticket-tldr-tests--recording-gptel-loads log
+        (ticket-tldr "ABC-123"))
+      (expect (reverse log) :to-equal '(require backend require request))
+      (setq log nil)
+      (spy-on 'completing-read :and-call-fake
+              (lambda (&rest _) (push 'read log) "Backend A:model-a"))
+      (with-current-buffer "*tldr: ABC-123*"
+        (let ((gptel--known-backends
+               (list (cons "Backend A" (gptel--make-backend :models '(model-a))))))
+          (ticket-tldr-tests--recording-gptel-loads log
+            (ticket-tldr-pick-model))))
+      (expect (reverse log) :to-equal '(require read require request)))))
 
 (provide 'ticket-tldr-tests)
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:
+
 ;;; tests/ai/ticket-tldr-tests.el ends here

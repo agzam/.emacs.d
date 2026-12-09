@@ -90,6 +90,14 @@ BODY runs inside the wrapped call."
         (avy-tests--run '(1 2 3))
         (expect avy-dispatch-guide--timer :to-be nil)))
 
+    (it "takes the armed timer off the timer list once the selection ends"
+      (let ((avy-single-candidate-jump t)
+            (avy-dispatch-guide-delay 30)
+            timer)
+        (avy-tests--run '(1 2 3) (lambda () (setq timer avy-dispatch-guide--timer)))
+        (expect (timerp timer) :to-be t)
+        (expect (memq timer timer-list) :to-be nil)))
+
     (it "cancels the timer when the selection is aborted"
       (let ((avy-single-candidate-jump t))
         (expect (catch 'done

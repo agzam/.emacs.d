@@ -102,9 +102,10 @@ repo, kill all magit buffers for this repo."
   (let ((words
          (seq-map
           (lambda (word)
-            (let* ((w (replace-regexp-in-string "?\\|@\\|~\\|\\^\\|\\/\\|\\\\" "-" word))
+            (let* ((w (replace-regexp-in-string "?\\|@\\|~\\|\\^\\|\\/\\|\\\\\\|\\*" "-" word))
                    (w (downcase w))
-                   (w (replace-regexp-in-string "_+\\|\\-+\\|'" "_" w))
+                   ;; git refuses "..", a trailing "." and a ".lock" suffix
+                   (w (replace-regexp-in-string "[-_.]+\\|'" "_" w))
                    ;; strip the ticket number
                    (w (replace-regexp-in-string "#\\([0-9]+\\)" "" w)))
               (string-trim w "_\\|-" "_\\|-")))

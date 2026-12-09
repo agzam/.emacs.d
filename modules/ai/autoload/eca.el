@@ -394,11 +394,17 @@ Return FILE, after deleting the files an earlier title left for the chat."
   (let ((dir (file-name-directory file)))
     (make-directory dir t)
     (with-temp-file file
-      (insert (format "<!-- eca: %S -->\n\n" meta) (eca-archive--render items)))
-    (dolist (old (file-expand-wildcards
-                  (expand-file-name (format "*_%s.md" (eca-archive--id-short meta)) dir)))
-      (unless (file-equal-p old file)
-        (ignore-errors (delete-file old))))
+      ;; `eca-archive--read-meta' reads the first line only
+      (insert (let ((print-escape-newlines t))
+                (format "<!-- eca: %S -->\n\n" meta))
+              (eca-archive--render items)))
+    ;; `file-equal-p' compares access times too, which a reader such as
+    ;; Spotlight moves between its two stats
+    (let ((id (file-attribute-file-identifier (file-attributes file))))
+      (dolist (old (file-expand-wildcards
+                    (expand-file-name (format "*_%s.md" (eca-archive--id-short meta)) dir)))
+        (unless (equal id (file-attribute-file-identifier (file-attributes old)))
+          (ignore-errors (delete-file old)))))
     file))
 
 ;;;###autoload

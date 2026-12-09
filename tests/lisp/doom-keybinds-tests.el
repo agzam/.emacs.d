@@ -7,6 +7,7 @@
                                   "helper.el")))
 (require 'buttercup)
 (require 'which-key nil t)
+(require 'test-check)
 
 ;; `lisp/doom-keybinds.el' can't load in the batch tier (top-level `general',
 ;; and its `define-prefix-command' would hand back a blank leader map).  Read
@@ -188,5 +189,111 @@
         (expect (assoc "b" sub) :to-equal '("b" . "link->link-bug-reference"))
         (expect (assoc "m" sub) :to-equal '("m" . "markdown link"))))))
 
+(describe "doom--map-keyword-to-states"
+  (it "maps each letter to the state whose name starts with it"
+    (tc/checking "states" (:num-tests 100 :max-size 20)
+        [letters (gen/not-empty (gen/list (gen/elements '(?n ?v ?i ?e ?o ?m ?r ?g))))]
+      (let ((states (doom--map-keyword-to-states (intern (concat ":" letters)))))
+        (expect (length states) :to-equal (length letters))
+        (expect (mapcar (lambda (s) (aref (symbol-name s) 0)) states)
+                :to-equal letters))))
+  (it "rejects a letter that names no state"
+    (expect (doom--map-keyword-to-states :nx) :to-throw 'error)))
+
+(describe "doom--map-process"
+  (it "binds plain keys in order in one general-define-key"
+    (tc/checking "plain keys" (:num-tests 100 :max-size 20)
+        [pairs (gen/not-empty
+                (gen/list (gen/tuple (gen/fmap #'string (gen/choose ?a ?z))
+                                     (gen/elements '(#'ignore #'forward-char #'undo)))))]
+      (let ((args (seq-mapcat (lambda (pair) (append pair nil)) pairs)))
+        (expect (doom--map-process args)
+                :to-equal (cons 'general-define-key args)))))
+  (it "labels exactly the key after :desc"
+    (tc/checking "desc" (:num-tests 100 :max-size 20)
+        [before (gen/choose 0 4)
+         after (gen/choose 0 4)]
+      (let* ((keys (mapcar (lambda (i) (format "k%d" i))
+                           (number-sequence 0 (+ before after))))
+             (args (seq-mapcat (lambda (k)
+                                 (append (and (equal k (nth before keys)) '(:desc "D"))
+                                         (list k '#'ignore)))
+                               keys))
+             (form (doom--map-process args)))
+        (expect (seq-map-indexed
+                 (lambda (k i) (list k (if (= i before) '(cons "D" #'ignore) '#'ignore)))
+                 keys)
+                :to-equal (seq-partition (cdr form) 2)))))
+  (it "commits pending keys before switching to the leader or localleader"
+    (expect (doom--map-process '(:localleader "a" #'foo))
+            :to-equal '(define-localleader-key! "a" #'foo))
+    (expect (doom--map-process '("x" #'a :localleader "b" #'c))
+            :to-equal '(progn (general-define-key "x" #'a)
+                              (define-localleader-key! "b" #'c)))
+    (expect (doom--map-process '("y" #'b :leader "x" #'a))
+            :to-equal '(progn (general-define-key "y" #'b)
+                              (doom--define-leader-key "x" #'a))))
+  (it "wraps everything after :after, :when and :unless"
+    (expect (doom--map-process '(:after foo "a" #'b))
+            :to-equal '(after! foo (general-define-key "a" #'b)))
+    (expect (doom--map-process '("z" #'q :after foo "a" #'b))
+            :to-equal '(progn (general-define-key "z" #'q)
+                              (after! foo (general-define-key "a" #'b))))
+    (expect (doom--map-process '(:when cnd "a" #'b))
+            :to-equal '(when cnd (general-define-key "a" #'b)))
+    (expect (doom--map-process '(:unless cnd "a" #'b))
+            :to-equal '(unless cnd (general-define-key "a" #'b))))
+  (it "turns :mode into the modes' keymaps"
+    (expect (doom--map-process '(:mode (org-mode text-mode) "a" #'b))
+            :to-equal '(general-define-key :keymaps (backquote (org-mode-map text-mode-map))
+                                           "a" #'b)))
+  (it "defines and binds a leader keymap for :prefix-map"
+    (expect (doom--map-process '(:prefix-map ("f" . "file") "a" #'b))
+            :to-equal '(progn (defvar doom-leader-file-map (make-sparse-keymap))
+                              (general-define-key "f" (cons "file" doom-leader-file-map))
+                              (general-define-key :prefix "f" "a" #'b)))
+    (expect (doom--map-process '(:prefix-map "f" "a" #'b))
+            :to-equal '(progn (defvar doom-leader-nil-map (make-sparse-keymap))
+                              (general-define-key "f" doom-leader-nil-map)
+                              (general-define-key :prefix "f" "a" #'b))))
+  (it "expands :textobj into inner and outer text object maps"
+    (expect (doom--map-process '(:textobj "a" #'inner #'outer))
+            :to-equal '(map! (:map evil-inner-text-objects-map "a" #'inner)
+                             (:map evil-outer-text-objects-map "a" #'outer))))
+  (it "labels a key bound to the empty string with its def, not a prefix label"
+    (expect (doom--map-process '(:desc "D" "" #'foo))
+            :to-equal '(general-define-key "" (cons "D" #'foo))))
+  (it "starts a new batch only when :map changes"
+    (expect (doom--map-process '(:map a "x" #'b :map a "y" #'c))
+            :to-equal '(general-define-key :keymaps (backquote (a)) "x" #'b "y" #'c))
+    (expect (doom--map-process '(:map a "x" #'b :map c "y" #'d))
+            :to-equal '(progn (general-define-key :keymaps (backquote (a)) "x" #'b)
+                              (general-define-key :keymaps (backquote (c)) "y" #'d))))
+  (it "commits outer keys before a nested block"
+    (expect (doom--map-process '("a" #'b (:map m "c" #'d)))
+            :to-equal '(progn (general-define-key "a" #'b)
+                              (general-define-key :keymaps (backquote (m)) "c" #'d))))
+  (it "drops evil state bindings without evil, leaving no empty form"
+    (let ((doom--map-evil-p nil))
+      (expect (doom--map-process '(:n "a" #'b :map foo "c" #'d))
+              :to-equal '(general-define-key :keymaps (backquote (foo)) "c" #'d))))
+  (it "binds per state with evil, the label on the stated key only"
+    (let ((doom--map-evil-p t))
+      (expect (doom--map-process '(:n "a" #'b))
+              :to-equal '(general-define-key :states 'normal "a" #'b))
+      (expect (doom--map-process '(:desc "D" :nv "a" #'b "c" #'d))
+              :to-equal '(progn (general-define-key "c" #'d)
+                                (general-define-key :states 'visual "a" (cons "D" #'b))
+                                (general-define-key :states 'normal "a" (cons "D" #'b))))
+      (expect (doom--map-process '(:ng "a" #'b))
+              :to-equal '(progn (general-define-key :states 'normal "a" #'b)
+                                (general-define-key "a" #'b)))))
+  (it "rejects an unknown property"
+    (expect (doom--map-process '(:zz "a" #'b)) :to-throw 'error)))
+
 (provide 'doom-keybinds-tests)
 ;;; tests/lisp/doom-keybinds-tests.el ends here
+
+;; Local Variables:
+;; read-symbol-shorthands: (("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

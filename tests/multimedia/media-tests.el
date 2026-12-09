@@ -8,6 +8,7 @@
 (require 'buttercup)
 (require 'transient)
 (require 'cl-lib)
+(require 'test-check)
 
 (load-module-file "modules/multimedia/autoload/media.el")
 
@@ -132,6 +133,17 @@ Same dual-dialect traversal as `transient-layout-commands'."
       (expect 'customize-save-variable :not :to-have-been-called)
       (expect 'customize-set-variable :not :to-have-been-called)
       (expect (get 'media-backend 'saved-value) :to-be nil)))
+
+  (it "says what it switched to, with the resolution of auto"
+    (spy-on 'message)
+    (let ((media-backend 'mpv)
+          (system-type 'darwin))
+      (media-backend-switch)
+      (expect 'message :to-have-been-called-with
+              "backend: %s%s (was %s)" 'browser "" 'mpv)
+      (media-backend-switch)
+      (expect 'message :to-have-been-called-with
+              "backend: %s%s (was %s)" 'auto " = browser" 'browser)))
 
   (it "labels the switch with the pin, plus its resolution when auto"
     (spy-on 'featurep :and-return-value nil)
@@ -303,6 +315,19 @@ Same dual-dialect traversal as `transient-layout-commands'."
   (it "ignores non-URL kill-ring content"
     (with-temp-buffer
       (let ((kill-ring '("not a url")))
+        (expect (media-url-at-point) :to-be nil))))
+
+  (it "falls back to the kill-ring in an org buffer with no link at point"
+    (with-temp-buffer
+      (delay-mode-hooks (org-mode))
+      (let ((kill-ring '("https://youtu.be/xyz")))
+        (expect (media-url-at-point) :to-equal "https://youtu.be/xyz"))))
+
+  (it "finds nothing in an org buffer without a link or a URL to fall back on"
+    (with-temp-buffer
+      (delay-mode-hooks (org-mode))
+      (insert "plain words")
+      (let ((kill-ring nil))
         (expect (media-url-at-point) :to-be nil)))))
 
 (describe "media-open"
@@ -413,6 +438,30 @@ Same dual-dialect traversal as `transient-layout-commands'."
       (media-detach-to-mpv)
       (expect 'mpv-play-url-at :to-have-been-called-with "https://youtu.be/x" 3 1)))
 
+  (it "starts at 0 at normal speed when the tab reports neither"
+    (spy-on 'navegosa-media-pause
+            :and-call-fake (lambda (handler) (funcall handler '(:url "https://youtu.be/x"))))
+    (spy-on 'mpv-play-url-at)
+    (spy-on 'message)
+    (media-detach-to-mpv)
+    (expect 'mpv-play-url-at :to-have-been-called-with "https://youtu.be/x" 0 1))
+
+  (it "names the position as minutes and seconds into the video"
+    (spy-on 'mpv-play-url-at)
+    (tc/checking "m:ss reads back as the whole seconds" (:num-tests 50 :max-size 20)
+        [time (gen/one-of [gen/nat (gen/fmap (lambda (n) (+ n 0.75)) gen/nat)
+                           (gen/choose 3500 7300)])]
+      (let (said)
+        (spy-on 'navegosa-media-pause
+                :and-call-fake (lambda (handler)
+                                 (funcall handler (list :url "https://youtu.be/x"
+                                                        :time time :rate 1))))
+        (spy-on 'message :and-call-fake (lambda (_fmt pos _rate) (setq said pos)))
+        (media-detach-to-mpv)
+        (expect said :to-match "\\`[0-9]+:[0-5][0-9]\\'")
+        (pcase-let ((`(,m ,s) (mapcar #'string-to-number (split-string said ":"))))
+          (expect (+ (* 60 m) s) :to-equal (floor time))))))
+
   (it "refuses a lane that exposes no URL"
     ;; Chromium's MPRIS metadata carries no xesam:url
     (spy-on 'navegosa-media-pause
@@ -466,3 +515,7 @@ Same dual-dialect traversal as `transient-layout-commands'."
     (spy-on 'mpv-live-p :and-return-value nil)
     (expect (media-detach-to-browser) :to-throw 'user-error)
     (expect 'navegosa-media-play-url-at :not :to-have-been-called)))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

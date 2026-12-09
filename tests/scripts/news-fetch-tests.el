@@ -6,6 +6,8 @@
           (locate-dominating-file (or load-file-name buffer-file-name)
                                   "helper.el")))
 (require 'buttercup)
+(require 'spec-test)
+(require 'test-check)
 
 (load-module-file "scripts/news-fetch.el")
 
@@ -488,5 +490,410 @@ Return (EXIT-STATUS . OUTPUT)."
         (kill-buffer output)
         (delete-directory store t)
         (delete-directory sandbox t)))))
+
+;;; More cases and properties
+
+(s/def :news-fetch/overview-fields
+  (s/cat :number natnump :time (s/nilable numberp) :id stringp :references (s/nilable stringp)))
+;; s/cat generates vectors; the code reads lists
+(s/def :news-fetch/overview-row
+  (s/with-gen :news-fetch/overview-fields
+              (lambda () (gen/fmap (lambda (row) (append row nil))
+                                   (s/gen :news-fetch/overview-fields)))))
+(s/def :news-fetch/overview (s/coll-of :news-fetch/overview-row :kind listp))
+(s/def :news-fetch/result
+  (s/or :fetched (s/cat :group stringp :new natnump :older natnump :seconds numberp)
+        :failed (s/cat :group stringp :error '(error) :message stringp)))
+(s/def :news-fetch/results (s/coll-of :news-fetch/result))
+
+(s/fdef news-fetch-references
+  :args (s/cat :rows :news-fetch/overview)
+  :ret (s/coll-of stringp)
+  :fn (lambda (%)
+        (let ((rows (plist-get (plist-get % :args) :rows)))
+          (seq-every-p (lambda (id)
+                         ;; :args holds the rows conformed, as plists
+                         (seq-some (lambda (row)
+                                     (string-search id (or (if (keywordp (car row))
+                                                               (plist-get row :references)
+                                                             (nth 3 row))
+                                                           "")))
+                                   rows))
+                       (plist-get % :ret)))))
+
+(defun news-fetch-tests--slurp (file)
+  "FILE's text."
+  (with-temp-buffer (insert-file-contents file) (buffer-string)))
+
+(defmacro news-fetch-tests--with-store (&rest body)
+  "Run BODY with `store', a temp store holding an empty gmane.test folder."
+  (declare (indent 0))
+  `(let ((store (file-name-as-directory (file-truename (make-temp-file "news-store" t)))))
+     (make-directory (expand-file-name "gmane.test" store))
+     (unwind-protect (progn ,@body)
+       (delete-directory store t))))
+
+(defmacro news-fetch-tests--with-nntp (text report &rest body)
+  "Run BODY with nntp answering TEXT, or failing with REPORT when TEXT is nil.
+BODY sees `waits', the wait regexps the requests passed, newest first."
+  (declare (indent 2))
+  `(let ((buffer (generate-new-buffer " *nntp-stub*"))
+         (waits nil))
+     (unwind-protect
+         (cl-letf (((symbol-function 'nntp-send-command-and-decode)
+                    (lambda (wait &rest _)
+                      (push wait waits)
+                      (when ,text
+                        (with-current-buffer buffer (erase-buffer) (insert ,text))
+                        t)))
+                   ((symbol-function 'nnheader-get-report) (lambda (_) ,report)))
+           (let ((nntp-server-buffer buffer))
+             (ignore waits)
+             ,@body))
+       (kill-buffer buffer))))
+
+(describe "news-fetch marks, more"
+  (it "keeps the mark in the group's .nnmaildir folder"
+    (expect (news-fetch-mark-path "/store/" "gmane.test")
+            :to-equal "/store/gmane.test/.nnmaildir/news-fetched"))
+
+  (it "reads back every positive mark it saved"
+    (news-fetch-tests--with-store
+      (tc/checking "mark round trip" (:num-tests 50) [n (gen/choose 1 100000000)]
+        (news-fetch-save-mark store "gmane.test" n)
+        (expect (news-fetch-read-mark store "gmane.test") :to-equal n))))
+
+  (it "reads a mark of 0 as none and a mark of 1 as 1"
+    (news-fetch-tests--with-store
+      (news-fetch-save-mark store "gmane.test" 0)
+      (expect (news-fetch-read-mark store "gmane.test") :to-be nil)
+      (news-fetch-save-mark store "gmane.test" 1)
+      (expect (news-fetch-read-mark store "gmane.test") :to-equal 1)))
+
+  (it "creates the group's .nnmaildir on the first save"
+    (news-fetch-tests--with-store
+      (news-fetch-save-mark store "gmane.test" 5)
+      (expect (news-fetch-read-mark store "gmane.test") :to-equal 5)))
+
+  (it "overwrites a .part file a crashed save left behind"
+    (news-fetch-tests--with-store
+      (let ((part (concat (news-fetch-mark-path store "gmane.test") ".part")))
+        (make-directory (file-name-directory part) t)
+        (write-region "999" nil part nil 'silent)
+        (news-fetch-save-mark store "gmane.test" 5)
+        (expect (news-fetch-read-mark store "gmane.test") :to-equal 5)))))
+
+(defun news-fetch-tests--over-line (row)
+  "An OVER line for ROW, (NUMBER TIME LOCAL REFERENCES); a nil TIME gets a bad date."
+  (pcase-let ((`(,number ,time ,local ,references) row))
+    (format "%d\tsubject\tAnn <ann@example.com>\t%s\t<%s@test>\t%s\t100\t1"
+            number
+            (if time (format-time-string "%a, %d %b %Y %H:%M:%S +0000" time t) "not a date")
+            local references)))
+
+(defconst news-fetch-tests--over-rows
+  (gen/list (gen/fmap (lambda (row) (append row nil))
+                      (gen/tuple (gen/choose 1 1000000)
+                                 (gen/one-of [(gen/return nil) (gen/choose 0 2000000000)])
+                                 (gen/not-empty gen/string-alphanumeric)
+                                 gen/string-alphanumeric)))
+  "Generator of (NUMBER TIME LOCAL REFERENCES) overview rows.")
+
+(describe "news-fetch-overview"
+  (it "parses back every row the server sends, and skips lines that are no row"
+    (tc/checking "overview round trip" (:num-tests 60 :max-size 15) [rows news-fetch-tests--over-rows]
+      (news-fetch-tests--with-nntp
+          (concat "224 Overview information follows\n"
+                  "x7\tnot\ta\tnumbered\trow\there\n"
+                  (mapconcat (lambda (row) (concat (news-fetch-tests--over-line row) "\n")) rows "")
+                  "7\ttoo\tfew\tfields\n")
+          nil
+        (let ((parsed (news-fetch-overview 1 1000000)))
+          (expect parsed :to-conform-to :news-fetch/overview)
+          (expect parsed
+                  :to-equal (mapcar (pcase-lambda (`(,number ,time ,local ,references))
+                                      (list number (and time (float time))
+                                            (format "<%s@test>" local) references))
+                                    rows))))))
+
+  (it "parses a row of exactly six fields"
+    (news-fetch-tests--with-nntp "3\ts\tf\tnot a date\t<a@test>\t<b@test>\n" nil
+      (expect (news-fetch-overview 3 3) :to-equal '((3 nil "<a@test>" "<b@test>")))))
+
+  (it "waits for the dot line that ends the answer"
+    (news-fetch-tests--with-nntp "" nil
+      (news-fetch-overview 1 2)
+      (expect (string-match-p (car waits) "1\tx\r\n.\r\n") :to-be-truthy)
+      (expect (string-match-p (car waits) "1\tx\n.\n") :to-be-truthy)
+      (expect (string-match-p (car waits) "1\tx\r\n") :to-be nil)))
+
+  (it "answers nothing for a range with no article"
+    (news-fetch-tests--with-nntp nil "423 No articles in that range"
+      (expect (news-fetch-overview 1 2) :to-be nil)))
+
+  (it "signals when the connection is lost, so the mark skips no post"
+    (news-fetch-tests--with-nntp nil ""
+      (expect (news-fetch-overview 1 2) :to-throw 'error))))
+
+(defun news-fetch-tests--chunked (from to chunk)
+  "Overview requests `news-fetch-rows' makes for FROM..TO by CHUNK, and its rows."
+  (let (requests)
+    (cl-letf (((symbol-function 'news-fetch-overview)
+               (lambda (a b) (push (list a b) requests) (mapcar #'list (number-sequence a b)))))
+      (let* ((news-fetch-chunk chunk)
+             (rows (news-fetch-rows from to)))
+        (list (reverse requests) rows)))))
+
+(describe "news-fetch-rows"
+  (it "covers the range in requests of a chunk each, oldest first"
+    (tc/checking "chunked range" (:num-tests 100)
+                 [from (gen/choose 1 50) len (gen/choose 0 30) chunk (gen/choose 1 7)]
+      (pcase-let* ((to (+ from len -1))
+                   (`(,requests ,rows) (news-fetch-tests--chunked from to chunk)))
+        (expect (mapcar #'car rows) :to-equal (number-sequence from to))
+        (expect (length requests) :to-equal (ceiling len (float chunk)))
+        (cl-loop for (a b) in requests
+                 for prev-end = (1- from) then end
+                 for end = b
+                 do (expect a :to-equal (1+ prev-end))
+                 do (expect (- b a -1) :to-be-less-than (1+ chunk)))
+        (when requests
+          (expect (cadr (car (last requests))) :to-equal to))))))
+
+(defun news-fetch-tests--walk (times chunk)
+  "Walk back over articles 1.. dated TIMES (offsets from cutoff 0) by CHUNK.
+Return (REQUESTS ROWS), the overview requests newest first in walk order."
+  (let (requests)
+    (cl-letf (((symbol-function 'news-fetch-overview)
+               (lambda (a b)
+                 (push (list a b) requests)
+                 (mapcar (lambda (n) (list n (nth (1- n) times) "<x@test>" nil))
+                         (number-sequence a b)))))
+      (let* ((news-fetch-chunk chunk)
+             (rows (news-fetch-recent-rows 1 (length times) 0)))
+        (list (reverse requests) rows)))))
+
+(defun news-fetch-tests--older-count (times a b)
+  "How many of articles A..B, dated TIMES, are older than cutoff 0."
+  (seq-count (lambda (n) (let ((time (nth (1- n) times))) (and time (< time 0))))
+             (number-sequence a b)))
+
+(describe "news-fetch-recent-rows"
+  (it "walks back by chunks until one is mostly old, and keeps what is not old"
+    (tc/checking "walk back" (:num-tests 100 :max-size 30)
+                 [times (gen/not-empty
+                         (gen/list (gen/one-of [(gen/return nil) (gen/choose -50 50)])))
+                  chunk (gen/choose 1 6)]
+      (pcase-let ((`(,requests ,rows) (news-fetch-tests--walk times chunk)))
+        (cl-loop for (a b) in requests
+                 for prev-start = (1+ (length times)) then start
+                 for start = a
+                 do (expect b :to-equal (1- prev-start))
+                 do (expect (- b a -1) :to-equal (if (= a 1) (min chunk b) chunk)))
+        (cl-loop for ((a b) . more) on requests
+                 for older = (news-fetch-tests--older-count times a b)
+                 for len = (- b a -1)
+                 do (if more
+                        (expect (* 2 older) :not :to-be-greater-than len)
+                      (expect (or (= a 1) (< len (* 2 older))) :to-be-truthy)))
+        (let ((visited (apply #'append (mapcar (pcase-lambda (`(,a ,b)) (number-sequence a b))
+                                               requests))))
+          (expect (mapcar #'car rows)
+                  :to-equal (seq-filter (lambda (n)
+                                          (let ((time (nth (1- n) times)))
+                                            (not (and time (< time 0)))))
+                                        (sort visited #'<)))))))
+
+  (it "walks on past a chunk that is only half old"
+    (pcase-let ((`(,requests ,rows) (news-fetch-tests--walk '(-10 10 -10 10) 2)))
+      (expect requests :to-equal '((3 4) (1 2)))
+      (expect (mapcar #'car rows) :to-equal '(2 4))))
+
+  (it "counts a post dated at the cutoff as recent"
+    (pcase-let ((`(,_requests ,rows) (news-fetch-tests--walk '(10 10 0 -10) 2)))
+      (expect (mapcar #'car rows) :to-equal '(1 2 3)))))
+
+(defconst news-fetch-tests--reference
+  (let ((local (gen/fmap (lambda (atoms) (string-join atoms "."))
+                         (gen/vector (gen/not-empty gen/string-alphanumeric) 1 3))))
+    (gen/frequency
+     [[8 (gen/fmap (lambda (parts) (cons (format "<%s@%s>" (aref parts 0) (aref parts 1)) t))
+                   (gen/tuple local local))]
+      [2 (gen/fmap (lambda (parts) (cons (apply #'format "<%s@%s@%s>" (append parts nil)) nil))
+                   (gen/tuple local local local))]
+      [1 (gen/fmap (lambda (n) (cons (format "<%s@test>" (make-string n ?x)) (<= (+ n 7) 250)))
+                   (gen/choose 236 250))]]))
+  "Generator of (MESSAGE-ID . WELL-FORMED-AND-SHORT-P).")
+
+(describe "news-fetch-references"
+  (it "names each well-formed Message-ID of 250 or fewer characters once, in order"
+    (tc/checking "references" (:num-tests 100 :max-size 10)
+                 [refs (gen/list (gen/list news-fetch-tests--reference))
+                  separator (gen/elements '(" " "\t" ", " " ,"))]
+      (let ((rows (seq-map-indexed
+                   (lambda (ids i)
+                     (list i nil (format "<row%d@test>" i)
+                           (and ids (mapconcat #'car ids separator))))
+                   refs)))
+        (expect (news-fetch-references rows)
+                :to-equal (seq-uniq (seq-keep (lambda (id) (and (cdr id) (car id)))
+                                              (apply #'append refs)))))))
+
+  (it "keeps a Message-ID of 250 characters and drops one of 251"
+    (let ((at-limit (format "<%s@test>" (make-string 243 ?a)))
+          (over (format "<%s@test>" (make-string 244 ?b))))
+      (expect (length at-limit) :to-equal 250)
+      (expect (news-fetch-references `((1 nil "<r@test>" ,(concat over " " at-limit))))
+              :to-equal (list at-limit))))
+
+  (it "meets its contract on any rows"
+    (stest/checking 'news-fetch-references '(:spec-test-check/opts (:num-tests 100)))))
+
+(describe "news-fetch-active"
+  (it "reads the range of the selected group"
+    (news-fetch-tests--with-nntp nil nil
+      (cl-letf (((symbol-function 'nntp-request-group) (lambda (&rest _) t)))
+        (with-current-buffer nntp-server-buffer (insert "211 3 1 9 gmane.test\n"))
+        (expect (news-fetch-active "gmane.test" "news") :to-equal '(1 . 9)))))
+
+  (it "says it cannot read an answer that is no range"
+    (news-fetch-tests--with-nntp nil nil
+      (cl-letf (((symbol-function 'nntp-request-group) (lambda (&rest _) t)))
+        (with-current-buffer nntp-server-buffer (insert "999 what\n"))
+        (expect (news-fetch-active "gmane.test" "news")
+                :to-throw 'error '("Unreadable answer to GROUP gmane.test: 999 what\n"))))))
+
+(describe "news-fetch-group"
+  (it "dates the walk back and the unread posts from the start of the fetch"
+    (let ((real-float-time (symbol-function 'float-time))
+          (unread-after (- 1e9 (* 7 86400)))
+          cutoff deliveries saved)
+      (cl-letf (((symbol-function 'float-time)
+                 (lambda (&optional time) (if time (funcall real-float-time time) 1e9)))
+                ((symbol-function 'news-fetch-scan)
+                 (lambda (&rest _)
+                   (let ((known (make-hash-table :test #'equal)))
+                     (puthash "<known@test>" t known)
+                     known)))
+                ((symbol-function 'news-fetch-active) (lambda (&rest _) '(1 . 10)))
+                ((symbol-function 'news-fetch-read-mark) #'ignore)
+                ((symbol-function 'news-fetch-recent-rows)
+                 (lambda (_low _high at)
+                   (setq cutoff at)
+                   `((5 ,unread-after "<a@test>" nil)
+                     (6 ,(1- unread-after) "<b@test>" nil)
+                     (7 nil "<c@test>" nil)
+                     (8 1e9 "<known@test>" nil))))
+                ((symbol-function 'news-fetch-deliver)
+                 (lambda (articles _group _address &optional read)
+                   (push (list articles read) deliveries)
+                   (length articles)))
+                ((symbol-function 'news-fetch-save-mark)
+                 (lambda (_store _group number) (setq saved number))))
+        (expect (news-fetch-group "/store/" "gmane.test" "news")
+                :to-equal '("gmane.test" 3 0 0.0)))
+      (expect cutoff :to-equal (- 1e9 (* 365 86400)))
+      (expect (reverse deliveries) :to-equal '((nil t) ((6) t) ((5 7) nil)))
+      (expect saved :to-equal 10))))
+
+(describe "news-fetch-save-active"
+  (it "saves the list into a folder not there yet, over an old list and a stale .part"
+    (news-fetch-tests--with-store
+      (news-fetch-tests--with-nntp nil nil
+        (cl-letf (((symbol-function 'nntp-request-list) (lambda (&rest _) t)))
+          (with-current-buffer nntp-server-buffer (insert "gmane.test 9 1 y\n"))
+          (let ((file (expand-file-name "cache/active" store)))
+            (news-fetch-save-active file "news")
+            (expect (news-fetch-tests--slurp file) :to-equal "gmane.test 9 1 y\n")
+            (write-region "junk" nil (concat file ".part") nil 'silent)
+            (with-current-buffer nntp-server-buffer (insert "gmane.other 5 3 m\n"))
+            (news-fetch-save-active file "news")
+            (expect (news-fetch-tests--slurp file)
+                    :to-equal "gmane.test 9 1 y\ngmane.other 5 3 m\n"))))))
+
+  (it "signals when the server sends no list"
+    (news-fetch-tests--with-nntp nil "503 program fault"
+      (cl-letf (((symbol-function 'nntp-request-list) #'ignore))
+        (expect (news-fetch-save-active "/nowhere/active" "news")
+                :to-throw 'error '("No group list from news: 503 program fault"))))))
+
+(describe "news-fetch-run, more"
+  (it "reports a failed group list in a row of its own, and says goodbye to the server"
+    (let ((news-fetch-tests--posts news-fetch-tests--year)
+          (news-fetch-tests--by-id nil))
+      (news-fetch-tests--with-server
+        (setq news-fetch-tests--broken "LIST")
+        (let ((rows (news-fetch-tests--run store active port)))
+          (expect rows :to-conform-to :news-fetch/results)
+          (expect (mapcar (lambda (row) (seq-take row 2)) rows)
+                  :to-equal '(("gmane.test" 3) ("group list" error)))
+          (expect (nth 2 (cadr rows)) :to-match "503"))
+        (expect (accept-process-output-until
+                 (lambda () (member "QUIT" news-fetch-tests--log)))
+                :to-be-truthy)))))
+
+(defun news-fetch-tests--call-main (run)
+  "Call `news-fetch-main' with RUN as `news-fetch-run' and Emacs's exits stubbed.
+Return (:code :messages :timers :advices :args)."
+  (let (messages timers advices args)
+    (cl-letf (((symbol-function 'news-fetch-run)
+               (lambda (&rest call) (setq args call) (funcall run)))
+              ((symbol-function 'run-at-time) (lambda (&rest call) (push call timers) nil))
+              ((symbol-function 'advice-add) (lambda (&rest call) (push call advices)))
+              ((symbol-function 'message)
+               (lambda (fmt &rest rest) (push (apply #'format fmt rest) messages)))
+              ((symbol-function 'kill-emacs)
+               (lambda (&optional code &rest _) (throw 'news-fetch-tests--exit code))))
+      (let ((code (catch 'news-fetch-tests--exit
+                    (news-fetch-main "/store/" "/active" "news.example" 119)
+                    'returned)))
+        (list :code code :messages (reverse messages) :timers timers
+              :advices advices :args args)))))
+
+(describe "news-fetch-main, in this Emacs"
+  (it "reports each group and exits 0"
+    (let ((result (news-fetch-tests--call-main (lambda () '(("gmane.test" 3 1 2.3))))))
+      (expect (plist-get result :code) :to-equal 0)
+      (expect (plist-get result :messages)
+              :to-equal '("gmane.test: 3 new, 1 older for replies, 2.3 s"))
+      (expect (plist-get result :args) :to-equal '("/store/" "/active" "news.example" 119))))
+
+  (it "reports a failed group and exits 1"
+    (let ((result (news-fetch-tests--call-main
+                   (lambda () '(("gmane.gone" error "No group") ("gmane.test" 0 0 0.1))))))
+      (expect (plist-get result :code) :to-equal 1)
+      (expect (plist-get result :messages)
+              :to-equal '("gmane.gone: No group" "gmane.test: 0 new, 0 older for replies, 0.1 s"))))
+
+  (it "exits 1 with the reason when the run signals"
+    (let ((result (news-fetch-tests--call-main (lambda () (error "No connection")))))
+      (expect (plist-get result :code) :to-equal 1)
+      (expect (plist-get result :messages) :to-equal '("news-fetch: No connection"))))
+
+  (it "arms a one-shot watchdog that exits 2, and reports nsm's refusals"
+    (let* ((result (news-fetch-tests--call-main (lambda () nil)))
+           (timer (car (plist-get result :timers)))
+           messages)
+      (expect (plist-get result :advices)
+              :to-equal '((nsm-query :before news-fetch-report-refusal-a)))
+      (expect (seq-take timer 2) :to-equal (list news-fetch-watchdog nil))
+      (cl-letf (((symbol-function 'message)
+                 (lambda (fmt &rest rest) (push (apply #'format fmt rest) messages)))
+                ((symbol-function 'kill-emacs)
+                 (lambda (&optional code &rest _) (throw 'news-fetch-tests--exit code))))
+        (expect (catch 'news-fetch-tests--exit (funcall (nth 2 timer))) :to-equal 2))
+      (expect messages :to-equal (list (format "news-fetch: no end after %d s" news-fetch-watchdog))))))
+
+(describe "news-fetch-report-refusal-a"
+  (it "prints the question nsm would have asked"
+    (let (messages)
+      (cl-letf (((symbol-function 'message)
+                 (lambda (fmt &rest rest) (push (apply #'format fmt rest) messages))))
+        (news-fetch-report-refusal-a "host" 119 nil nil nil "The certificate changed"))
+      (expect messages :to-equal '("news-fetch: The certificate changed")))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:
 
 ;;; news-fetch-tests.el ends here

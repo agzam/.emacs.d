@@ -231,7 +231,31 @@ It records its arguments and whether its input ended in ROOT/ran."
         (setq fetched nil)
         (let ((news-fetched-at (- (float-time) 60)))
           (fetch-stale-news))
-        (expect fetched :to-be nil)))))
+        (expect fetched :to-be nil))))
+  (it "fetches once exactly the interval has passed"
+    (let ((news-fetch-interval 1800)
+          (news-fetched-at 8200.0)
+          fetched)
+      (cl-letf (((symbol-function 'fetch-news) (lambda () (setq fetched t)))
+                ((symbol-function 'float-time) (lambda (&optional _) 10000.0)))
+        (fetch-stale-news))
+      (expect fetched :to-be t))))
+
+(describe "fetch-news's process"
+  (it "starts on an emptied output buffer, and keeps Emacs from asking about it at exit"
+    (news-tests--with-store
+      (let ((mail-groups '("nnmaildir+gmail:inbox"))
+            (buffer (get-buffer-create " *news-fetch*"))
+            made)
+        (with-current-buffer buffer (insert "old output"))
+        (cl-letf (((symbol-function 'make-process) (lambda (&rest args) (setq made args) 'fetch))
+                  ((symbol-function 'process-send-eof) #'ignore))
+          (fetch-news))
+        (expect (with-current-buffer buffer (buffer-string)) :to-equal "")
+        (expect (plist-get made :noquery) :to-be t)
+        ;; the store exists even while no news group is configured
+        (expect (file-directory-p news-maildir) :to-be t)
+        (kill-buffer buffer)))))
 
 (describe "start-news-fetch-timer"
   (it "sets one repeating fetch, the first an interval away, and none in batch"

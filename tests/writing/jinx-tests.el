@@ -6,9 +6,46 @@
           (locate-dominating-file (or load-file-name buffer-file-name)
                                   "helper.el")))
 (require 'buttercup)
+(require 'test-check)
+(require 'spec-test)
 
 (load-module-file "modules/writing/autoload/input-method.el")
 (load-module-file "modules/writing/autoload/jinx.el")
+
+(s/def :autocorrect/buffer bufferp)
+(s/def :autocorrect/start markerp)
+(s/def :autocorrect/end markerp)
+(s/def :autocorrect/typo stringp)
+(s/def :autocorrect/final stringp)
+(s/def :autocorrect/words (s/coll-of stringp :kind listp :min-count 1))
+(s/def :autocorrect/jinx (s/coll-of stringp :kind listp))
+(s/def :autocorrect/index natnump)
+(s/def :autocorrect/presses natnump)
+(s/def :autocorrect/tick integerp)
+(s/def :autocorrect/time stringp)
+(s/def :autocorrect/picked booleanp)
+(s/def :autocorrect/session
+       (s/keys :req-un [:autocorrect/buffer :autocorrect/start :autocorrect/end
+                        :autocorrect/typo :autocorrect/words :autocorrect/index
+                        :autocorrect/presses :autocorrect/jinx :autocorrect/tick]))
+(s/def :autocorrect/log-entry
+       (s/keys :req-un [:autocorrect/time :autocorrect/typo :autocorrect/final
+                        :autocorrect/picked :autocorrect/presses :autocorrect/words
+                        :autocorrect/jinx]))
+
+(s/fdef typo-cost
+  :args (s/cat :word stringp :typo stringp)
+  :ret floatp
+  :fn (lambda (%)
+        (let ((args (plist-get % :args)))
+          (eq (= 0 (plist-get % :ret))
+              (string= (downcase (plist-get args :word))
+                       (downcase (plist-get args :typo)))))))
+
+(defconst jinx-tests--word-gen
+  (gen/fmap (lambda (chars) (apply #'string chars))
+            (gen/list (gen/elements '(?a ?b ?e ?q ?w ?s ?á ?ё ?е ?и ?й ?A ?E))))
+  "Short words of Latin and Cyrillic letters, some accented or capital.")
 
 (describe "insert-comma"
   (it "backs over preceding spaces and re-attaches the comma"
@@ -215,7 +252,65 @@ See `jinx-tests--dict-words' for the dictionary of each word."
     (expect (typo-cost "привет" "привит") :to-equal 1.3)
     (expect (typo-cost "привет" "прившт") :to-equal 1.8))
   (it "keeps й apart from и, two keys far apart"
-    (expect (typo-cost "мой" "мои") :to-equal 1.8)))
+    (expect (typo-cost "мой" "мои") :to-equal 1.8))
+  (it "charges a doubled letter at the end of the typo as a doubled letter"
+    (expect (typo-cost "go" "goo") :to-equal 0.6))
+  (it "charges the second letter of a double at the start left out as a double"
+    (expect (typo-cost "eel" "el") :to-equal 0.5))
+  (it "charges the first letter left out, put in, or mistyped"
+    (expect (typo-cost "the" "he") :to-equal 1.0)
+    (expect (typo-cost "he" "the") :to-equal 1.6)
+    (expect (typo-cost "a" "b") :to-equal 1.8))
+  (it "is 0 exactly for the same word in any case"
+    (stest/checking 'typo-cost '(:spec-test-check/opts (:num-tests 100 :max-size 8))))
+  (it "lies between 0.3 and 1.8 times the Levenshtein distance"
+    (tc/checking "bounded by string-distance" (:num-tests 100 :max-size 8)
+        [word jinx-tests--word-gen typo jinx-tests--word-gen]
+      (let ((cost (typo-cost word typo))
+            (distance (string-distance (downcase word) (downcase typo))))
+        (expect (<= (* 0.3 distance) (+ cost 1e-9)) :to-be t)
+        (expect (<= cost (+ (* 1.8 distance) 1e-9)) :to-be t))))
+  (it "charges a swap of two different letters at most 0.8"
+    (tc/checking "swap" (:num-tests 100 :max-size 8)
+        [word (gen/fmap (lambda (w) (concat "ab" w)) jinx-tests--word-gen)
+         at gen/nat]
+      (let* ((i (mod at (1- (length word))))
+             (typo (concat (substring word 0 i) (substring word (1+ i) (+ i 2))
+                           (substring word i (1+ i)) (substring word (+ i 2)))))
+        (when (/= (downcase (aref word i)) (downcase (aref word (1+ i))))
+          (expect (<= (typo-cost word typo) 0.8) :to-be t))))))
+
+(describe "typo--neighbors-p"
+  (it "takes keys on the next row three quarters of a key off as neighbors, not more"
+    (expect (typo--neighbors-p ?w ?a) :to-be-truthy)
+    (expect (typo--neighbors-p ?w ?d) :not :to-be-truthy))
+  (it "is symmetric and never holds for a key and itself"
+    (tc/checking "symmetric" (:num-tests 100)
+        [a (gen/elements (mapcar #'car typo--keys))
+         b (gen/elements (cons ?1 (mapcar #'car typo--keys)))]
+      (expect (and (typo--neighbors-p a b) t) :to-be (and (typo--neighbors-p b a) t))
+      (expect (typo--neighbors-p a a) :not :to-be-truthy))))
+
+(describe "jinx-autocorrect--match-case"
+  (it "leaves a word with a capital inside as it is"
+    (expect (jinx-autocorrect--match-case "Iphone" "iPhone") :to-equal "iPhone"))
+  (it "changes nothing but the case, and only for a capitalized typo"
+    (tc/checking "case only" (:num-tests 100 :max-size 8)
+        [typo jinx-tests--word-gen word jinx-tests--word-gen]
+      (let ((got (jinx-autocorrect--match-case typo word)))
+        (expect (downcase got) :to-equal (downcase word))
+        (when (string= typo (downcase typo))
+          (expect got :to-equal word))))))
+
+(describe "jinx-autocorrect--case-penalty"
+  (it "charges all caps 8, and a single capital letter only as a capital"
+    (expect (jinx-autocorrect--case-penalty "thw" "THE") :to-equal 8.0)
+    (expect (jinx-autocorrect--case-penalty "i" "I") :to-equal 2.0)))
+
+(describe "jinx-autocorrect--script"
+  (it "takes the first letter, and nil without one"
+    (expect (jinx-autocorrect--script "-привет") :to-be 'cyrillic)
+    (expect (jinx-autocorrect--script "123") :to-be nil)))
 
 (describe "word-log-frequency"
   (it "gives the log share of a word, and a word not listed the lowest less 2"
@@ -236,7 +331,47 @@ See `jinx-tests--dict-words' for the dictionary of each word."
   (it "gives 0 without any counts"
     (let ((word-counts-file (expand-file-name "no-counts.txt" temporary-file-directory))
           (word-counts--cache nil))
-      (expect (word-log-frequency "the" "en") :to-equal 0.0))))
+      (expect (word-log-frequency "the" "en") :to-equal 0.0)))
+  (it "gives 0 for a counts file with no count in it"
+    (jinx-tests--with-counts '("no counts here")
+      (expect (word-log-frequency "the" "en") :to-equal 0.0)))
+  (it "takes a rarest count of 0 as 1 for a word not listed"
+    (jinx-tests--with-counts '("the\t10" "zero\t0")
+      (expect (word-log-frequency "zzz" "en") :to-equal (- (log 1) (log 10) 2))))
+  (it "reads each file once"
+    (jinx-tests--with-counts '("the\t10" "and\t10")
+      (let ((before (word-log-frequency "the" "en")))
+        (delete-file word-counts-file)
+        (expect (word-log-frequency "the" "en") :to-equal before))))
+  (it "ignores an apostrophe that starts the word, and gives a word of no parts the floor"
+    (jinx-tests--with-counts '("the\t1000" "and\t100" "rare\t10")
+      (expect (word-log-frequency "'the" "en") :to-equal (word-log-frequency "the" "en"))
+      (expect (word-log-frequency "-" "en") :to-equal (- (log 10) (log 1110) 2))))
+  (it "ranks a more frequent word higher, and a word not listed below all listed"
+    (tc/checking "frequency order" (:num-tests 50 :max-size 10)
+        ;; A counts file lists the most frequent word first.
+        [counts (gen/fmap (lambda (cs) (sort cs (lambda (a b) (< b a))))
+                          (gen/not-empty (gen/list (gen/choose 1 1000))))]
+      (let ((lines (seq-map-indexed (lambda (count i) (format "w%c\t%d" (+ ?a i) count))
+                                    counts)))
+        (jinx-tests--with-counts lines
+          (let ((logs (seq-map-indexed (lambda (_ i) (word-log-frequency (format "w%c" (+ ?a i)) "en"))
+                                       counts))
+                (missing (word-log-frequency "absent" "en")))
+            (expect (seq-every-p (lambda (l) (<= l 0)) logs) :to-be t)
+            (expect (seq-every-p (lambda (l) (< missing l)) logs) :to-be t)
+            (seq-mapn (lambda (c1 l1)
+                        (seq-mapn (lambda (c2 l2)
+                                    (when (< c1 c2) (expect (< l1 l2) :to-be t)))
+                                  counts logs))
+                      counts logs)))))))
+
+(describe "word-counts-read-all"
+  (it "reads the counts of every language"
+    (jinx-tests--with-language-counts '(("en" "the\t10") ("es" "que\t10"))
+      (word-counts-read-all)
+      (expect (mapcar #'car word-counts--cache)
+              :to-have-same-items-as (list (word-counts--file "en") (word-counts--file "es"))))))
 
 (describe "fetch-word-counts"
   (it "writes each language's counts, tab separated, and drops the counts read before"
@@ -259,7 +394,56 @@ See `jinx-tests--dict-words' for the dictionary of each word."
                       (buffer-string))
                     :to-equal "de\t5\nque\t4\n")
             (expect word-counts--cache :to-be nil))
-        (delete-directory dir t)))))
+        (delete-directory dir t))))
+
+  (it "says how many words each language got, and keeps at most 100,000"
+    (let* ((dir (file-truename (make-temp-file "word-counts" t)))
+           (word-counts-file (expand-file-name "word-counts.txt" dir))
+           (word-counts-sources '(("en" . "https://en") ("es" . "https://es")))
+           (word-counts--cache nil)
+           (said nil))
+      (unwind-protect
+          (cl-letf (((symbol-function 'url-insert-file-contents)
+                     (lambda (url)
+                       (if (equal url "https://es")
+                           (insert "de 5\n")
+                         (dotimes (i 100001) (insert "w" (number-to-string i) " 1\n")))))
+                    ((symbol-function 'message)
+                     (lambda (format &rest args) (setq said (apply #'format format args)))))
+            (fetch-word-counts)
+            (expect said :to-equal (format "Wrote word counts (en 100000, es 1) next to %s"
+                                           word-counts-file))
+            (expect (with-temp-buffer
+                      (insert-file-contents word-counts-file)
+                      (count-lines (point-min) (point-max)))
+                    :to-equal 100000))
+        (delete-directory dir t))))
+
+  (it "writes counts that read back as the words and counts of the source"
+    (tc/checking "round trip" (:num-tests 30 :max-size 10)
+        [pairs (gen/list (gen/tuple (gen/not-empty gen/string-alphanumeric) gen/nat
+                                    (gen/elements '(" " "\t" "  " " \t"))
+                                    (gen/elements '("" " " "\t"))))]
+      (let* ((pairs (seq-uniq (mapcar (lambda (v) (append v nil)) pairs)
+                              (lambda (a b) (equal (car a) (car b)))))
+             (dir (file-truename (make-temp-file "word-counts" t)))
+             (word-counts-file (expand-file-name "word-counts.txt" dir))
+             (word-counts-sources '(("en" . "https://en")))
+             (word-counts--cache nil))
+        (unwind-protect
+            (cl-letf (((symbol-function 'url-insert-file-contents)
+                       (lambda (_url)
+                         (pcase-dolist (`(,word ,count ,sep ,lead) pairs)
+                           (insert lead word sep (number-to-string count) "\n"))))
+                      ((symbol-function 'message) #'ignore))
+              (fetch-word-counts)
+              (if-let* ((table (car (word-counts--read "en"))))
+                  (progn
+                    (expect (hash-table-count table) :to-equal (length pairs))
+                    (pcase-dolist (`(,word ,count . ,_) pairs)
+                      (expect (gethash word table) :to-equal count)))
+                (expect pairs :to-be nil)))
+          (delete-directory dir t))))))
 
 (describe "jinx-autocorrect--suggestions"
   (it "lists each dictionary's words with its language, in jinx's order"
@@ -320,7 +504,49 @@ See `jinx-tests--dict-words' for the dictionary of each word."
         (expect (car (jinx-autocorrect--rank "fiel" (jinx-tests--en "file" "field" "feel")))
                 :to-equal "field")
         (expect (car (jinx-autocorrect--rank "Fiel" (jinx-tests--en "file" "field" "feel")))
-                :to-equal "Field")))))
+                :to-equal "Field"))))
+  (it "lets a cheaper typo beat a word only 20 times as common"
+    (jinx-tests--with-counts '("thy\t2000" "the\t100")
+      (jinx-tests--with-log _log
+        (expect (jinx-autocorrect--rank "thw" (jinx-tests--en "thy" "the"))
+                :to-equal '("the" "thy")))))
+  (it "without counts or picks, ranks each word once, the cheapest typo first"
+    (tc/checking "rank by cost" (:num-tests 100 :max-size 6)
+        [typo (gen/fmap #'downcase jinx-tests--word-gen)
+         words (gen/list (gen/fmap #'downcase jinx-tests--word-gen))]
+      (let ((word-counts-file (expand-file-name "no-counts.txt" temporary-file-directory))
+            (word-counts--cache nil)
+            (jinx-autocorrect-log-file nil)
+            (jinx-autocorrect--picks-cache nil))
+        (let ((ranked (jinx-autocorrect--rank typo (apply #'jinx-tests--en words))))
+          (expect ranked :to-have-same-items-as (seq-uniq words))
+          (expect (length ranked) :to-equal (length (seq-uniq words)))
+          (seq-mapn (lambda (a b)
+                      (expect (<= (typo-cost a typo) (typo-cost b typo)) :to-be t))
+                    ranked (cdr ranked)))))))
+
+(describe "jinx-autocorrect--suggestions property"
+  (it "keeps, in jinx's order, the words of the typo's script"
+    (let ((word-gen (gen/let [script (gen/elements '(latin cyrillic digits))
+                              digit gen/boolean
+                              letters (gen/not-empty (gen/list (gen/elements '(0 1 2))))]
+                      (cons script
+                            (concat (if digit "7" "")
+                                    (mapconcat (lambda (i)
+                                                 (string (aref (pcase script
+                                                                 ('latin "abc")
+                                                                 ('cyrillic "абв")
+                                                                 ('digits "123"))
+                                                               i)))
+                                               letters ""))))))
+      (tc/checking "same script" (:num-tests 100 :max-size 8)
+          [typo (gen/such-that (lambda (w) (not (eq (car w) 'digits))) word-gen)
+           words (gen/list word-gen)]
+        (jinx-tests--with-jinx (list (cons (cdr typo) (mapcar #'cdr words)))
+          (expect (jinx-autocorrect--suggestions (cdr typo))
+                  :to-equal (thread-last words
+                                         (seq-filter (lambda (w) (eq (car w) (car typo))))
+                                         (mapcar (lambda (w) (cons (cdr w) "en"))))))))))
 
 (defun jinx-tests--add-suggestion (list ht word group &optional suffix)
   "Stand-in for `jinx--add-suggestion': number WORD, keep it in LIST and HT.
@@ -350,6 +576,7 @@ GROUP and SUFFIX go on WORD as properties."
                     :to-equal '("привет" "пресет" "@превет"))
             (expect (mapcar (lambda (cand) (get-text-property 0 'jinx--prefix cand)) got)
                     :to-equal '("1 " "2 " "3 "))
+            (expect (get-text-property 0 'jinx--group (nth 0 got)) :to-equal "Suggestions")
             (expect (get-text-property 0 'jinx--group (nth 2 got)) :to-equal "Accept and save")
             (expect (get-text-property 0 'jinx--suffix (nth 2 got)) :to-equal " [File]")))))))
 
@@ -436,11 +663,15 @@ GROUP and SUFFIX go on WORD as properties."
     (with-temp-buffer
       (insert "I typed adn")
       (jinx-tests--with-jinx '(("adn" "and" "an") ("teh" "the" "tech"))
-        (jinx-tests--with-log _log
+        (jinx-tests--with-log log
           (jinx-autocorrect-last)
           (insert " teh")
           (jinx-autocorrect-last)
-          (expect (buffer-string) :to-equal "I typed and the")))))
+          (expect (buffer-string) :to-equal "I typed and the")
+          ;; the first correction ends, and is logged, before the second starts
+          (expect (mapcar (lambda (entry) (plist-get entry :final))
+                          (jinx-tests--log-entries log))
+                  :to-equal '("and"))))))
 
   (it "puts the typo back and opens jinx's dialog on it when asked during a cycle"
     (with-temp-buffer
@@ -472,6 +703,7 @@ GROUP and SUFFIX go on WORD as properties."
             (jinx-autocorrect-last)
             (jinx-autocorrect--finish)
             (let ((entry (car (jinx-tests--log-entries log))))
+              (expect entry :to-conform-to :autocorrect/log-entry)
               (expect (list (plist-get entry :typo) (plist-get entry :final)
                             (plist-get entry :picked) (plist-get entry :presses))
                       :to-equal '("fiel" "field" t 2))
@@ -504,7 +736,84 @@ GROUP and SUFFIX go on WORD as properties."
           (expect (timer--function jinx-autocorrect--timer) :to-be #'jinx-autocorrect--finish)
           (timer-event-handler jinx-autocorrect--timer)
           (expect jinx-autocorrect--session :to-be nil)
-          (expect (length (jinx-tests--log-entries log)) :to-equal 1))))))
+          (expect (length (jinx-tests--log-entries log)) :to-equal 1)))))
+
+  (it "stops its timer and frees its markers when it ends"
+    (with-temp-buffer
+      (insert "I typed adn")
+      (jinx-tests--with-jinx '(("adn" "and"))
+        (jinx-tests--with-log _log
+          (jinx-autocorrect-last)
+          (let ((timer jinx-autocorrect--timer)
+                (start (plist-get jinx-autocorrect--session :start))
+                (end (plist-get jinx-autocorrect--session :end)))
+            (expect jinx-autocorrect--session :to-conform-to :autocorrect/session)
+            (jinx-autocorrect--finish)
+            (expect (memq timer timer-list) :to-be nil)
+            (expect (list (marker-buffer start) (marker-buffer end)) :to-equal '(nil nil)))))))
+
+  (it "puts no ellipsis after exactly ten next words"
+    (with-temp-buffer
+      (insert "I typed adn")
+      (jinx-tests--with-jinx '(("adn" "and" "an" "ad" "add" "ads" "aid" "aide"
+                                "aids" "ado" "adz" "Ada"))
+        (jinx-tests--with-counts '("and\t1000")
+          (jinx-tests--with-log log
+            (let ((said nil))
+              (cl-letf (((symbol-function 'message)
+                         (lambda (format &rest args) (setq said (apply #'format format args)))))
+                (jinx-autocorrect-last)
+                (expect said :to-equal (string-join (cdr (plist-get jinx-autocorrect--session
+                                                                    :words))
+                                                    ", "))
+                (jinx-autocorrect--finish)
+                ;; the log keeps the first ten of the eleven words
+                (expect (length (plist-get (car (jinx-tests--log-entries log)) :words))
+                        :to-equal 10))))))))
+
+  (it "cycles the word in place after point moved away"
+    (with-temp-buffer
+      (insert "I typed adn")
+      (jinx-tests--with-jinx '(("adn" "and" "an"))
+        (jinx-tests--with-log _log
+          (jinx-autocorrect-last)
+          (goto-char (point-min))
+          (jinx-autocorrect-last)
+          (expect (buffer-string) :to-equal "I typed an")))))
+
+  (it "flashes the word it put in"
+    (with-temp-buffer
+      (insert "I typed adn")
+      (jinx-tests--with-jinx '(("adn" "and"))
+        (jinx-tests--with-log _log
+          (let ((flashed nil))
+            (cl-letf (((symbol-function 'pulse-momentary-highlight-region)
+                       (lambda (start end &rest _) (setq flashed (list start end)))))
+              (jinx-autocorrect-last)
+              (expect flashed :to-equal '(9 12))))))))
+
+  (it "shows the next ranked word on each press, the text around it untouched"
+    (tc/checking "cycle bounds" (:num-tests 50 :max-size 6)
+        [prefix (gen/fmap (lambda (parts) (concat (apply #'concat parts) " "))
+                          (gen/list (gen/elements '("x" "y" " "))))
+         suffix (gen/elements '("" " zz" ". Zz"))
+         words (gen/not-empty (gen/set (gen/elements '("and" "an" "Adan" "ad" "aid"
+                                                        "adds" "a dn" "dan"))))
+         presses (gen/choose 1 6)]
+      (with-temp-buffer
+        (insert prefix "adn")
+        (save-excursion (insert suffix))
+        (jinx-tests--with-jinx (list (cons "adn" words))
+          (jinx-tests--with-log _log
+            (let ((word-counts-file (expand-file-name "no-counts.txt" temporary-file-directory))
+                  (word-counts--cache nil))
+              (dotimes (_ presses) (jinx-autocorrect-last))
+              (let* ((ranked (plist-get jinx-autocorrect--session :words))
+                     (word (nth (mod (1- presses) (length ranked)) ranked)))
+                (expect (buffer-string) :to-equal (concat prefix word suffix))
+                (expect (point) :to-equal (+ 1 (length prefix) (length word)))
+                (expect jinx-autocorrect--session
+                        :to-conform-to :autocorrect/session)))))))))
 
 (defconst jinx-tests--abbrev-file
   (concat ";;-*-coding: utf-8;-*-\n"
@@ -584,6 +893,146 @@ GROUP and SUFFIX go on WORD as properties."
             (expect (with-temp-buffer (insert-file-contents file) (buffer-string))
                     :to-equal jinx-tests--abbrev-file)))))))
 
+(describe "jinx-autocorrect--picks"
+  (it "reads the log once, and again for another log file"
+    (jinx-tests--with-log log
+      (jinx-autocorrect--log (list :typo "adn" :final "and" :picked t))
+      (let ((table (jinx-autocorrect--picks)))
+        (expect (gethash "adn" table) :to-equal '(("and" . 1)))
+        (expect (jinx-autocorrect--picks) :to-be table))
+      (let ((jinx-autocorrect-log-file (concat log ".other")))
+        (expect (hash-table-count (jinx-autocorrect--picks)) :to-equal 0))))
+  (it "learns only for the session without a log file"
+    (let ((jinx-autocorrect-log-file nil)
+          (jinx-autocorrect--picks-cache nil))
+      (expect (hash-table-count (jinx-autocorrect--picks)) :to-equal 0))))
+
+(describe "jinx-autocorrect--read-log"
+  (it "skips the lines that do not read"
+    (jinx-tests--with-log log
+      (write-region "(:a 1)\n)\n(:b 2)\n" nil log)
+      (expect (jinx-autocorrect--read-log log) :to-equal '((:a 1) (:b 2))))))
+
+(describe "jinx-autocorrect--log"
+  (it "puts each entry on its own line"
+    (jinx-tests--with-log log
+      (jinx-autocorrect--log '(:typo "a"))
+      (jinx-autocorrect--log '(:typo "b"))
+      (expect (jinx-tests--log-entries log) :to-equal '((:typo "a") (:typo "b")))))
+  (it "says why it could not write the log"
+    (let* ((file (make-temp-file "jinx-autocorrect"))
+           (jinx-autocorrect-log-file (expand-file-name "sub/x.log" file))
+           (debug-on-error nil)
+           (said nil))
+      (unwind-protect
+          (cl-letf (((symbol-function 'message)
+                     (lambda (format &rest args) (setq said (apply #'format format args)))))
+            (jinx-autocorrect--log '(:typo "a"))
+            (expect (string-prefix-p "jinx-autocorrect: " said) :to-be t))
+        (delete-file file)))))
+
+(defconst jinx-tests--abbrev-file-loose
+  (concat "(define-abbrev-table 'text-mode-abbrev-table\n"
+          "  '(\n"
+          "    (\"tm\" \"text mode\" nil :count 0)\n"
+          "   ))\n\n"
+          "(define-abbrev-table 'global-abbrev-table\n"
+          "  '(\n"
+          "    ;; typos :)\n"
+          "    (\"teh\" \"the\" nil :count 0)\n"
+          "   )\n"
+          "  )\n")
+  "An abbrev file with another table first, a paren in a comment, parens apart.")
+
+(describe "jinx-autocorrect--append-abbrev"
+  (it "adds to the global table only, below one heading, whatever the layout"
+    (jinx-tests--with-abbrevs file
+      (with-temp-file file (insert jinx-tests--abbrev-file-loose))
+      (jinx-autocorrect--append-abbrev "adn" "and")
+      (jinx-autocorrect--append-abbrev "hte" "the")
+      (expect (with-temp-buffer (insert-file-contents file) (buffer-string))
+              :to-equal
+              (string-replace
+               "    (\"teh\" \"the\" nil :count 0)\n"
+               (concat "    (\"teh\" \"the\" nil :count 0)\n\n"
+                       "    " jinx-autocorrect--abbrev-heading "\n"
+                       "    (\"adn\" \"and\" nil :count 0)\n"
+                       "    (\"hte\" \"the\" nil :count 0)\n")
+               jinx-tests--abbrev-file-loose))))
+  (it "leaves a file without a global table alone"
+    (jinx-tests--with-abbrevs file
+      (with-temp-file file (insert ";; nothing\n"))
+      (jinx-autocorrect--append-abbrev "adn" "and")
+      (expect (with-temp-buffer (insert-file-contents file) (buffer-string))
+              :to-equal ";; nothing\n"))))
+
+(describe "jinx-autocorrect--add-abbrev"
+  (it "makes a lowercase pair an abbrev that expands, and says so"
+    (jinx-tests--with-abbrevs _file
+      (let ((said nil))
+        (cl-letf (((symbol-function 'message)
+                   (lambda (format &rest args) (setq said (apply #'format format args)))))
+          (jinx-autocorrect--add-abbrev "adn" "and"))
+        (expect said :to-equal "Abbrev added: adn -> and")
+        (expect (abbrev-get (abbrev--symbol "adn" global-abbrev-table) :count) :to-equal 0)
+        (with-temp-buffer
+          (let ((local-abbrev-table nil))
+            (insert "adn")
+            (expand-abbrev)
+            (expect (buffer-string) :to-equal "and"))))))
+  (it "makes no abbrev for a word with a capital"
+    (jinx-tests--with-abbrevs _file
+      (cl-letf (((symbol-function 'message) #'ignore))
+        (jinx-autocorrect--add-abbrev "ive" "I've"))
+      (expect (abbrev-expansion "ive" global-abbrev-table) :to-be nil))))
+
+(describe "insert-comma point"
+  (it "leaves point after the space that follows the comma"
+    (with-temp-buffer
+      (insert "foo bar")
+      (goto-char 5)
+      (insert-comma)
+      (expect (point) :to-equal 6))
+    (with-temp-buffer
+      (insert "foo bar")
+      (goto-char 4)
+      (insert-comma)
+      (expect (point) :to-equal 6)))
+  (it "adds one comma right after the text before point, a space and point after it"
+    (tc/checking "comma" (:num-tests 100 :max-size 12)
+        [text (gen/fmap (lambda (parts) (apply #'concat parts))
+                        (gen/list (gen/elements '("a" "b" " " "  "))))
+         at gen/nat]
+      (with-temp-buffer
+        (insert text)
+        (let ((pos (1+ (mod at (1+ (length text))))))
+          (goto-char pos)
+          (insert-comma)
+          (let* ((comma (- (point) 2))
+                 (got (buffer-string))
+                 (without (concat (substring got 0 (1- comma)) (substring got comma))))
+            (expect (buffer-substring comma (point)) :to-equal ", ")
+            (expect (memq (char-before comma) '(?\s)) :to-be nil)
+            (expect (member without (list text (concat (substring text 0 (1- pos)) " "
+                                                       (substring text (1- pos)))))
+                    :to-be-truthy)))))))
+
+(describe "insert-dash em-dash"
+  (it "turns a quad dash at buffer start into an em-dash"
+    (with-temp-buffer
+      (insert "---")
+      (insert-dash)
+      (expect (buffer-string) :to-equal "— ")))
+  (it "never leaves four dashes in a row, and each em-dash stands for four"
+    (tc/checking "dashes" (:num-tests 100 :max-size 20)
+        [keys (gen/list (gen/elements '("a" " " "-" "-" "-")))]
+      (with-temp-buffer
+        (dolist (key keys)
+          (if (equal key "-") (insert-dash) (insert key)))
+        (expect (string-search "----" (buffer-string)) :to-be nil)
+        (expect (string-replace "— " "----" (buffer-string))
+                :to-equal (apply #'concat keys))))))
+
 (describe "jinx-mode-off-h"
   :var (calls)
 
@@ -595,3 +1044,7 @@ GROUP and SUFFIX go on WORD as properties."
       (jinx-mode-off-h)
       (jinx-mode-off-h (current-buffer))
       (expect calls :to-equal '(-1 -1)))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

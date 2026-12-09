@@ -6,6 +6,7 @@
           (locate-dominating-file (or load-file-name buffer-file-name)
                                   "helper.el")))
 (require 'buttercup)
+(require 'test-check)
 
 (load-module-file "modules/email/autoload/quotes.el")
 
@@ -84,4 +85,23 @@
       (insert "> see " (propertize "link" 'face 'link) "\n")
       (highlight-mail-quotes)
       (expect (get-text-property 1 'face) :to-be 'message-cited-text-1)
-      (expect (get-text-property 8 'face) :to-equal '(link message-cited-text-1)))))
+      (expect (get-text-property 8 'face) :to-equal '(link message-cited-text-1))))
+  (it "paints any quoted line as message-mode does, and leaves the text as it was"
+    (tc/checking "quote faces" (:num-tests 30 :max-size 6)
+        [lines (gen/not-empty
+                (gen/list (gen/fmap (lambda (parts) (concat (apply #'concat (aref parts 0)) (aref parts 1)))
+                                    (gen/tuple (gen/list (gen/elements '(">" "> " ">  ")))
+                                               (gen/elements '("a" "word b" ""))))))]
+      (let ((text (mapconcat (lambda (line) (concat line "\n")) lines "")))
+        (expect (with-temp-buffer
+                  (insert text)
+                  (highlight-mail-quotes)
+                  (buffer-substring-no-properties (point-min) (point-max)))
+                :to-equal text)
+        (dolist (line (seq-filter (lambda (line) (string-match-p "[a-z]\\'" line)) lines))
+          (expect (quotes-tests-face text line)
+                  :to-be (quotes-tests-message-mode-face text line)))))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

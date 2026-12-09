@@ -271,12 +271,12 @@ Branches a `modulep!' test rules out are dead code and give none."
         (t (drift-check--scan-all (cdr (drift-check--elements binding))))))
 
 (defun drift-check--scan-local-function (binding)
-  "Records for BINDING of a local function: its name and its body."
+  "Records for BINDING of a local function: its name and its body.
+A (FUNC EXP) binding gives the records of EXP, as `cl-flet' reads it."
   (when (consp binding)
-    (pcase-let ((`(,name ,arglist . ,body) (drift-check--elements binding)))
+    (pcase-let ((`(,name . ,rest) (drift-check--elements binding)))
       (cons (list :kind 'def :sym (drift-check--bare name))
-            (drift-check--scan-all (if (listp arglist) body
-                                     (cdr (drift-check--elements binding))))))))
+            (drift-check--scan-all (or (cdr rest) rest))))))
 
 (defun drift-check--scan-defadvice (name pos arity rest)
   "Records for the places and body of a defadvice! of NAME, read at POS.
@@ -388,7 +388,11 @@ ARITY is the advice's arity, REST what follows its arglist."
         (append (mapcar (lambda (sym) (list :kind 'def :sym sym))
                         (drift-check--named (car args)))
                 (drift-check--scan-all (cdr args))))
-       ((eq head 'cl-defmethod) (drift-check--scan-all (cdr args)))
+       ((eq head 'cl-defmethod)
+        (thread-last (cdr args)
+                     (seq-drop-while (lambda (x) (not (listp (drift-check--bare x)))))
+                     (cdr)
+                     (drift-check--scan-all)))
        ((eq head 'cl-defstruct) (drift-check--scan-defstruct args))
        ((eq head 'define-advice) (drift-check--scan-define-advice args))
        ((and (memq head '(if-let when-let))

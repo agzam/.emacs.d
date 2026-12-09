@@ -6,6 +6,7 @@
           (locate-dominating-file (or load-file-name buffer-file-name)
                                   "helper.el")))
 (require 'buttercup)
+(require 'test-check)
 
 (load-module-file "modules/multimedia/autoload/mpv.el")
 (load-module-file "modules/multimedia/autoload/subed.el")
@@ -19,6 +20,45 @@
 (defun subed-tests--metadata-overlays ()
   (seq-filter (lambda (ov) (overlay-get ov 'subtitle-metadata))
               (overlays-in (point-min) (point-max))))
+
+(defconst subed-tests--entries-gen
+  (gen/not-empty
+   (gen/list (gen/vector (gen/not-empty gen/string-alphanumeric) 1 3)))
+  "Subtitle entries, each a vector of 1-3 non-empty text lines.")
+
+(defun subed-tests--subtitles (entries format)
+  "Subtitle file text holding ENTRIES in FORMAT: srt, vtt or vtt-ids."
+  (concat
+   (unless (eq format 'srt) "WEBVTT\nKind: captions\nLanguage: en\n\n")
+   (mapconcat
+    (lambda (pair)
+      (pcase-let ((`(,n . ,lines) pair))
+        (concat (unless (eq format 'vtt) (format "%d\n" n))
+                (if (eq format 'srt)
+                    (format "00:00:%02d,000 --> 00:00:%02d,500\n" n n)
+                  (format "00:00:%02d.000 --> 00:00:%02d.500 align:start\n" n n))
+                (string-join (append lines nil) "\n")
+                "\n\n")))
+    (seq-map-indexed (lambda (lines i) (cons (1+ i) lines)) entries)
+    "")))
+
+(defun subed-tests--visible-text ()
+  "The buffer text that redisplay would show."
+  (apply #'string
+         (seq-remove #'null
+                     (mapcar (lambda (pos) (unless (invisible-p pos) (char-after pos)))
+                             (number-sequence (point-min) (1- (point-max)))))))
+
+(defun subed-tests--plain-text (text)
+  "What `subed-view-plain-text' shows for subtitle TEXT."
+  (let (shown)
+    (cl-letf (((symbol-function 'switch-to-buffer-other-window)
+               (lambda (buf) (setq shown buf))))
+      (with-temp-buffer
+        (insert text)
+        (subed-view-plain-text)))
+    (with-current-buffer shown
+      (list (buffer-string) (point)))))
 
 (defun subed-tests--here ()
   "Point's line, and whether point sits on hidden text."
@@ -52,6 +92,27 @@
         (expect (seq-every-p (lambda (ov) (> (overlay-start ov) (length "WEBVTT")))
                              ovs)
                 :to-be-truthy))))
+
+  (it "hides all but the text and one newline of every entry"
+    (spy-on 'redraw-display)
+    (tc/checking "visible text" (:num-tests 60 :max-size 10)
+        [entries subed-tests--entries-gen
+         format (gen/elements '(srt vtt vtt-ids))]
+      (with-temp-buffer
+        (insert (subed-tests--subtitles entries format))
+        (subed-toggle-srt-metadata)
+        (expect (subed-tests--visible-text)
+                :to-equal
+                (concat (unless (eq format 'srt) "WEBVTT\nKind: captions\nLanguage: en\n\n")
+                        (mapconcat (lambda (lines) (concat (string-join (append lines nil) "\n") "\n"))
+                                   entries ""))))))
+
+  (it "redraws so the hidden metadata leaves the screen"
+    (spy-on 'redraw-display)
+    (with-temp-buffer
+      (insert subed-tests--srt)
+      (subed-toggle-srt-metadata)
+      (expect 'redraw-display :to-have-been-called)))
 
   ;; ]] and [[ run subed's own motions, so hidden metadata must not strand
   ;; point on an invisible line
@@ -93,7 +154,34 @@
         (insert subed-tests--vtt)
         (subed-view-plain-text)))
     (expect (with-current-buffer shown (buffer-string))
-            :to-equal "Hola mundo\nSegunda linea")))
+            :to-equal "Hola mundo\nSegunda linea"))
+
+  (it "shows the text of every entry, one entry per line, from the top"
+    (tc/checking "plain text" (:num-tests 60 :max-size 10)
+        [entries subed-tests--entries-gen
+         format (gen/elements '(srt vtt vtt-ids))]
+      (expect (subed-tests--plain-text (subed-tests--subtitles entries format))
+              :to-equal
+              (list (mapconcat (lambda (lines) (string-join (append lines nil) "\n"))
+                               entries "\n")
+                    1))))
+
+  (it "separates a one-character first entry from the next"
+    (expect (car (subed-tests--plain-text (subed-tests--subtitles '(["a"] ["b"]) 'srt)))
+            :to-equal "a\nb"))
+
+  (it "keeps at most one blank line where entries have no text"
+    (expect (subed-tests--plain-text
+             (concat "1\n00:00:01,000 --> 00:00:02,000\na\n\n"
+                     "2\n00:00:03,000 --> 00:00:04,000\n\n\n"
+                     "3\n00:00:05,000 --> 00:00:06,000\n\n\n"
+                     "4\n00:00:07,000 --> 00:00:08,000\nb\n\n"))
+            :to-equal '("a\n\nb" 1)))
+
+  (it "replaces what an earlier call showed"
+    (subed-tests--plain-text subed-tests--vtt)
+    (expect (car (subed-tests--plain-text subed-tests--srt))
+            :to-equal "Hello world\nSecond line")))
 
 (defmacro subed-tests--with-player (file-name existing guess &rest body)
   "Run BODY with the player stubbed: the buffer visits FILE-NAME, EXISTING
@@ -168,22 +256,26 @@ Everything the server receives lands in RECEIVED."
        (ignore-errors (delete-file ,socket)))))
 
 (describe "subed-mpv-attach"
-  :var (socket received plays subed-mpv-socket-dir)
+  :var (socket received plays real-socket-dir)
 
   (before-all (require 'subed) (require 'mpv))
   (before-each
     ;; unix socket paths cap at 104 bytes on macOS; the sandbox path plus
-    ;; subed's 38-char socket name would overflow it
-    (setq subed-mpv-socket-dir (make-temp-file "/tmp/subed-sk" t)
+    ;; subed's 38-char socket name would overflow it.  subed is not loaded
+    ;; when this file is, so a :var binding of its option is lexical and
+    ;; never reaches subed: the default value is what subed reads.
+    (setq real-socket-dir (default-value 'subed-mpv-socket-dir)
           socket (expand-file-name "mpv-el.sock" test-sandbox-dir)
           received ""
           plays nil)
+    (set-default 'subed-mpv-socket-dir (make-temp-file "/tmp/subed-sk" t))
     (ignore-errors (delete-file socket)))
   (after-each
     (dolist (b (buffer-list))
       (when (string-match-p "subed-mpv-buffer" (buffer-name b))
         (kill-buffer b)))
-    (delete-directory subed-mpv-socket-dir t))
+    (delete-directory (default-value 'subed-mpv-socket-dir) t)
+    (set-default 'subed-mpv-socket-dir real-socket-dir))
 
   (defun subed-tests--attach (playing)
     "Attach a talk.srt buffer while mpv.el's player reports PLAYING; return the buffer."
@@ -208,7 +300,9 @@ Everything the server receives lands in RECEIVED."
               (expect subed-mpv-media-file :to-equal "/tmp/talk.mkv")
               (expect subed-mpv-is-playing :to-be t)
               (expect plays :to-be nil)
-              (accept-process-output nil 0.3)
+              (accept-process-output-until
+               (lambda () (and (string-match-p "\"sub-add\"" received)
+                               (string-match-p "\"observe_property\"" received))))
               (expect received :to-match "\"sub-add\",\"/tmp/talk.srt\",\"select\"")
               (expect received :to-match "\"observe_property\",1,\"time-pos\"")
               ;; subed's cleanup drops the link and its client, never mpv.el's side
@@ -225,6 +319,32 @@ Everything the server receives lands in RECEIVED."
             (expect plays :to-equal '("/tmp/talk.mkv"))
           (with-current-buffer buf (subed-mpv-kill))
           (kill-buffer buf))))))
+
+(describe "subed-mpv-attach steps"
+  :var (calls)
+  (before-all (require 'subed) (require 'mpv))
+  (before-each (setq calls nil))
+
+  (it "drops subed's own player first and replaces a stale link"
+    (cl-letf (((symbol-function 'subed-mpv-kill) (lambda () (push '(kill) calls)))
+              ((symbol-function 'subed-clear-file-duration-ms-cache)
+               (lambda () (push '(clear-cache) calls)))
+              ((symbol-function 'mpv-get-property)
+               (lambda (prop) (pcase prop ("path" "/tmp/talk.mkv") ("pause" t))))
+              ((symbol-function 'mpv-play) (lambda (f) (push (list 'play f) calls)))
+              ((symbol-function 'mpv-ipc-socket) (lambda (_) "/tmp/mpv.sock"))
+              ((symbol-function 'subed-mpv--socket) (lambda (&rest _) "/tmp/subed.sock"))
+              ((symbol-function 'make-symbolic-link)
+               (lambda (&rest args) (push (cons 'link args) calls)))
+              ((symbol-function 'subed-mpv--client-connect) #'ignore)
+              ((symbol-function 'subed-mpv-add-subtitles) #'ignore)
+              ((symbol-function 'subed-mpv--client-send) #'ignore))
+      (with-temp-buffer
+        (let ((mpv--process 'player))
+          (subed-mpv-attach "/tmp/talk.mkv")
+          (expect subed-mpv-is-playing :to-be nil))))
+    (expect (reverse calls)
+            :to-equal '((kill) (clear-cache) (link "/tmp/mpv.sock" "/tmp/subed.sock" t)))))
 
 (describe "subed-mpv-share-player-a"
   :var (calls)
@@ -326,3 +446,7 @@ Everything the server receives lands in RECEIVED."
             (expect (doom-so-long-p) :to-be-truthy))
         (with-current-buffer buf (setq buffer-file-name nil))
         (kill-buffer buf)))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

@@ -59,6 +59,33 @@
         (expect (car captured) :to-equal "open")
         (expect (cadr captured) :to-match "notes\\.txt\\'"))))
 
+  (it "hands a path with an apostrophe to open unchanged"
+    ;; call-process passes args without a shell, so no quoting applies
+    (let (captured)
+      (cl-letf (((symbol-function 'doom-call-process)
+                 (lambda (&rest args) (setq captured args) '(0 . ""))))
+        (macos-open-with nil "/tmp/it's")
+        (expect captured :to-equal '("open" "/tmp/it's")))))
+
+  (it "echoes the command it runs"
+    (let (echoed)
+      (cl-letf (((symbol-function 'doom-call-process) #'ignore)
+                ((symbol-function 'message)
+                 (lambda (fmt &rest args) (setq echoed (apply #'format fmt args)))))
+        (macos-open-with "Finder" "/tmp/x")
+        (expect echoed :to-equal "Running: (\"open\" \"-a\" \"Finder\" \"/tmp/x\")"))))
+
+  (it "opens the file at point in dired"
+    (let (captured)
+      (cl-letf (((symbol-function 'doom-call-process)
+                 (lambda (&rest args) (setq captured args) '(0 . "")))
+                ((symbol-function 'dired-get-file-for-visit)
+                 (lambda () "/tmp/dired-pick.txt")))
+        (with-temp-buffer
+          (setq major-mode 'dired-mode)
+          (macos-open-with))
+        (expect captured :to-equal '("open" "/tmp/dired-pick.txt")))))
+
   (it "passes -a APP before the path when an app is named"
     (let (captured)
       (cl-letf (((symbol-function 'doom-call-process)

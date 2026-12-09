@@ -190,3 +190,81 @@ one the command handed over."
           (set-buffer-font (current-buffer))))
       (expect buffer-face-mode :to-be-truthy)
       (expect buffer-face-mode-face :to-equal 'variable-pitch))))
+
+(describe "font-family-sample"
+  (it "sets the specimen in the family, after an unstyled indent"
+    (let ((sample (font-family-sample (propertize "Alpha" 'consult--type ?p))))
+      (expect (substring-no-properties sample) :to-equal "  Handgloves 0Oo1Il")
+      (expect (get-text-property 0 'face sample) :to-be nil)
+      (expect (get-text-property 2 'face sample) :to-equal '(:family "Alpha")))))
+
+(defface fonts-tests-family-face '((t :family "Beta")) "A face with a family.")
+(defface fonts-tests-inheriting-face '((t :inherit fonts-tests-family-face))
+  "A face that takes its family from another.")
+(defface fonts-tests-bare-face '((t)) "A face without a family.")
+
+(describe "buffer-font-family with a named face"
+  (it "reads the family of the face"
+    (with-temp-buffer
+      (buffer-face-set 'fonts-tests-family-face)
+      (expect (buffer-font-family (current-buffer)) :to-equal "Beta")))
+
+  (it "follows the face's inheritance"
+    (with-temp-buffer
+      (buffer-face-set 'fonts-tests-inheriting-face)
+      (expect (buffer-font-family (current-buffer)) :to-equal "Beta")))
+
+  (it "reads the family the face has on the selected frame"
+    (let ((face (make-symbol "fonts-tests-frame-face")))
+      (make-face face)
+      (set-face-attribute face (selected-frame) :family "Gamma")
+      (with-temp-buffer
+        (buffer-face-set face)
+        (expect (buffer-font-family (current-buffer)) :to-equal "Gamma"))))
+
+  (it "falls back to the frame's family for a face without one"
+    (with-temp-buffer
+      (buffer-face-set 'fonts-tests-bare-face)
+      (expect (buffer-font-family (current-buffer))
+              :to-equal (face-attribute 'default :family)))))
+
+(describe "set-buffer-font read"
+  (it "requires consult before reading"
+    (let (required)
+      (with-temp-buffer
+        (fonts-tests-with-fonts '(("Alpha" . 0))
+          (fonts-tests-with-consult (fonts-tests--read "Alpha")
+            (let ((fake-require (symbol-function 'require)))
+              (cl-letf (((symbol-function 'require)
+                         (lambda (f &rest r)
+                           (push f required)
+                           (apply fake-require f r))))
+                (set-buffer-font (current-buffer)))))))
+      (expect (memq 'consult required) :to-be-truthy)))
+
+  (it "works on the current buffer by default"
+    (with-temp-buffer
+      (fonts-tests-with-fonts '(("Alpha" . 0))
+        (fonts-tests-with-consult (fonts-tests--read "Alpha")
+          (set-buffer-font)))
+      (expect buffer-face-mode-face :to-equal '(:family "Alpha"))))
+
+  (it "asks for a listed family by the buffer's name, in class order"
+    (with-temp-buffer
+      (rename-buffer "font-probe" t)
+      (fonts-tests-with-fonts '(("Alpha" . 0))
+        (fonts-tests-with-consult (fonts-tests--read "Alpha")
+          (set-buffer-font (current-buffer))))
+      (expect (plist-get fonts-tests-read-options :prompt)
+              :to-equal (format "Font for %s: " (buffer-name)))
+      (expect (plist-get fonts-tests-read-options :require-match) :to-be t)
+      (expect (plist-member fonts-tests-read-options :sort) :to-be-truthy)
+      (expect (plist-get fonts-tests-read-options :sort) :to-be nil)))
+
+  (it "previews only on preview actions"
+    (with-temp-buffer
+      (fonts-tests-with-fonts '(("Alpha" . 0))
+        (fonts-tests-with-consult
+            (fonts-tests--read nil (lambda (state) (funcall state 'return "Alpha")))
+          (set-buffer-font (current-buffer))))
+      (expect buffer-face-mode :to-be nil))))

@@ -7,11 +7,15 @@
   "Returns xwidget buffer that points to URL, nil if none."
   (interactive)
   (when-let* ((r (lambda (x)
-                   (when x (replace-regexp-in-string "http\\(s\\|\\)://" "" x))))
+                   (when x
+                     (thread-last
+                       x
+                       (replace-regexp-in-string "http\\(s\\|\\)://" "")
+                       (string-remove-suffix "/")))))
               (fnd (seq-find
                     (lambda (x)
-                      (string= (concat (funcall r url) "/")
-                               (funcall r (xwidget-webkit-uri x))))
+                      (equal (funcall r url)
+                             (funcall r (xwidget-webkit-uri x))))
                     xwidget-list)))
     (xwidget-buffer fnd)))
 
@@ -43,5 +47,5 @@ or creates new session. Optionally, BUFFER-NAME can be set"
      blist
      (seq-map #'get-buffer-window)
      (seq-remove #'null)
-     (seq-do (fn! (w) (quit-window :kill w))))
+     (seq-do (lambda (w) (quit-window :kill w))))
    (seq-do #'kill-buffer blist)))

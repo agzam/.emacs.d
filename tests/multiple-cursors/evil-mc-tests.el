@@ -17,13 +17,19 @@
       (expect (mc-toggle-cursors) :to-throw 'user-error)))
 
   (it "freezes cursors when they exist and aren't frozen"
-    (cl-letf (((symbol-function 'evil-mc-has-cursors-p) (lambda () t)))
-      (let ((evil-mc-frozen nil))
-        (mc-toggle-cursors)
-        (expect evil-mc-frozen :to-be t))))
+    (let (echoed)
+      (cl-letf (((symbol-function 'evil-mc-has-cursors-p) (lambda () t))
+                ((symbol-function 'message) (lambda (msg) (setq echoed msg))))
+        (let ((evil-mc-frozen nil))
+          (mc-toggle-cursors)
+          (expect evil-mc-frozen :to-be t)))
+      (expect echoed :to-equal "evil-mc paused")))
 
   (it "resumes cursors when they are frozen"
-    (cl-letf (((symbol-function 'evil-mc-has-cursors-p) (lambda () t)))
-      (let ((evil-mc-frozen t))
-        (mc-toggle-cursors)
-        (expect evil-mc-frozen :to-be nil)))))
+    (let (echoed)
+      (cl-letf (((symbol-function 'evil-mc-has-cursors-p) (lambda () t))
+                ((symbol-function 'message) (lambda (msg) (setq echoed msg))))
+        (let ((evil-mc-frozen t))
+          (mc-toggle-cursors)
+          (expect evil-mc-frozen :to-be nil)))
+      (expect echoed :to-equal "evil-mc resumed"))))

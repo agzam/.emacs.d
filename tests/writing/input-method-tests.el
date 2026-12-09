@@ -6,6 +6,8 @@
           (locate-dominating-file (or load-file-name buffer-file-name)
                                   "helper.el")))
 (require 'buttercup)
+(require 'test-check)
+(require 'spec-test)
 
 (load-module-file "modules/writing/autoload/input-method.el")
 
@@ -13,6 +15,10 @@
 (defvar evil-local-mode nil)
 (defvar-local evil-state nil)
 (defvar-local evil-input-method nil)
+
+(defconst input-method-tests--method-gen
+  (gen/elements '("russian-computer" "spanish-postfix" "latin-postfix"))
+  "A remembered input method, one of them outside the cycle.")
 
 (defun input-method-tests--presses (n)
   "Press `cycle-input-method' N times in a row; return the method after each."
@@ -45,7 +51,9 @@
       (let ((badge (input-method-indicator)))
         (expect (nth 3 (assoc "spanish-postfix" input-method-alist)) :to-equal "ES<")
         (expect badge :to-equal " ES ")
-        (expect (get-text-property 1 'face badge) :to-be 'input-method-indicator)))
+        (expect (get-text-property 1 'face badge) :to-be 'input-method-indicator)
+        (expect (get-text-property 1 'help-echo badge)
+                :to-equal "Input method: spanish-postfix")))
     (with-temp-buffer
       (activate-input-method "russian-computer")
       (expect (input-method-indicator) :to-equal " RU ")))
@@ -167,9 +175,65 @@
           (cycle-input-method))
         (expect evil-input-method :to-be nil))))
 
+  (it "records the method evil holds back as used, and redraws the mode line"
+    (input-method-tests--with-state '("russian-computer" "spanish-postfix")
+      (cl-letf (((symbol-function 'evil-state-property)
+                 (lambda (state prop &optional _)
+                   (and (eq prop :input-method) (memq state '(insert emacs))))))
+        (setq-local evil-local-mode t
+                    evil-state 'normal)
+        (spy-on 'force-mode-line-update)
+        (expect (input-method-tests--presses 2)
+                :to-equal '("russian-computer" "spanish-postfix"))
+        (expect input-method-recent
+                :to-equal '("spanish-postfix" "russian-computer"))
+        (expect 'force-mode-line-update :to-have-been-called-times 2))))
+
+  (it "goes back to where it started after two presses apart"
+    (tc/checking "alt-tab" (:num-tests 50 :max-size 10)
+        [recent (gen/list input-method-tests--method-gen)
+         start (gen/elements '(nil "russian-computer" "spanish-postfix"))]
+      (input-method-tests--with-state recent
+        (when start (activate-input-method start))
+        (let ((last-command 'self-insert-command))
+          (cycle-input-method)
+          (expect (input-method-in-effect) :not :to-equal start)
+          (cycle-input-method))
+        (expect (input-method-in-effect) :to-equal start))))
+
+  (it "visits every method and none once in a run of presses, then wraps"
+    (tc/checking "full walk" (:num-tests 50 :max-size 10)
+        [recent (gen/list input-method-tests--method-gen)
+         start (gen/elements '(nil "russian-computer" "spanish-postfix"))]
+      (input-method-tests--with-state recent
+        (when start (activate-input-method start))
+        (let ((seen (input-method-tests--presses 3)))
+          (expect (car (last seen)) :to-equal start)
+          (expect (sort (mapcar (lambda (m) (or m "")) seen) #'string<)
+                  :to-equal '("" "russian-computer" "spanish-postfix"))))))
+
   (it "reads any method under a prefix argument, like `toggle-input-method'"
     (let (got)
       (cl-letf (((symbol-function 'toggle-input-method)
                  (lambda (&rest args) (setq got args))))
         (cycle-input-method '(4))
         (expect got :to-equal '((4) t))))))
+
+(s/def :input-method/language-pair
+       (lambda (%) (and (consp %) (stringp (car %)) (stringp (cdr %)))))
+(s/def :input-method/languages (s/coll-of :input-method/language-pair :kind listp))
+(s/def :input-method/cycle (s/coll-of stringp :kind listp :min-count 1))
+
+(describe "input method configuration"
+  (it "pairs each method with a language code"
+    (expect input-method-languages :to-conform-to :input-method/languages))
+
+  (it "cycles through registered methods that each type a known language"
+    (expect input-method-cycle :to-conform-to :input-method/cycle)
+    (dolist (method input-method-cycle)
+      (expect (assoc method input-method-alist) :to-be-truthy)
+      (expect (assoc method input-method-languages) :to-be-truthy))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

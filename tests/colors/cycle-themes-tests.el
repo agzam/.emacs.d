@@ -6,6 +6,7 @@
           (locate-dominating-file (or load-file-name buffer-file-name)
                                   "helper.el")))
 (require 'buttercup)
+(require 'test-check)
 
 ;; circadian isn't installed in the batch tier; the file only needs its
 ;; variable.  Theme activation itself is smoke/probe territory.
@@ -74,7 +75,31 @@
       (cl-letf (((symbol-function 'load-theme) #'ignore)
                 ((symbol-function 'disable-theme) #'ignore))
         (expect (load-cycled-theme 'next) :to-be 'theme-a)
-        (expect (ring-member cycle-themes-ring 'alien-theme) :to-be-truthy))))
+        (expect (ring-elements cycle-themes-ring)
+                :to-have-same-items-as '(alien-theme theme-a theme-b)))))
+
+  (it "comes back to the start after a full lap, or as many steps back"
+    (tc/checking "laps" (:num-tests 50)
+        [n (gen/choose 1 8)
+         start gen/nat
+         steps (gen/choose 0 10)]
+      (let* ((themes (mapcar (lambda (i) (intern (format "theme-%d" i)))
+                             (number-sequence 1 n)))
+             (cycle-themes-ring nil)
+             (circadian-themes (mapcar (lambda (theme) (cons "6:00" theme)) themes))
+             (custom-enabled-themes (list (nth (mod start n) themes))))
+        (cl-letf (((symbol-function 'load-theme)
+                   (lambda (theme &rest _) (push theme custom-enabled-themes)))
+                  ((symbol-function 'disable-theme)
+                   (lambda (theme) (setq custom-enabled-themes
+                                         (remq theme custom-enabled-themes)))))
+          (let ((visited (mapcar (lambda (_) (load-cycled-theme 'next))
+                                 (number-sequence 1 n))))
+            (expect visited :to-have-same-items-as themes)
+            (expect (car (last visited)) :to-be (nth (mod start n) themes)))
+          (dotimes (_ steps) (load-cycled-theme 'next))
+          (dotimes (_ steps) (load-cycled-theme 'prev))
+          (expect custom-enabled-themes :to-equal (list (nth (mod start n) themes)))))))
 
   (it "cycles into the ring when no theme is enabled"
     (let ((cycle-themes-ring nil)
@@ -86,6 +111,15 @@
                  (lambda (theme) (push theme disabled))))
         (expect (load-cycled-theme 'next) :to-be 'theme-a)
         (expect disabled :to-be nil)))))
+
+(describe "load-next-theme / load-prev-theme"
+  (it "step the ring forward and back"
+    (let (steps)
+      (cl-letf (((symbol-function 'load-cycled-theme)
+                 (lambda (direction) (push direction steps) direction)))
+        (expect (load-next-theme) :to-be 'next)
+        (expect (load-prev-theme) :to-be 'prev)
+        (expect (nreverse steps) :to-equal '(next prev))))))
 
 (describe "cycle-themes transient wrappers"
   (it "cycle-themes-down opens the transient, then advances"
@@ -105,3 +139,7 @@
                  (lambda () (push 'prev calls))))
         (cycle-themes-up)
         (expect (reverse calls) :to-equal '(transient prev))))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

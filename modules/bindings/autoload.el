@@ -59,8 +59,8 @@
 ;;; Text commands vendored from Doom (lisp/lib/text.el +
 ;;; config/default/autoload/text.el) - the global-key sweep found these
 ;;; bound in Doom but absent here.  Deviation: comment detection uses
-;;; plain (nth 4 (syntax-ppss)) instead of Doom's doom-point-in-comment-p
-;;; chain (40 lines of comment-opener edge cases, not worth vendoring).
+;;; the comment start from `syntax-ppss' instead of Doom's
+;;; doom-point-in-comment-p chain.
 
 (defun bol-bot-eot-eol (&optional pos)
   "Return (BOL BOT EOT EOL) for the line at POS.
@@ -85,12 +85,10 @@ non-comment char."
                             (when (re-search-forward comment-start-skip eol t)
                               (or (match-end 1) (match-beginning 0))))
                         (goto-char eol)
-                        (while (and (nth 4 (syntax-ppss))
-                                    (> (point) bol))
-                          (backward-char))
+                        (let ((ppss (syntax-ppss)))
+                          (when (nth 4 ppss)
+                            (goto-char (max bol (nth 8 ppss)))))
                         (skip-chars-backward " " bol)
-                        (or (eq (char-after) 32) (eolp) (bolp)
-                            (forward-char))
                         (point)))
                     eol)))
       (list bol bot eot eol))))

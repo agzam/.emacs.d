@@ -6,6 +6,8 @@
           (locate-dominating-file (or load-file-name buffer-file-name)
                                   "helper.el")))
 (require 'buttercup)
+(require 'test-check)
+(require 'spec-test)
 
 (load-module-file "modules/embark/autoload/timestamp.el")
 
@@ -42,6 +44,58 @@ ZONE goes to `parse-timestamp'."
         ((proper-list-p form)
          (seq-some (lambda (f) (timestamp-tests-find pred f)) form))))
 
+(defconst timestamp-tests-instant-gen
+  (gen/let [seconds (gen/choose 1000000000 2999999999)
+            millis (gen/choose 0 999)]
+    (cons (+ (* 1000 seconds) millis) 1000))
+  "Instants with milliseconds, inside the years an epoch number can name.")
+
+(defconst timestamp-tests-offset-gen
+  (gen/let [sign (gen/elements '(1 -1))
+            hours (gen/choose 0 14)
+            minutes (gen/elements '(0 15 30 45))]
+    (* sign (+ (* 3600 hours) (* 60 minutes))))
+  "UTC offsets in seconds, as real zones have them.")
+
+(defconst timestamp-tests-zoned-formats
+  '("%FT%T%z" "%FT%T%:z" "%FT%T%:::z" "%FT%T.%3N%:z" "%FT%T.%9N%z"
+    "%F %T %z" "%a, %d %b %Y %T %z" "%d %b %Y %R %z")
+  "`format-time-string' formats that write the zone they are in.")
+
+(defconst timestamp-tests-named-zones
+  '(("UTC" "UTC") ("America/Chicago" "Central") ("Europe/Paris" "Paris")
+    ("Asia/Kolkata" "Kolkata") ("Australia/Adelaide" "Adelaide"))
+  "`world-clock-list' entries for the given-zone properties.")
+
+(defconst timestamp-tests-words-gen
+  (gen/fmap (lambda (words) (mapconcat #'identity words " "))
+            (gen/list (gen/elements '("deployed" "at" "ok" "the" "run" "x" "a"))))
+  "Prose around a timestamp: lowercase words, spaces between them.")
+
+(defconst timestamp-tests-text-gen
+  (gen/fmap (lambda (parts) (apply #'concat parts))
+            (gen/list (gen/elements '("2026" "-" "11" "/" "23" "T" " " ":" "14" "05"
+                                      "9" "." "," "Z" "UTC" "est" "PST" "+" "05:30"
+                                      "-08" "Mon" "Nov" "<" ">" "[" "]" "x"
+                                      "1795442700" "123"))))
+  "Text built from the pieces timestamps are written with.")
+
+(defun timestamp-tests-parsed-p (parsed)
+  "Non-nil when PARSED is a (TIME . NOTE) pair `parse-timestamp' returns."
+  (and (consp parsed)
+       (integerp (time-convert (car parsed) 'integer))
+       (or (null (cdr parsed)) (stringp (cdr parsed)))))
+
+(s/def :timestamp/zone (s/coll-of stringp :kind listp :count 2))
+(s/def :timestamp/zones (s/coll-of :timestamp/zone :kind listp :min-count 1))
+(s/def :timestamp/parsed timestamp-tests-parsed-p)
+
+(s/fdef parse-timestamp
+  :args (s/cat :string (s/with-gen stringp (lambda () timestamp-tests-text-gen))
+               :zone (s/? (s/with-gen :timestamp/zone
+                            (lambda () (gen/elements timestamp-tests-named-zones)))))
+  :ret (s/nilable :timestamp/parsed))
+
 (describe "parse-timestamp"
   (dolist (case '(;; RFC 3339, as k8s and Kibana write it
                   ("2026-11-23T14:05:00Z" "2026-11-23T14:05:00.000Z" nil)
@@ -77,6 +131,17 @@ ZONE goes to `parse-timestamp'."
   (it "takes no word for a zone name"
     (expect (parse-timestamp "2026-11-23 14:05:00 ESTIMATE")
             :to-equal (parse-timestamp "2026-11-23 14:05:00")))
+
+  (it "takes no lowercase word for a zone name, whatever the buffer says"
+    (let ((case-fold-search t))
+      (expect (parse-timestamp "2026-11-23 14:05:00 est")
+              :to-equal (parse-timestamp "2026-11-23 14:05:00"))))
+
+  ;; the tens digit of the hours tells "+10" from "+00"
+  (it "reads a two-digit hour offset"
+    (expect (timestamp-tests-utc "2026-11-23T14:05:00+10:00")
+            :to-equal "2026-11-23T04:05:00.000Z")
+    (expect (timestamp-offset "-1130") :to-equal -41400))
 
   (dolist (string '("2026-11-23"              ; a date alone
                     "17954427001"             ; no epoch length
@@ -411,11 +476,15 @@ ZONE goes to `parse-timestamp'."
   (it "offers the timestamp at point and asks for no zone"
     (with-temp-buffer
       (insert "at 2026-11-23T14:05:00Z")
-      (cl-letf (((symbol-function 'read-string)
-                 (lambda (_prompt _initial _history default) default)))
-        (let ((current-prefix-arg nil))
+      (let ((current-prefix-arg nil)
+            asked)
+        (cl-letf (((symbol-function 'read-string)
+                   (lambda (&rest args) (setq asked args) (nth 3 args))))
           (expect (read-timestamp-args)
-                  :to-equal '("2026-11-23T14:05:00Z" nil))))))
+                  :to-equal '("2026-11-23T14:05:00Z" nil))
+          (expect asked :to-equal
+                  (list (format-prompt "Timestamp" "2026-11-23T14:05:00Z")
+                        nil nil "2026-11-23T14:05:00Z"))))))
 
   (it "offers the current time when no timestamp is at point"
     (timestamp-tests-now (0 0 12 23 11 2026 nil nil t)
@@ -439,10 +508,11 @@ ZONE goes to `parse-timestamp'."
           offered)
       (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "2026-11-23 14:05"))
                 ((symbol-function 'completing-read)
-                 (lambda (_prompt labels &rest _) (setq offered labels) "Central")))
+                 (lambda (&rest args) (setq offered args) "Central")))
         (expect (read-timestamp-args)
                 :to-equal '("2026-11-23 14:05" ("America/Chicago" "Central")))
-        (expect offered :to-equal '("UTC" "Central" "Paris"))))))
+        (expect offered :to-equal
+                '("Timestamp zone: " ("UTC" "Central" "Paris") nil t))))))
 
 (describe "show-timestamp-in-zones"
   (before-each (set-time-zone-rule "America/Chicago"))
@@ -461,6 +531,14 @@ ZONE goes to `parse-timestamp'."
                  (lambda (buffer) (setq hidden buffer))))
         (show-timestamp-in-zones "2026-11-23T14:05:00Z")
         (expect (car shown) :to-equal timestamp-popup-buffer)
+        (expect (cl-loop for (key value) on (cdr shown) by #'cddr
+                         unless (eq key :string) collect (cons key value))
+                :to-have-same-items-as
+                `((:poshandler . posframe-poshandler-point-bottom-left-corner)
+                  (:border-width . 1)
+                  (:border-color . ,(face-foreground 'shadow nil t))
+                  (:left-fringe . 8)
+                  (:right-fringe . 8)))
         (expect (plist-get (cdr shown) :string)
                 :to-equal
                 (concat "\n"
@@ -515,6 +593,88 @@ ZONE goes to `parse-timestamp'."
         (when-let* ((buf (get-buffer "*timestamp*")))
           (kill-buffer buf))))))
 
+;; every property reads back what `format-time-string' wrote, in C month
+;; and weekday names
+(describe "timestamp properties"
+  (it "reads a zone offset as format-time-string writes it"
+    (tc/checking "offset round trip" (:num-tests 100)
+        [offset timestamp-tests-offset-gen
+         format (gen/elements '("%z" "%:z" "%:::z"))]
+      (expect (timestamp-offset (format-time-string format 0 offset))
+              :to-equal offset)))
+
+  (it "reads back the instant a zoned timestamp names"
+    (let ((system-time-locale "C"))
+      (tc/checking "zoned round trip" (:num-tests 100)
+          [time timestamp-tests-instant-gen
+           offset timestamp-tests-offset-gen
+           format (gen/elements timestamp-tests-zoned-formats)]
+        (let ((string (format-time-string format time offset)))
+          (expect (format-time-string format (car (parse-timestamp string)) offset)
+                  :to-equal string)))))
+
+  (it "reads a zoneless machine timestamp or an epoch as UTC"
+    (tc/checking "UTC round trip" (:num-tests 100)
+        [time timestamp-tests-instant-gen
+         format (gen/elements '("%F %T" "%F %T,%3N" "%Y/%m/%d %R" "%FT%T.%6N"
+                                "%s" "%s%3N" "%s%6N" "%s%9N"))]
+      (let ((string (format-time-string format time t)))
+        (expect (format-time-string format (car (parse-timestamp string)) t)
+                :to-equal string))))
+
+  (it "reads a timestamp in the zone it is given"
+    (let ((system-time-locale "C"))
+      (tc/checking "given zone round trip" (:num-tests 100)
+          [time timestamp-tests-instant-gen
+           zone (gen/elements timestamp-tests-named-zones)
+           format (gen/elements '("%F %T" "<%F %a %R>" "[%F %a]" "%F %a %R"
+                                  "%R" "%T"))]
+        (let ((string (format-time-string format time (car zone))))
+          (expect (format-time-string format (car (parse-timestamp string zone))
+                                      (car zone))
+                  :to-equal string)))))
+
+  (it "finds a timestamp written among words from any point inside it"
+    (let ((system-time-locale "C"))
+      (tc/checking "at point" (:num-tests 100)
+          [time timestamp-tests-instant-gen
+           offset timestamp-tests-offset-gen
+           format (gen/elements (cons "%s%3N" timestamp-tests-zoned-formats))
+           before timestamp-tests-words-gen
+           after timestamp-tests-words-gen
+           step gen/nat]
+        (let ((string (format-time-string format time offset)))
+          (with-temp-buffer
+            (insert before " ")
+            (let ((beg (point)))
+              (insert string " " after)
+              (goto-char (+ beg (mod step (length string))))
+              (expect (timestamp-at-point)
+                      :to-equal `(,string ,beg . ,(+ beg (length string))))))))))
+
+  (it "counts as many night hours as the night spans"
+    (tc/checking "night length" (:num-tests 50)
+        [start (gen/choose 0 23)
+         span (gen/choose 1 23)]
+      (let ((timestamp-night-hours (cons start (mod (+ start span) 24))))
+        (expect (seq-count (lambda (hour)
+                             (timestamp-night-p
+                              (encode-time `(0 30 ,hour 23 11 2026 nil nil t)) t))
+                           (number-sequence 0 23))
+                :to-equal span))))
+
+  (it "returns a time and a note, or nil, for any text"
+    (stest/checking 'parse-timestamp '(:spec-test-check/opts (:num-tests 100))))
+
+  (it "keeps the world-clock zones as (ZONE LABEL) pairs"
+    (expect timestamp-tests-zones :to-conform-to :timestamp/zones)
+    (expect timestamp-tests-named-zones :to-conform-to :timestamp/zones)
+    (expect (cadr (nth 2 (timestamp-tests-find
+                          (lambda (f) (and (eq (car-safe f) 'setopt)
+                                           (eq (cadr f) 'world-clock-list)))
+                          (cons 'progn (timestamp-tests-forms "config.el")))))
+            :to-conform-to :timestamp/zones)))
+
 ;; config.el cannot load in batch (real embark keymaps at `map!' time), so
 ;; the wiring is read as data
 (describe "timestamp wiring"
@@ -556,3 +716,7 @@ ZONE goes to `parse-timestamp'."
                                                 (eq (cadr f) 'world-clock-list)))
                                (cons 'progn (timestamp-tests-forms "config.el")))))))
       (expect (assoc "UTC" zones) :to-equal '("UTC" "UTC")))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

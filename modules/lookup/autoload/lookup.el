@@ -5,7 +5,8 @@
 ;; backends dropped (flags never enabled in doom.d); project-search backend
 ;; rides consult-ripgrep (the embark-project-search precedent) instead of
 ;; +vertico-file-search; ffap backend loses its counsel/consult-fd prompter
-;; branches (plain find-file-at-point prompt remains).
+;; branches (plain find-file-at-point prompt remains); ffap loads before any
+;; guess; :file and :xref-backend handlers install (Doom's make-list 5 drops them).
 
 ;;;###autoload
 (defun set-lookup-handlers! (modes &rest plist)
@@ -72,8 +73,8 @@ properties:
                             'lookup-documentation-functions
                             'lookup-file-functions
                             'xref-backend-functions)
-                      (make-list 5 async)
-                      (make-list 5 (or (eq major-mode mode)
+                      (make-list 7 async)
+                      (make-list 7 (or (eq major-mode mode)
                                        (memq mode (get major-mode 'derived-mode-extra-parents))
                                        (and (boundp mode)
                                             (symbol-value mode))))))))
@@ -223,6 +224,7 @@ current buffer."
   "Tries to locate the file or URL at point (or in active selection).
 See `ffap-alist' for ways to tweak how files are resolved.  Falls back to
 `find-file-at-point's file prompt."
+  (require 'ffap)
   (let ((initial-buffer (current-buffer))
         (guess
          (cond (identifier)
@@ -230,7 +232,7 @@ See `ffap-alist' for ways to tweak how files are resolved.  Falls back to
                 (buffer-substring-no-properties
                  (doom-region-beginning)
                  (doom-region-end)))
-               ((if (require 'ffap) (ffap-guesser))) ; Powerful! See `ffap-alist'
+               ((ffap-guesser)) ; Powerful! See `ffap-alist'
                ((thing-at-point 'filename t)))))
     (cond ((and (stringp guess)
                 (or (file-exists-p guess)

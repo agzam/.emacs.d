@@ -7,6 +7,9 @@
                                   "helper.el")))
 (require 'buttercup)
 (require 'org)
+(require 'org-element)
+(require 'ring)
+(require 'test-check)
 
 (load-module-file "modules/embark/autoload/embark.el")
 
@@ -22,6 +25,8 @@
 (defvar embark-keymap-alist nil)
 (defvar embark-indicators nil)
 (defvar embark-post-action-hooks nil)
+(defvar embark-quit-after-action t)
+(defvar avy-ring nil)
 
 ;; with-fake-feature lives in tests/helper.el (shared with web-browsing).
 
@@ -66,6 +71,13 @@
              :to-be 'test-gh-repo-map)
      (expect (cdr (assq 'test-video embark-keymap-alist))
              :to-be 'test-video-map)))
+
+  (it "builds each keymap afresh on a rerun, dropping removed actions"
+    (with-url-type-fixture
+     (embark-setup-url-types)
+     (let ((embark-url-config '((test-gh-repo :pattern "github" :actions ()))))
+       (embark-setup-url-types))
+     (expect (lookup-key (symbol-value 'test-gh-repo-map) (kbd "g")) :to-be nil)))
 
   (it "registers the universal finder exactly once across reruns"
     (with-url-type-fixture
@@ -189,6 +201,36 @@
       (expect (embark-url-at-point)
               :to-equal "https://web.archive.org/web/2020/https://example.com/x")))
 
+  (it "keeps a url with an apostrophe or brackets whole"
+    (dolist (url '("https://example.com/it's" "https://example.com/a[1]b"))
+      (with-temp-buffer
+        (insert "see " url " ok")
+        (goto-char 8)
+        (expect (embark-url-at-point) :to-equal url))))
+
+  (it "returns the url without the buffer's text properties"
+    (with-temp-buffer
+      (insert (propertize "https://example.com/x" 'face 'link))
+      (goto-char 5)
+      (expect (text-properties-at 0 (embark-url-at-point)) :to-be nil)))
+
+  (it "finds the url written among words from any point inside it"
+    (tc/checking "url at point" (:num-tests 100 :max-size 10)
+        [scheme (gen/elements '("http" "https"))
+         host (gen/elements '("example.com" "news.ycombinator.com" "a.b.example.org"))
+         path (gen/list (gen/elements '("x" "it's" "a[1]b" "(paren)" "p_2" "%20" "~u")))
+         query (gen/elements '("" "?id=42" "?a=1&b=2"))
+         step gen/nat]
+      (let ((url (concat scheme "://" host "/" (string-join path "/") query)))
+        (with-temp-buffer
+          (insert "see " url " for details")
+          (goto-char (+ 5 (mod step (length url))))
+          (expect (embark-url-at-point) :to-equal url)
+          (let ((embark-url-patterns '((hackernews-link "news\\.ycombinator\\.com/"))))
+            (expect (embark-target-url-at-point)
+                    :to-equal `(,(if (string-search "ycombinator" url) 'hackernews-link 'url)
+                                ,url 5 . ,(+ 5 (length url)))))))))
+
   (it "passes through a scheme it cannot unwrap"
     (with-temp-buffer
       (insert "mailto:someone@example.com")
@@ -225,7 +267,59 @@
     (with-temp-buffer
       (insert "#+begin_src elisp\n(foo)\n#+end_src\n")
       (goto-char (+ (point-min) 20))
-      (expect (embark-target-org-block) :to-be nil))))
+      (expect (embark-target-org-block) :to-be nil)))
+
+  (it "targets the block from its first and its last character"
+    (with-temp-buffer
+      (org-mode)
+      (insert "#+BEGIN_QUOTE\nwords\n#+END_QUOTE\nafter\n")
+      (let ((target '(org-block "QUOTE" 1 . 32)))
+        (goto-char (point-min))
+        (expect (embark-target-org-block) :to-equal target)
+        (goto-char 32)
+        (expect (embark-target-org-block) :to-equal target)
+        (goto-char 33)
+        (expect (embark-target-org-block) :to-be nil))))
+
+  (it "returns nil without a block, or past an end with no beginning"
+    (with-temp-buffer
+      (org-mode)
+      (insert "plain\n")
+      (expect (embark-target-org-block) :to-be nil)
+      (insert "#+end_src\n")
+      (goto-char (point-min))
+      (expect (embark-target-org-block) :to-be nil)))
+
+  (it "agrees with org-element on which block point is in"
+    (tc/checking "org blocks" (:num-tests 100 :max-size 10)
+        [chunks (gen/list (gen/elements
+                           '("text\n" "#+begin_src elisp\n(foo)\n#+end_src\n"
+                             "#+BEGIN_QUOTE\nwords\n#+END_QUOTE\n"
+                             "#+begin_example\nx\n\n#+end_example\n")))
+         step gen/nat]
+      (with-temp-buffer
+        (org-mode)
+        (insert (apply #'concat chunks))
+        (goto-char (1+ (mod step (1+ (buffer-size)))))
+        (let* ((block (org-element-lineage (org-element-at-point)
+                                           '(src-block quote-block example-block) t))
+               (expected
+                (when block
+                  (let ((begin (org-element-property :begin block))
+                        (end (save-excursion
+                               (goto-char (org-element-property :end block))
+                               (skip-chars-backward " \t\n")
+                               (line-end-position))))
+                    (when (<= begin (point) end)
+                      `(org-block ,(save-excursion
+                                     (goto-char begin)
+                                     (downcase (nth 1 (split-string
+                                                       (thing-at-point 'line t)
+                                                       "[_\n ]"))))
+                                  ,begin . ,end))))))
+          (expect (when-let* ((found (embark-target-org-block)))
+                    `(,(car found) ,(downcase (cadr found)) ,@(cddr found)))
+                  :to-equal expected))))))
 
 (describe "embark-org-block-convert"
   (cl-flet ((convert-fixture (text to)
@@ -257,7 +351,25 @@
     (it "converts to quote"
       (expect (convert-fixture
                "#+begin_example\nbody\n#+end_example\n" "quote")
-              :to-equal "#+begin_quote\nbody\n#+end_quote\n"))))
+              :to-equal "#+begin_quote\nbody\n#+end_quote\n"))
+
+    (it "writes the new markers in lowercase, whatever case the old ones had"
+      (expect (convert-fixture "#+BEGIN_EXAMPLE\nbody\n#+END_EXAMPLE\n" "src")
+              :to-equal "#+begin_src\nbody\n#+end_src\n"))
+
+    (it "keeps a backslash in the header params as written"
+      (expect (convert-fixture "#+begin_example sh :var re=\"\\d\"\nbody\n#+end_example\n"
+                               "src")
+              :to-equal "#+begin_src sh :var re=\"\\d\"\nbody\n#+end_src\n")))
+
+  (it "converts both markers with point at the end of the block"
+    (with-temp-buffer
+      (org-mode)
+      (insert "#+begin_quote\nbody\n#+end_quote")
+      (cl-letf (((symbol-function 'embark--targets)
+                 (lambda () '((:type org-block :target "quote" :bounds (1 . 31))))))
+        (embark-org-block-convert "example"))
+      (expect (buffer-string) :to-equal "#+begin_example\nbody\n#+end_example"))))
 
 (describe "embark-org-block-convert-to-* wrappers"
   (it "dispatch to their target types"
@@ -357,10 +469,99 @@
   (it "strips the which-key indicator while prompting"
     (let ((embark-indicators (list #'embark-which-key-indicator 'other-indicator))
           seen)
-      (cl-letf (((symbol-function 'which-key--hide-popup-ignore-command) #'ignore))
+      (cl-letf (((symbol-function 'which-key--hide-popup-ignore-command)
+                 (lambda () (push 'hidden seen))))
         (embark-hide-which-key-indicator
-         (lambda (&rest _) (setq seen embark-indicators))))
-      (expect seen :to-equal '(other-indicator)))))
+         (lambda (&rest _) (push embark-indicators seen))))
+      (expect seen :to-equal '((other-indicator) hidden)))))
+
+(describe "embark-which-key-indicator"
+  :var* ((map (let ((km (make-sparse-keymap))
+                    (sub (make-sparse-keymap)))
+                (define-key sub "x" 'sub-action)
+                (define-key km "b" sub)
+                (define-key km "c" 'plain-action)
+                km)))
+
+  (cl-flet ((show (keymap targets &optional prefix)
+              (let (shown hidden)
+                (cl-letf (((symbol-function 'which-key--show-keymap)
+                           (lambda (&rest args) (setq shown args)))
+                          ((symbol-function 'which-key--hide-popup-ignore-command)
+                           (lambda () (setq hidden t)))
+                          ((symbol-function 'embark--truncate-target)
+                           (lambda (target) (concat "<" target ">")))
+                          ((symbol-function 'key-binding)
+                           (lambda (key &rest _) (list 'global key))))
+                  (funcall (embark-which-key-indicator) keymap targets prefix))
+                (list shown hidden))))
+
+    (it "hides the popup when embark passes no keymap"
+      (expect (show nil nil) :to-equal '(nil t)))
+
+    (it "titles the popup with the first target, an ellipsis for more"
+      (expect (car (car (show map '((:type url :target "u") (:type file :target "f")))))
+              :to-equal "Act on url '<u>'…")
+      (expect (car (car (show map '((:type url :target "u")))))
+              :to-equal "Act on url '<u>'"))
+
+    (it "titles become as Become"
+      (expect (car (car (show map '((:type embark-become :target "x")))))
+              :to-equal "Become"))
+
+    (it "shows the keymap, the prefix's submap, or the prefix's global command"
+      (pcase-let ((`(,_ ,km ,a ,b ,c ,_) (car (show map '((:type url :target "u"))))))
+        (expect km :to-be map)
+        (expect (list a b c) :to-equal '(nil nil t)))
+      (expect (nth 1 (car (show map '((:type url :target "u")) "b")))
+              :to-be (lookup-key map "b"))
+      (expect (nth 1 (car (show map '((:type url :target "u")) "c")))
+              :to-equal '(global "c")))
+
+    (it "leaves the -argument commands out of the popup"
+      (let ((keep (nth 5 (car (show map '((:type url :target "u")))))))
+        (expect (funcall keep '("u" . "universal-argument")) :to-be nil)
+        (expect (funcall keep '("a" . "argument-free")) :to-be t)))))
+
+(describe "embark-cycle-backward"
+  (it "refuses a direct call"
+    (expect (embark-cycle-backward) :to-throw 'user-error)))
+
+(describe "avy-action-embark"
+  (it "acts at the avy target, then returns to the window avy started in"
+    (with-temp-buffer
+      (insert "some text here")
+      (let ((avy-ring (make-ring 2))
+            acted-at selected)
+        (ring-insert avy-ring (cons 9 'older-window))
+        (ring-insert avy-ring (cons 3 'origin-window))
+        (cl-letf (((symbol-function 'embark-act) (lambda () (setq acted-at (point))))
+                  ((symbol-function 'select-window) (lambda (w) (setq selected w))))
+          (goto-char 1)
+          (expect (avy-action-embark 6) :to-be t)
+          (expect acted-at :to-equal 6)
+          (expect (point) :to-equal 1)
+          (expect selected :to-be 'origin-window))))))
+
+(describe "edebug-instrument-symbol"
+  (it "instruments the function the name reads as"
+    (let (instrumented)
+      (cl-letf (((symbol-function 'edebug-instrument-function)
+                 (lambda (fn) (setq instrumented fn))))
+        (edebug-instrument-symbol "car")
+        (expect instrumented :to-be 'car)))))
+
+(describe "embark-collect-outline-cycle"
+  (it "cycles the heading, the buffer with an argument, then goes to bol"
+    (let (calls)
+      (cl-letf (((symbol-function 'outline-cycle) (lambda (&rest _) (push 'heading calls)))
+                ((symbol-function 'outline-cycle-buffer)
+                 (lambda (&rest _) (push 'buffer calls)))
+                ((symbol-function 'evil-beginning-of-line)
+                 (lambda (&rest _) (push 'bol calls))))
+        (embark-collect-outline-cycle)
+        (embark-collect-outline-cycle '(4))
+        (expect (nreverse calls) :to-equal '(heading bol buffer bol))))))
 
 (describe "embark-cycle-backward-a"
   ;; `embark-act' only rotates its target list when the prompter answers
@@ -388,7 +589,12 @@
       (embark-cycle-backward-a (lambda (&rest _) 'embark-cycle-backward))
       (expect (embark-cycle-backward-a (lambda (&rest _) 'embark-insert))
               :to-be 'embark-insert)
-      (expect prefix-arg :to-be nil)))
+      (expect prefix-arg :to-be nil)
+      (expect embark--cycle-backward-prefix :to-be nil)
+      ;; the argument a user gives next is theirs
+      (setq prefix-arg 3)
+      (embark-cycle-backward-a (lambda (&rest _) 'embark-insert))
+      (expect prefix-arg :to-be 3)))
 
   (it "leaves an argument it did not set alone"
     (let ((prefix-arg 3)
@@ -425,7 +631,27 @@
                    (lambda (u &rest _) (setq browsed u))))
           (embark-preview)
           (funcall (nth 0 acted) (plist-get (nth 1 acted) :target))))
-      (expect browsed :to-equal "https://example.com")))
+      (expect browsed :to-equal "https://example.com")
+      (expect (nth 2 acted) :to-be nil)))
+
+  (it "no-ops on a target without a candidate string"
+    (let (acted)
+      (with-fake-feature 'embark
+        (cl-letf (((symbol-function 'embark--targets) (lambda () '((:type url))))
+                  ((symbol-function 'embark--act) (lambda (&rest _) (setq acted t)))
+                  ((symbol-function 'embark-dwim) (lambda () (setq acted t))))
+          (embark-preview)))
+      (expect acted :to-be nil)))
+
+  (it "keeps the minibuffer open around embark-dwim"
+    (let (quit)
+      (with-fake-feature 'embark
+        (cl-letf (((symbol-function 'embark--targets)
+                   (lambda () '((:type buffer :target "some-buf"))))
+                  ((symbol-function 'embark-dwim)
+                   (lambda () (setq quit (list embark-quit-after-action)))))
+          (embark-preview)))
+      (expect quit :to-equal '(nil))))
 
   (it "falls back to embark-dwim for non-url targets"
     (let (dwim)
@@ -588,4 +814,53 @@
                  (lambda (&rest args) (push args timers))))
         (embark--ephemeral-cleanup))
       (expect embark-post-action-hooks :to-equal '((t other-fn)))
-      (expect (length timers) :to-equal 1))))
+      (expect (length timers) :to-equal 1)))
+
+  ;; the inner timer reselects the window the action picked, after the exit
+  (it "exits the minibuffer, then reselects the window the action left selected"
+    (let ((embark-post-action-hooks nil)
+          timers exited selected)
+      (cl-letf (((symbol-function 'run-with-timer)
+                 (lambda (&rest args) (setq timers (append timers (list args)))))
+                ((symbol-function 'exit-minibuffer) (lambda () (setq exited t)))
+                ((symbol-function 'selected-window) (lambda () 'action-window))
+                ((symbol-function 'select-window) (lambda (w) (setq selected w))))
+        (embark--ephemeral-cleanup)
+        (pcase-let ((`(,secs ,repeat ,fn) (car timers)))
+          (expect (list secs repeat) :to-equal '(0.1 nil))
+          (funcall fn))
+        (expect exited :to-be t)
+        (pcase-let ((`(,secs ,repeat ,fn ,window) (cadr timers)))
+          (expect (list secs repeat window) :to-equal '(0.1 nil action-window))
+          (funcall fn window))
+        (expect selected :to-be 'action-window)))))
+
+(describe "embark-ephemeral-act"
+  (it "reads TEXT with embark-act scheduled, quitting kept off, cleanup hooked"
+    (let ((embark-post-action-hooks nil)
+          (embark-quit-after-action t)
+          (minibuffer-exit-hook '(some-hook))
+          (read-minibuffer-restore-windows t)
+          timer seen)
+      (with-fake-feature 'embark
+        (cl-letf (((symbol-function 'run-with-timer)
+                   (lambda (&rest args) (setq timer args)))
+                  ((symbol-function 'embark--raw-action-keymap)
+                   (lambda (_) (let ((km (make-sparse-keymap)))
+                                 (define-key km "\r" 'ret-action)
+                                 km)))
+                  ((symbol-function 'read-string)
+                   (lambda (&rest args)
+                     (setq seen (list args embark-quit-after-action
+                                      minibuffer-exit-hook read-minibuffer-restore-windows
+                                      embark-post-action-hooks
+                                      (embark--default-action 'some-type)))
+                     "done")))
+          (expect (embark-ephemeral-act "the text") :to-equal "done")))
+      (expect timer :to-equal '(0.1 nil embark-act))
+      (expect seen :to-equal '(("Act on: " "the text") nil nil nil
+                               ((t embark--ephemeral-cleanup)) ret-action)))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

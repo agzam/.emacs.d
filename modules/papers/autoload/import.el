@@ -45,9 +45,15 @@ returns somebody else's paper."
   (let ((case-fold-search t))
     (cond
      ((string-match (rx "10." (= 4 digit) (* (any "0-9")) "/"
-                        (+ (not (any " \t\n\"<>,;)"))))
+                        (+ (not (any " \t\n\"<>,;"))))
                     text)
-      (let ((doi (string-trim-right (match-string 0 text) "[.,;]+")))
+      ;; Old Elsevier DOIs hold parentheses; only an unbalanced one closes a citation.
+      (let* ((raw (string-trim-right (match-string 0 text) "[.,;]+"))
+             (doi (if (and (string-suffix-p ")" raw)
+                           (< (seq-count (lambda (c) (eq c ?\()) raw)
+                              (seq-count (lambda (c) (eq c ?\))) raw)))
+                      (string-trim-right (substring raw 0 -1) "[.,;]+")
+                    raw)))
         (unless (string-match-p paper-placeholder-doi-regexp doi)
           (cons 'doi doi))))
      ((string-match (rx "arxiv" (* (any ": v")) (group (= 4 digit) "." (** 4 5 digit)))

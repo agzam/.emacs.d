@@ -7,6 +7,8 @@
                                   "helper.el")))
 (require 'buttercup)
 (require 'cl-lib)
+(require 'test-check)
+(require 'spec-test)
 
 ;; gptel is absent from the batch tier; stub the parts the module touches.
 (cl-defstruct (gptel-backend (:constructor gptel--make-backend))
@@ -171,8 +173,13 @@
       (expect (gptel-backend-models copilot) :to-equal '(copilot-test-old)))))
 
 (describe "gptel-copilot--fetch-models"
-  (let ((backend (gptel--make-gh :name "Copilot-test"
-                                 :protocol "https" :host "copilot.test")))
+  :var (backend)
+  ;; fresh each spec: a session token left on a shared backend would answer
+  ;; for a mutant that skips `gptel--gh-auth'
+  (before-each
+    (setq backend (gptel--make-gh :name "Copilot-test"
+                                  :protocol "https" :host "copilot.test")))
+  (progn
     (it "never starts a login"
       (spy-on 'gptel--gh-auth)
       (spy-on 'url-retrieve-synchronously)
@@ -182,30 +189,116 @@
 
     (it "asks the backend's host with the session token and integration id"
       ;; Copilot answers 400 to a bearer token without an integration id
-      (let (seen-url seen-headers)
+      (let (seen-args seen-method seen-headers)
         (spy-on 'gptel-oauth--read-token :and-return-value "github-token")
         (spy-on 'gptel--gh-auth :and-call-fake
                 (lambda ()
                   (setf (gptel--gh-token gptel-backend) '(:token "session"))))
         (spy-on 'url-retrieve-synchronously :and-call-fake
-                (lambda (url &rest _)
-                  (setq seen-url url
+                (lambda (&rest args)
+                  (setq seen-args args
+                        seen-method url-request-method
                         seen-headers url-request-extra-headers)
                   (copilot-tests--response
                    200 "{\"data\":[{\"id\":\"gpt-new\",\"name\":\"GPT New\"}]}")))
         (expect (mapcar #'car (gptel-copilot--fetch-models backend))
                 :to-equal '(gpt-new))
-        (expect seen-url :to-equal "https://copilot.test/models")
+        (expect seen-args :to-equal '("https://copilot.test/models" t nil 10))
+        (expect seen-method :to-equal "GET")
         (expect (alist-get "authorization" seen-headers nil nil #'equal)
                 :to-equal "Bearer session")
         (expect (alist-get "copilot-integration-id" seen-headers nil nil #'equal)
                 :to-equal "vscode-chat")))
 
+    (it "reads a JSON null as nil"
+      (spy-on 'gptel-oauth--read-token :and-return-value "github-token")
+      (spy-on 'gptel--gh-auth)
+      (spy-on 'url-retrieve-synchronously :and-call-fake
+              (lambda (&rest _)
+                (copilot-tests--response 200 "{\"data\":[{\"id\":\"gpt-new\",\"name\":null}]}")))
+      (expect (gptel-copilot--fetch-models backend)
+              :to-equal '((gpt-new :description nil :capabilities nil :mime-types nil
+                                   :context-window nil :input-cost nil :output-cost nil
+                                   :cutoff-date nil))))
+
     (it "warns and returns nil on an HTTP error"
       (spy-on 'gptel-oauth--read-token :and-return-value "github-token")
       (spy-on 'gptel--gh-auth)
-      (spy-on 'display-warning)
+      (spy-on 'display-warning :and-return-value 'warned)
       (spy-on 'url-retrieve-synchronously :and-call-fake
               (lambda (&rest _) (copilot-tests--response 401 "{}")))
       (expect (gptel-copilot--fetch-models backend) :to-be nil)
-      (expect 'display-warning :to-have-been-called))))
+      (expect (spy-calls-args-for 'display-warning 0)
+              :to-equal '(gptel-copilot "Could not refresh Copilot models: HTTP 401"
+                                        :warning)))))
+
+(s/def :copilot/id stringp)
+(s/def :copilot/name stringp)
+(s/def :copilot/model_picker_enabled '(t :json-false))
+(s/def :copilot.policy/state '("enabled" "disabled" "unconfigured"))
+(s/def :copilot/policy (s/keys :req-un [:copilot.policy/state]))
+(s/def :copilot/supported_endpoints
+  (s/coll-of '("/chat/completions" "/responses" "ws:/responses" "/v1/messages") :kind listp))
+(s/def :copilot.supports/vision '(t :json-false))
+(s/def :copilot.supports/tool_calls '(t :json-false))
+(s/def :copilot.supports/structured_outputs '(t :json-false))
+(s/def :copilot/supports
+  (s/keys :opt-un [:copilot.supports/vision :copilot.supports/tool_calls
+                   :copilot.supports/structured_outputs]))
+(s/def :copilot.vision/supported_media_types (s/coll-of stringp :kind listp))
+(s/def :copilot.limits/vision (s/keys :opt-un [:copilot.vision/supported_media_types]))
+(s/def :copilot.limits/max_context_window_tokens natnump)
+(s/def :copilot/limits
+  (s/keys :opt-un [:copilot.limits/max_context_window_tokens :copilot.limits/vision]))
+(s/def :copilot/capabilities (s/keys :opt-un [:copilot/limits :copilot/supports]))
+(s/def :copilot/entry
+  (s/keys :req-un [:copilot/id]
+          :opt-un [:copilot/name :copilot/model_picker_enabled :copilot/policy
+                   :copilot/supported_endpoints :copilot/capabilities]))
+
+(s/def :gptel.model/capabilities
+  (s/coll-of '(media tool-use json responses-api) :kind listp :distinct t))
+(s/def :gptel.model/context-window (s/nilable natnump))
+(s/def :gptel.model/props
+  (s/keys :opt-un [:gptel.model/capabilities :gptel.model/context-window]))
+(s/def :gptel/model-spec
+  (s/and consp
+         (lambda (%) (symbolp (car %)))
+         (lambda (%) (s/valid? :gptel.model/props (cdr %)))))
+
+(s/fdef gptel-copilot--model-spec
+  :args (s/cat :entry :copilot/entry)
+  :ret :gptel/model-spec
+  :fn (lambda (%)
+        (eq (car (plist-get % :ret))
+            (intern (plist-get (map-nested-elt % '(:args :entry)) :id)))))
+
+(describe "gptel-copilot catalog contract"
+  (it "builds the test fixtures to the catalog spec"
+    (expect (copilot-tests--entry "x" :policy '(:state "disabled"))
+            :to-conform-to :copilot/entry))
+
+  (it "turns any catalog entry into a model spec"
+    (stest/checking 'gptel-copilot--model-spec
+                    '(:spec-test-check/opts (:num-tests 100))))
+
+  (it "keeps exactly the entries neither switched off nor disabled by policy"
+    (tc/checking "visible entries" (:num-tests 100 :max-size 10)
+      [flags (gen/list (gen/tuple (gen/elements '(t nil :json-false))
+                                  (gen/elements '(nil "enabled" "disabled" "unconfigured"))))]
+      (let* ((entries (seq-map-indexed
+                       (lambda (flag i)
+                         (append (list :id (format "m%d" i) :model_picker_enabled (seq-elt flag 0))
+                                 (and (seq-elt flag 1) (list :policy (list :state (seq-elt flag 1))))))
+                       flags))
+             (shown (seq-filter (lambda (entry)
+                                  (not (or (eq :json-false (plist-get entry :model_picker_enabled))
+                                           (equal "disabled"
+                                                  (plist-get (plist-get entry :policy) :state)))))
+                                entries)))
+        (expect (mapcar #'car (gptel-copilot--model-specs (list :data entries)))
+                :to-equal (mapcar (lambda (entry) (intern (plist-get entry :id))) shown))))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

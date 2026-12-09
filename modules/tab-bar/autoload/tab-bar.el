@@ -86,8 +86,8 @@ Worktree checkouts get named after the worktree container directory."
                    (magit-get-current-branch)))
          (check-fn (lambda (opt)
                      (let ((rev-parse-res (or (magit-rev-parse opt) "")))
-                       (if (string= rev-parse-res ".") t
-                         (string= ".git" (substring rev-parse-res -4))))))
+                       (or (string= rev-parse-res ".")
+                           (string-suffix-p ".git" rev-parse-res)))))
          (worktree? (and branch
                          (not (and (funcall check-fn "--git-dir")
                                    (funcall check-fn "--git-common-dir")))))

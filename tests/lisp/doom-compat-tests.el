@@ -6,6 +6,7 @@
           (locate-dominating-file (or load-file-name buffer-file-name)
                                   "helper.el")))
 (require 'buttercup)
+(require 'test-check)
 
 (describe "the sandbox (helper self-check)"
   (it "keeps every doom dir inside the test sandbox"
@@ -183,3 +184,506 @@
     (expect (quiet! (message "must not escape") 'passed-through)
             :to-be 'passed-through)
     (expect (quiet! (message "returns nil under quiet")) :to-be nil)))
+
+(defconst doom-compat-tests--quotable
+  (gen/one-of (list gen/small-integer gen/string-alphanumeric
+                    (gen/elements '(foo :key nil t (a b) [1 2] (car x)))))
+  "Forms that are not themselves quoted.")
+
+(describe "doom-unquote"
+  (it "strips any stack of quote and function wrappers"
+    (tc/checking "unquote" (:num-tests 100 :max-size 20)
+        [x doom-compat-tests--quotable
+         layers (gen/list (gen/elements '(quote function)))]
+      (expect (doom-unquote (seq-reduce (lambda (form q) (list q form)) layers x))
+              :to-equal x)))
+  (it "leaves a form whose cdr starts with quote alone"
+    (expect (doom-unquote '(foo quote bar)) :to-equal '(foo quote bar))))
+
+(describe "doom-keyword-intern / doom-keyword-name"
+  (it "round-trips a string through a keyword"
+    (tc/checking "keyword round trip" (:num-tests 100 :max-size 20)
+        [str gen/string-alphanumeric]
+      (let ((kw (doom-keyword-intern str)))
+        (expect (keywordp kw) :to-be-truthy)
+        (expect (symbol-name kw) :to-equal (concat ":" str))
+        (expect (doom-keyword-name kw) :to-equal str))))
+  (it "rejects the wrong argument types"
+    (expect (doom-keyword-intern 'foo) :to-throw 'wrong-type-argument)
+    (expect (doom-keyword-name 'foo) :to-throw 'wrong-type-argument)
+    (expect (doom-keyword-name "foo") :to-throw 'wrong-type-argument)))
+
+(describe "doom-rpartial"
+  (it "appends the fixed arguments after the call's own"
+    (tc/checking "rpartial" (:num-tests 100 :max-size 20)
+        [pre (gen/list gen/small-integer)
+         post (gen/list gen/small-integer)]
+      (expect (apply (apply #'doom-rpartial #'list post) pre)
+              :to-equal (append pre post)))))
+
+(describe "doom--resolve-hook-forms"
+  (it "turns every unquoted mode into its hook"
+    (tc/checking "mode hooks" (:num-tests 100 :max-size 20)
+        [names (gen/list (gen/not-empty gen/string-alphanumeric))]
+      (let ((hooks (doom--resolve-hook-forms (mapcar #'intern names))))
+        (expect (length hooks) :to-equal (length names))
+        (expect (mapcar (lambda (h) (string-remove-suffix "-hook" (symbol-name h))) hooks)
+                :to-equal names)
+        (expect (seq-every-p (lambda (h) (string-suffix-p "-hook" (symbol-name h))) hooks)
+                :to-be-truthy))))
+  (it "keeps quoted hooks and a quoted list as written"
+    (expect (doom--resolve-hook-forms 'text-mode) :to-equal '(text-mode-hook))
+    (expect (doom--resolve-hook-forms '(text-mode 'after-save-hook))
+            :to-equal '(text-mode-hook after-save-hook))
+    (expect (doom--resolve-hook-forms ''(a-hook b-hook)) :to-equal '(a-hook b-hook))
+    (expect (doom--resolve-hook-forms ''a-hook) :to-equal '(a-hook))))
+
+(describe "doom--setq-hook-fns"
+  (it "pairs each var and value with each hook and names a setter"
+    (expect (doom--setq-hook-fns '(a-mode b-mode) '(x 1 y 2))
+            :to-equal '((x 1 a-mode-hook doom--setq-x-for-a-mode-h)
+                        (y 2 a-mode-hook doom--setq-y-for-a-mode-h)
+                        (x 1 b-mode-hook doom--setq-x-for-b-mode-h)
+                        (y 2 b-mode-hook doom--setq-y-for-b-mode-h))))
+  (it "takes bare vars with SINGLES, even an odd number"
+    (expect (doom--setq-hook-fns ''some-hook '(x y z) t)
+            :to-equal '((x nil some-hook doom--setq-x-for-some-h)
+                        (y nil some-hook doom--setq-y-for-some-h)
+                        (z nil some-hook doom--setq-z-for-some-h))))
+  (it "rejects an odd var/value list"
+    (expect (doom--setq-hook-fns 'a-mode '(x 1 y)) :to-throw 'wrong-number-of-arguments))
+  (it "is what setq-hook! expands into"
+    (let ((form (macroexpand-1 '(setq-hook! 'probe-setq-hook probe-local-var 'hooked))))
+      (expect (format "%S" form) :to-match "doom--setq-probe-local-var-for-probe-setq-h"))))
+
+(describe "doom--fn-crawl"
+  (it "records each placeholder at its position, through lists and vectors"
+    (let ((argv (make-vector 10 nil)))
+      (doom--fn-crawl '(a %2 [b (%9)] %* (fn! %5)) argv)
+      (expect argv :to-equal [%* nil %2 nil nil nil nil nil nil %9])))
+  (it "accepts % and %1 alone, not together"
+    (let ((argv (make-vector 10 nil)))
+      (doom--fn-crawl '(% %) argv)
+      (expect (aref argv 1) :to-be '%))
+    (expect (doom--fn-crawl '(% %1) (make-vector 10 nil)) :to-throw 'error))
+  (it "gives fn! one argument per placeholder up to the highest"
+    (tc/checking "fn! arglist" (:num-tests 100 :max-size 20)
+        [used (gen/set (gen/choose 1 9))
+         rest gen/boolean]
+      (let* ((used (sort used #'<))
+             (syms (mapcar (lambda (i) (intern (format "%%%d" i))) used))
+             (form (macroexpand-1 `(fn! (list ,@syms ,@(and rest '(%*))))))
+             (top (if used (car (last used)) 0))
+             (fixed (mapcar (lambda (i) (if (memq i used)
+                                            (intern (format "%%%d" i))
+                                          (intern (format "_%%%d" i))))
+                            (number-sequence 1 top))))
+        (expect (car form) :to-be 'lambda)
+        (expect (cadr form) :to-equal (append fixed (and rest '(&rest %*))))
+        (expect (apply (eval form t) (append (number-sequence 1 top) (and rest '(x y))))
+                :to-equal (append used (and rest '((x y)))))))))
+
+(defvar doom-compat-tests--emulation-alist nil)
+
+(describe "doom-lookup-key"
+  (it "returns the first binding among explicit keymaps"
+    (let ((a (make-sparse-keymap))
+          (b (make-sparse-keymap)))
+      (define-key b "z" #'forward-char)
+      (define-key a "y" #'backward-char)
+      (expect (doom-lookup-key "z" a b) :to-be 'forward-char)
+      (expect (doom-lookup-key "q" a b) :to-be nil)))
+  (it "skips a map that lacks the prefix of a longer key"
+    (let ((emulation-mode-map-alists nil)
+          (minor-mode-overriding-map-alist nil)
+          (minor-mode-map-alist nil))
+      (with-temp-buffer
+        (use-local-map (make-sparse-keymap))
+        (expect (doom-lookup-key (kbd "C-x C-f")) :to-be 'find-file)))
+    (expect (doom-lookup-key (kbd "C-x C-f") (make-sparse-keymap) global-map)
+            :to-be 'find-file))
+
+  (it "searches the active maps, emulation maps first"
+    (let* ((emul (make-sparse-keymap))
+           (local (make-sparse-keymap))
+           (doom-compat-tests--emulation-alist `((t . ,emul)))
+           (emulation-mode-map-alists '(doom-compat-tests--emulation-alist
+                                        unbound-emulation-alist-probe)))
+      (define-key emul (kbd "C-c q") #'forward-char)
+      (define-key local (kbd "C-c q") #'backward-char)
+      (define-key local (kbd "C-c w") #'backward-word)
+      (with-temp-buffer
+        (use-local-map local)
+        (expect (doom-lookup-key (kbd "C-c q")) :to-be 'forward-char)
+        (expect (doom-lookup-key (kbd "C-c w")) :to-be 'backward-word)
+        (expect (doom-lookup-key (kbd "C-x C-f")) :to-be 'find-file))))
+  (it "reads an emulation alist given directly, and the minor mode maps"
+    (let* ((emul (make-sparse-keymap))
+           (over (make-sparse-keymap))
+           (minor (make-sparse-keymap))
+           (emulation-mode-map-alists `(((t . ,emul))))
+           (minor-mode-overriding-map-alist `((t . ,over)))
+           (minor-mode-map-alist `((t . ,minor))))
+      (define-key emul (kbd "C-c e") #'forward-char)
+      (define-key over (kbd "C-c o") #'backward-char)
+      (define-key minor (kbd "C-c m") #'forward-word)
+      (with-temp-buffer
+        (expect (doom-lookup-key (kbd "C-c e")) :to-be 'forward-char)
+        (expect (doom-lookup-key (kbd "C-c o")) :to-be 'backward-char)
+        (expect (doom-lookup-key (kbd "C-c m")) :to-be 'forward-word)))))
+
+(defvar doom-compat-tests--hook nil)
+(defvar doom-compat-tests--target nil)
+(defvar doom-compat-tests--trigger nil)
+(defvar elpaca-after-init-time)
+(defvar server-after-make-frame-hook)
+
+(describe "doom-run-hooks"
+  (it "warns about a failing hook and goes on to the next"
+    (let* ((warnings nil)
+           (debug-on-error nil)
+           (ran nil)
+           (doom-compat-tests--hook (list (lambda () (error "boom"))))
+           (doom-compat-tests--target (list (lambda () (setq ran t)))))
+      (cl-letf (((symbol-function 'lwarn)
+                 (lambda (type level fmt &rest args)
+                   (push (list type level (apply #'format fmt args)) warnings))))
+        (doom-run-hooks 'doom-compat-tests--hook 'doom-compat-tests--target))
+      (expect ran :to-be t)
+      (expect warnings
+              :to-equal '((doom-compat-tests--hook
+                           :error
+                           "Error running hook doom-compat-tests--hook because: (error boom)"))))))
+
+(describe "doom-run-hook-on"
+  (it "runs the target once, after init, then empties it"
+    (let* ((runs 0)
+           (doom-compat-tests--trigger nil)
+           (doom-compat-tests--target (list (lambda () (setq runs (1+ runs)))))
+           (elpaca-after-init-time nil))
+      (cl-letf (((symbol-function 'daemonp) #'ignore))
+        (doom-run-hook-on 'doom-compat-tests--target '(doom-compat-tests--trigger))
+        (expect (length doom-compat-tests--trigger) :to-equal 1)
+        (run-hooks 'doom-compat-tests--trigger)
+        (expect runs :to-equal 0)
+        (setq elpaca-after-init-time (current-time))
+        (run-hooks 'doom-compat-tests--trigger)
+        (expect runs :to-equal 1)
+        (expect doom-compat-tests--target :to-be nil)
+        (setq doom-compat-tests--target (list (lambda () (setq runs (1+ runs)))))
+        (run-hooks 'doom-compat-tests--trigger)
+        (expect runs :to-equal 1))))
+  (it "hooks a named trigger function at depth -101"
+    (let* ((first (lambda () nil))
+           (doom-compat-tests--trigger nil)
+           (doom-compat-tests--target nil))
+      (put 'doom-compat-tests--trigger 'hook--depth-alist nil)
+      (add-hook 'doom-compat-tests--trigger first -101)
+      (cl-letf (((symbol-function 'daemonp) #'ignore))
+        (doom-run-hook-on 'doom-compat-tests--target '(doom-compat-tests--trigger)))
+      (expect (length doom-compat-tests--trigger) :to-equal 2)
+      (expect (cadr doom-compat-tests--trigger) :to-be first)
+      (expect (symbol-name (car doom-compat-tests--trigger))
+              :to-equal "chain-doom-compat-tests--target-to-doom-compat-tests--trigger-h")
+      (put 'doom-compat-tests--trigger 'hook--depth-alist nil)))
+
+  (it "waits for the predicate"
+    (let* ((runs 0)
+           (ok nil)
+           (doom-compat-tests--trigger nil)
+           (doom-compat-tests--target (list (lambda () (setq runs (1+ runs)))))
+           (elpaca-after-init-time (current-time)))
+      (cl-letf (((symbol-function 'daemonp) #'ignore))
+        (doom-run-hook-on 'doom-compat-tests--target '(doom-compat-tests--trigger)
+                          (lambda () ok))
+        (run-hooks 'doom-compat-tests--trigger)
+        (expect runs :to-equal 0)
+        (setq ok t)
+        (run-hooks 'doom-compat-tests--trigger)
+        (expect runs :to-equal 1))))
+  (it "outside a daemon, skips a call while the trigger hook is empty"
+    (let* ((runs 0)
+           (doom-compat-tests--trigger nil)
+           (doom-compat-tests--target (list (lambda () (setq runs (1+ runs)))))
+           (elpaca-after-init-time (current-time)))
+      (cl-letf (((symbol-function 'daemonp) #'ignore))
+        (doom-run-hook-on 'doom-compat-tests--target '(doom-compat-tests--trigger))
+        (let ((fn (car doom-compat-tests--trigger)))
+          (setq doom-compat-tests--trigger nil)
+          (funcall fn)
+          (expect runs :to-equal 0)))))
+  (it "in a daemon, also triggers on new frames and on an empty trigger hook"
+    (let* ((runs 0)
+           (doom-compat-tests--trigger nil)
+           (server-after-make-frame-hook nil)
+           (doom-compat-tests--target (list (lambda () (setq runs (1+ runs)))))
+           (elpaca-after-init-time (current-time)))
+      (cl-letf (((symbol-function 'daemonp) (lambda () t)))
+        (doom-run-hook-on 'doom-compat-tests--target '(doom-compat-tests--trigger))
+        (let ((fn (car doom-compat-tests--trigger)))
+          (expect server-after-make-frame-hook :to-equal (list fn))
+          (setq doom-compat-tests--trigger nil)
+          (funcall fn)
+          (expect runs :to-equal 1)))))
+  (it "advises after-find-file instead of hooking find-file-hook"
+    (let ((find-file-hook nil)
+          (doom-compat-tests--target nil)
+          (added nil))
+      (cl-letf (((symbol-function 'daemonp) #'ignore)
+                ((symbol-function 'advice-add)
+                 (lambda (&rest args) (push args added))))
+        (doom-run-hook-on 'doom-compat-tests--target '(find-file-hook)))
+      (expect find-file-hook :to-be nil)
+      (expect (length added) :to-equal 1)
+      (expect (seq-take (car added) 2) :to-equal '(after-find-file :before))
+      (expect (nth 3 (car added)) :to-equal '((depth . -101))))))
+
+(describe "doom-call-process"
+  (it "returns the exit status and the trimmed output, dropping nil args"
+    (expect (doom-call-process "printf" nil "  hi\n") :to-equal '(0 . "hi"))
+    (expect (doom-call-process "sh" "-c" "echo out; exit 3") :to-equal '(3 . "out"))))
+
+(describe "doom-project-root"
+  (it "returns the root of a git project, nil elsewhere"
+    (let* ((root (file-name-as-directory (file-truename (make-temp-file "dc-proj" t))))
+           (sub (expand-file-name "a/b/" root))
+           (plain (file-name-as-directory (file-truename (make-temp-file "dc-plain" t)))))
+      (unwind-protect
+          (progn
+            (call-process "git" nil nil nil "init" "-q" root)
+            (make-directory sub t)
+            (expect (file-truename (doom-project-root sub)) :to-equal root)
+            (let ((default-directory sub))
+              (expect (file-truename (doom-project-root)) :to-equal root))
+            (expect (doom-project-root plain) :to-be nil))
+        (delete-directory root t)
+        (delete-directory plain t)))))
+
+(defvar evil-local-mode)
+(defvar evil-visual-beginning)
+(defvar evil-visual-end)
+
+(describe "doom-region-* without evil"
+  (it "reads the active region"
+    (with-temp-buffer
+      (insert "hello world")
+      (let ((transient-mark-mode t))
+        (expect (doom-region-active-p) :to-be nil)
+        (push-mark 3 t t)
+        (goto-char 8)
+        (expect (doom-region-active-p) :to-be-truthy)
+        (expect (doom-region-beginning) :to-equal 3)
+        (expect (doom-region-end) :to-equal 8)
+        (expect (doom-thing-at-point-or-region) :to-equal "llo w")))))
+
+(describe "doom-region-* in evil visual state"
+  (it "reads evil's visual markers"
+    (with-temp-buffer
+      (insert "hello world")
+      (let ((transient-mark-mode nil)
+            (evil-local-mode t)
+            (evil-visual-beginning (copy-marker 2))
+            (evil-visual-end (copy-marker 6)))
+        (cl-letf (((symbol-function 'evil-visual-state-p) (lambda (&rest _) t)))
+          (expect (doom-region-active-p) :to-be-truthy)
+          (expect (doom-region-beginning) :to-equal 2)
+          (expect (doom-region-end) :to-equal 6)
+          (expect (doom-thing-at-point-or-region) :to-equal "ello")))))
+  (it "falls back to the region outside visual state"
+    (with-temp-buffer
+      (insert "hello world")
+      (set-mark 4)
+      (goto-char 9)
+      (let ((transient-mark-mode nil)
+            (evil-local-mode t)
+            (evil-visual-beginning (copy-marker 2))
+            (evil-visual-end (copy-marker 6)))
+        (cl-letf (((symbol-function 'evil-visual-state-p) #'ignore))
+          (expect (doom-region-active-p) :to-be nil)
+          (expect (doom-region-beginning) :to-equal 4)
+          (expect (doom-region-end) :to-equal 9))))))
+
+(describe "doom-thing-at-point-or-region"
+  (it "returns a string THING as is"
+    (expect (doom-thing-at-point-or-region "given") :to-equal "given"))
+  (it "takes THING at point, without text properties"
+    (with-temp-buffer
+      (insert (propertize "alpha beta" 'face 'bold))
+      (goto-char 8)
+      (expect (doom-thing-at-point-or-region 'line) :to-equal "alpha beta")
+      (expect (text-properties-at 0 (doom-thing-at-point-or-region 'line)) :to-be nil)))
+  (it "falls back to the xref identifier at point"
+    (with-temp-buffer
+      (emacs-lisp-mode)
+      (insert "(foo-bar baz)")
+      (goto-char 3)
+      (expect (doom-thing-at-point-or-region) :to-equal "foo-bar")))
+  (it "takes the plain symbol for backends whose identifier lies"
+    (with-temp-buffer
+      (emacs-lisp-mode)
+      (insert (propertize "(foo-bar baz)" 'face 'bold))
+      (goto-char 3)
+      (cl-letf (((symbol-function 'xref-find-backend) (lambda () 'eglot))
+                ((symbol-function 'xref-backend-identifier-at-point)
+                 (lambda (&rest _) "hardcoded")))
+        (expect (doom-thing-at-point-or-region) :to-equal "foo-bar")
+        (expect (text-properties-at 0 (doom-thing-at-point-or-region)) :to-be nil)))))
+
+(describe "doom-recenter-a"
+  (it "recenters whatever it advises"
+    (let ((called nil))
+      (cl-letf (((symbol-function 'recenter) (lambda (&rest args) (setq called (or args t)))))
+        (doom-recenter-a 1 2))
+      (expect called :to-be t))))
+
+(describe "doom-compat--after-init-h"
+  (it "runs Doom's init hooks in order"
+    (let* ((order nil)
+           (doom-init-ui-hook (list (lambda () (push 'ui order))))
+           (doom-init-modules-hook (list (lambda () (push 'modules order))))
+           (doom-after-init-hook (list (lambda () (push 'after order)))))
+      (doom-compat--after-init-h)
+      (expect (nreverse order) :to-equal '(ui modules after)))))
+
+(defmacro doom-compat-tests--incremental (idle &rest body)
+  "Run BODY with idle time IDLE (seconds or nil), recording requires and timers."
+  (declare (indent 1))
+  `(let ((required nil)
+         (timers nil)
+         (messages nil)
+         (doom-incremental-first-idle-timer 2.0)
+         (doom-incremental-idle-timer 0.75))
+     (cl-letf (((symbol-function 'current-idle-time)
+                (lambda () (and ,idle (seconds-to-time ,idle))))
+               ((symbol-function 'require)
+                (lambda (feature &rest args)
+                  (push (list feature args default-directory inhibit-message) required)
+                  feature))
+               ((symbol-function 'run-at-time)
+                (lambda (&rest args) (push args timers)))
+               ((symbol-function 'message)
+                (lambda (fmt &rest args) (push (apply #'format fmt args) messages))))
+       ,@body)))
+
+(describe "doom-load-packages-incrementally"
+  (it "queues packages when not told to load now"
+    (let ((doom-incremental-packages '(t a)))
+      (doom-load-packages-incrementally '(b c))
+      (expect doom-incremental-packages :to-equal '(t a b c))))
+  (it "loads one package once idle long enough, then schedules the rest"
+    (doom-compat-tests--incremental 10
+      (doom-load-packages-incrementally '(probe-pkg-a probe-pkg-b) t)
+      (expect required :to-equal `((probe-pkg-a (nil t) ,doom-emacs-dir t)))
+      (expect timers :to-equal
+              '((0.75 nil doom-load-packages-incrementally (probe-pkg-b) t)))))
+  (it "loads nothing and retries after the first idle delay when Emacs is busy"
+    (doom-compat-tests--incremental nil
+      (doom-load-packages-incrementally '(probe-pkg-a probe-pkg-b) t)
+      (expect required :to-be nil)
+      (expect timers :to-equal
+              '((2.0 nil doom-load-packages-incrementally (probe-pkg-a probe-pkg-b) t)))))
+  (it "loads once idle for exactly the first delay"
+    (doom-compat-tests--incremental 2.0
+      (doom-load-packages-incrementally '(probe-pkg-a) t)
+      (expect (mapcar #'car required) :to-equal '(probe-pkg-a))
+      (expect timers :to-be nil)))
+  (it "counts a package whose file is missing as done"
+    (doom-compat-tests--incremental 10
+      (cl-letf (((symbol-function 'require) (lambda (&rest _) nil)))
+        (doom-load-packages-incrementally '(probe-pkg-a probe-pkg-b) t))
+      (expect timers :to-equal
+              '((0.75 nil doom-load-packages-incrementally (probe-pkg-b) t)))))
+  (it "retries on the short delay when idle, but not yet long enough"
+    (doom-compat-tests--incremental 1
+      (doom-load-packages-incrementally '(probe-pkg-a) t)
+      (expect required :to-be nil)
+      (expect timers :to-equal
+              '((0.75 nil doom-load-packages-incrementally (probe-pkg-a) t)))))
+  (it "uses the short delay as the first one when that is unset"
+    (doom-compat-tests--incremental 1
+      (let ((doom-incremental-first-idle-timer nil))
+        (doom-load-packages-incrementally '(probe-pkg-a) t))
+      (expect (length required) :to-equal 1)
+      (expect timers :to-be nil)))
+  (it "skips features that are already loaded"
+    (doom-compat-tests--incremental 10
+      (doom-load-packages-incrementally '(cl-lib probe-pkg-b) t)
+      (expect (mapcar #'car required) :to-equal '(probe-pkg-b))
+      (expect timers :to-be nil)))
+  (it "reports a package that fails to load and stops"
+    (doom-compat-tests--incremental 10
+      (cl-letf (((symbol-function 'require)
+                 (lambda (feature &rest _) (error "Broken %s" feature))))
+        (let ((debug-on-error nil))
+          (doom-load-packages-incrementally '(probe-pkg-a probe-pkg-b) t)))
+      (expect messages :to-equal
+              '("Error: failed to incrementally load probe-pkg-a because: (error Broken probe-pkg-a)"))
+      (expect timers :to-be nil))))
+
+(describe "doom-load-packages-incrementally-h"
+  (it "requires everything at once when the first delay is zero"
+    (let ((required nil)
+          (doom-incremental-packages '(t probe-a probe-b))
+          (doom-incremental-first-idle-timer 0))
+      (cl-letf (((symbol-function 'require) (lambda (f &rest _) (push f required))))
+        (doom-load-packages-incrementally-h))
+      (expect (nreverse required) :to-equal '(probe-a probe-b))))
+  (it "starts loading on an idle timer otherwise"
+    (let ((timers nil)
+          (doom-incremental-packages '(t probe-a))
+          (doom-incremental-first-idle-timer 2.0))
+      (cl-letf (((symbol-function 'run-with-idle-timer) (lambda (&rest args) (push args timers))))
+        (doom-load-packages-incrementally-h))
+      (expect timers :to-equal '((2.0 nil doom-load-packages-incrementally (probe-a) t)))))
+  (it "does nothing when incremental loading is off"
+    (let ((timers nil)
+          (doom-incremental-first-idle-timer nil))
+      (cl-letf (((symbol-function 'run-with-idle-timer) (lambda (&rest args) (push args timers)))
+                ((symbol-function 'require) (lambda (&rest args) (push args timers))))
+        (doom-load-packages-incrementally-h))
+      (expect timers :to-be nil))))
+
+(describe "doom--run-switch-frame-hooks-fn"
+  (it "runs the hook for a focused frame, debounced, and unhooks itself"
+    (let* ((frame (selected-frame))
+           (old (frame-parameter frame 'doom--last-focus))
+           (runs 0)
+           (state t)
+           (inhibited nil)
+           (doom-switch-frame-hook (list (lambda ()
+                                           (setq inhibited inhibit-redisplay)
+                                           (setq runs (1+ runs)))))
+           (pre-redisplay-functions (list #'doom--run-switch-frame-hooks-fn)))
+      (unwind-protect
+          (cl-letf (((symbol-function 'visible-frame-list) (lambda () (list frame)))
+                    ((symbol-function 'frame-focus-state) (lambda (&rest _) state)))
+            (set-frame-parameter frame 'doom--last-focus nil)
+            (doom--run-switch-frame-hooks-fn nil)
+            (expect runs :to-equal 1)
+            (expect inhibited :to-be t)
+            (expect pre-redisplay-functions :to-be nil)
+            (expect (frame-parameter frame 'doom--last-focus) :to-be-truthy)
+            (doom--run-switch-frame-hooks-fn nil)
+            (expect runs :to-equal 1)
+            (set-frame-parameter frame 'doom--last-focus
+                                 (time-subtract (current-time) 5))
+            (doom--run-switch-frame-hooks-fn nil)
+            (expect runs :to-equal 2)
+            (let* ((t0 (current-time))
+                   (later (time-add t0 (seconds-to-time
+                                        doom-switch-frame-hook-debounce-delay))))
+              (set-frame-parameter frame 'doom--last-focus t0)
+              (cl-letf (((symbol-function 'current-time) (lambda () later)))
+                (doom--run-switch-frame-hooks-fn nil)))
+            (expect runs :to-equal 2)
+            (set-frame-parameter frame 'doom--last-focus nil)
+            (setq state 'unknown)
+            (doom--run-switch-frame-hooks-fn nil)
+            (setq state nil)
+            (doom--run-switch-frame-hooks-fn nil)
+            (expect runs :to-equal 2))
+        (set-frame-parameter frame 'doom--last-focus old)))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

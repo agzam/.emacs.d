@@ -57,12 +57,10 @@ Mirrors `mpv-open's resolution chain (minus dired); org yt: links
 are normalized to https."
   (let ((url-regex "\\`https?://"))
     (cond
-     ((derived-mode-p 'org-mode)
-      (replace-regexp-in-string
-       "^yt:" "https:"
-       (or (org-element-property :raw-link (org-element-context))
-           (thing-at-point 'url)
-           "")))
+     ((and (derived-mode-p 'org-mode)
+           (when-let* ((url (or (org-element-property :raw-link (org-element-context))
+                                (thing-at-point 'url))))
+             (replace-regexp-in-string "^yt:" "https:" url))))
      ((thing-at-point 'url))
      ((and (car kill-ring)
            (string-match url-regex (car kill-ring)))

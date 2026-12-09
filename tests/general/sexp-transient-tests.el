@@ -14,7 +14,13 @@
 ;; commands it references are just symbols in the layout, never resolved here.
 (require 'transient)
 (require 'transient-bypass)
+(require 'test-check)
 (load-module-file "modules/general/autoload/sexp-transient.el")
+
+;; derives from a stand-in `clojure-mode', so `derived-mode-p' sees clojure
+(unless (fboundp 'clojure-mode)
+  (define-derived-mode clojure-mode prog-mode "Clojure"))
+(define-derived-mode sexp-transient-test-clojure-mode clojure-mode "ClojureProbe")
 
 (describe "sexp-transient"
   (it "is defined as a transient prefix"
@@ -105,7 +111,125 @@ Return a plist of the regex, avy-jump keywords and the dynamic avy vars seen."
       (expect (cdr (assq 'avy-goto-beg-sexp alist)) :to-equal "avy (")
       (expect (cdr (assq 'avy-goto-end-sexp alist)) :to-equal "avy )"))))
 
+(defconst sexp-transient-test--text-gen
+  (gen/fmap (lambda (parts) (apply #'concat parts))
+            (gen/list (gen/elements '("(" ")" "[" "]" "{" "}" "a" " " "\n"))))
+  "Text of brackets, words and whitespace.")
+
+(defun sexp-transient-test--brackets (text)
+  "Buffer positions of the brackets in TEXT."
+  (seq-keep (lambda (i) (when (memq (aref text i) '(?\( ?\) ?\[ ?\] ?{ ?}))
+                          (1+ i)))
+            (number-sequence 0 (1- (length text)))))
+
+(describe "sp-evil-sexp-go-forward"
+  (it "moves onto the first bracket after the one under point"
+    (tc/checking "go forward" (:num-tests 100 :max-size 20)
+        [text sexp-transient-test--text-gen
+         pick gen/nat]
+      (with-temp-buffer
+        (insert text)
+        (let* ((start (1+ (mod pick (1+ (length text)))))
+               (target (seq-find (lambda (q) (< start q))
+                                 (sexp-transient-test--brackets text))))
+          (goto-char start)
+          (if target
+              (progn (sp-evil-sexp-go-forward)
+                     (expect (point) :to-equal target))
+            (expect (sp-evil-sexp-go-forward) :to-throw)))))))
+
+(describe "sp-evil-sexp-go-back"
+  (it "moves onto the last bracket before the one under point"
+    (tc/checking "go back" (:num-tests 100 :max-size 20)
+        [text sexp-transient-test--text-gen
+         pick gen/nat]
+      (with-temp-buffer
+        (insert text)
+        (let* ((start (1+ (mod pick (1+ (length text)))))
+               (target (car (last (seq-filter (lambda (q) (< q start))
+                                              (sexp-transient-test--brackets text))))))
+          (goto-char start)
+          (if target
+              (progn (sp-evil-sexp-go-back)
+                     (expect (point) :to-equal target))
+            (expect (sp-evil-sexp-go-back) :to-throw))))))
+  (it "steps onto the bracket right before point"
+    (with-temp-buffer
+      (insert "((")
+      (goto-char 2)
+      (sp-evil-sexp-go-back)
+      (expect (point) :to-equal 1)))
+  (it "undoes a step forward"
+    (with-temp-buffer
+      (insert "(foo (bar))")
+      (goto-char 6)
+      (sp-evil-sexp-go-forward)
+      (expect (point) :to-equal 10)
+      (sp-evil-sexp-go-back)
+      (expect (point) :to-equal 6))))
+
+(defmacro with-sexp-transient-sp-stubs (&rest body)
+  "Run BODY with the two smartparens motions the sexp commands use stubbed."
+  `(cl-letf (((symbol-function 'sp-beginning-of-sexp)
+              (lambda (&rest _) (backward-up-list) (forward-char)))
+             ((symbol-function 'sp-mark-sexp)
+              (lambda (&rest _) (push-mark (scan-sexps (point) 1) t t))))
+     ,@body))
+
+(describe "sp-narrow-to-current-sexp"
+  (it "narrows to the sexp around point and leaves point and mark alone"
+    (with-temp-buffer
+      (insert "(a (b c) d)")
+      (goto-char 7)
+      (let ((transient-mark-mode t))
+        (with-sexp-transient-sp-stubs
+         (sp-narrow-to-current-sexp))
+        (expect (buffer-string) :to-equal "(b c)")
+        (expect (point) :to-equal 7)
+        (expect mark-active :to-be nil)))))
+
+(describe "sp-edit-indirect-current-sexp"
+  (it "edits the sexp around point in the parent buffer's mode"
+    (with-temp-buffer
+      (emacs-lisp-mode)
+      (insert "(a (b c) d)")
+      (goto-char 7)
+      (let ((parent (current-buffer))
+            (seen nil))
+        (cl-letf (((symbol-function 'edit-indirect-region)
+                   (lambda (&rest args)
+                     (interactive)
+                     (setq seen (list args (bound-and-true-p edit-indirect-guess-mode-function))))))
+          (with-sexp-transient-sp-stubs
+           (sp-edit-indirect-current-sexp)))
+        (expect (car seen) :to-equal '(4 9 t))
+        (with-temp-buffer
+          (funcall (cadr seen) parent 4 9)
+          (expect major-mode :to-be 'emacs-lisp-mode))))))
+
+(describe "sp-pp-eval-current-in-mode"
+  (it "pretty-prints with cider in clojure buffers and with pp elsewhere"
+    (let ((called nil))
+      (cl-letf (((symbol-function 'cider-pprint-eval-sexp-at-point)
+                 (lambda () (interactive) (push 'cider called)))
+                ((symbol-function 'pp-eval-current)
+                 (lambda () (interactive) (push 'pp called))))
+        (with-temp-buffer
+          (sexp-transient-test-clojure-mode)
+          (sp-pp-eval-current-in-mode))
+        (with-temp-buffer
+          (sp-pp-eval-current-in-mode)))
+      (expect called :to-equal '(pp cider)))))
+
 (describe "sp-eval-current-in-mode"
+  (it "routes clojure eval to cider"
+    (let (called)
+      (cl-letf (((symbol-function 'cider-eval-sexp-at-point*)
+                 (lambda () (interactive) (setq called 'cider))))
+        (with-temp-buffer
+          (sexp-transient-test-clojure-mode)
+          (sp-eval-current-in-mode)))
+      (expect called :to-be 'cider)))
   ;; guards the doom.d rename: sp-eval-current-sexp -> eval-current-sexp.
   ;; If the reference reverted, call-interactively would hit the void old
   ;; name and error instead of reaching this stub.
@@ -117,3 +241,7 @@ Return a plist of the regex, avy-jump keywords and the dynamic avy vars seen."
           (fundamental-mode)
           (call-interactively #'sp-eval-current-in-mode)))
       (expect called :to-be 'eval-current-sexp))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

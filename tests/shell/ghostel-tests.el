@@ -7,6 +7,7 @@
                                   "helper.el")))
 (require 'buttercup)
 (require 'cl-lib)
+(require 'test-check)
 
 (load-module-file "modules/shell/autoload/ghostel.el")
 
@@ -61,6 +62,33 @@ gives it `min-width' 2 and hides the blank cell after it."
         (expect (ghostel-cell-distance (point-min) l)
                 :to-equal (length ghostel-tests--prompt))))))
 
+(defconst ghostel-tests--text-gen
+  (gen/fmap (lambda (parts) (apply #'concat parts))
+            (gen/list (gen/elements '("a" "b" " " "漢" "é" "\n"))))
+  "Rows of narrow and wide characters, without tabs or display properties.")
+
+(describe "ghostel-cell-distance properties"
+  (it "agrees with current-column where no display property claims a cell"
+    (tc/checking "cell column = current-column" (:num-tests 100 :max-size 20)
+        [text ghostel-tests--text-gen]
+      (with-temp-buffer
+        (insert text)
+        (dolist (pos (number-sequence (point-min) (point-max)))
+          (expect (ghostel-cell-column pos)
+                  :to-equal (save-excursion (goto-char pos) (current-column)))))))
+
+  (it "is antisymmetric and adds up along a row"
+    (tc/checking "d(a,b) + d(b,c) = d(a,c)" (:num-tests 100 :max-size 20)
+        [text (gen/fmap (lambda (s) (string-replace "\n" "" s)) ghostel-tests--text-gen)
+         picks (gen/vector gen/nat 3)]
+      (with-temp-buffer
+        (insert text)
+        (pcase-let ((`(,a ,b ,c) (mapcar (lambda (n) (1+ (mod n (point-max))))
+                                         (append picks nil))))
+          (expect (ghostel-cell-distance b a) :to-equal (- (ghostel-cell-distance a b)))
+          (expect (+ (ghostel-cell-distance a b) (ghostel-cell-distance b c))
+                  :to-equal (ghostel-cell-distance a c)))))))
+
 (describe "ghostel-cell-column"
   (it "counts cells from the start of the row"
     (with-temp-buffer
@@ -86,11 +114,11 @@ name the buffer positions around INPUT."
        ,@body)))
 
 (describe "evil-ghostel-goto-input-position-a"
-  :var (sent input-start input-end)
+  :var (sent mods input-start input-end)
   (before-each
-    (setq sent nil)
+    (setq sent nil mods nil)
     (spy-on 'ghostel--send-encoded :and-call-fake
-            (lambda (key _mods &optional _utf8) (push key sent)))
+            (lambda (key mod &optional _utf8) (push key sent) (push mod mods)))
     (spy-on 'evil-ghostel--sync-render)
     (spy-on 'evil-ghostel--input-end :and-call-fake (lambda () input-end)))
 
@@ -117,7 +145,39 @@ name the buffer positions around INPUT."
             (ghostel--cursor-char-pos input-start))
         (evil-ghostel-goto-input-position-a (+ 3 input-start))
         (expect sent :to-equal '("right" "right" "right"))
+        (expect mods :to-equal '("" "" ""))
         (expect 'evil-ghostel--sync-render :to-have-been-called))))
+
+  (it "moves a single cell right"
+    (ghostel-tests--with-row "abcd"
+      (let ((ghostel--cursor-pos (cons (length ghostel-tests--prompt) 0))
+            (ghostel--cursor-char-pos input-start))
+        (evil-ghostel-goto-input-position-a (1+ input-start))
+        (expect sent :to-equal '("right")))))
+
+  (it "leaves a target at the cursor alone even past the typed input"
+    (ghostel-tests--with-row "ls"
+      ;; the cursor sits after an autosuggestion that ends the input early
+      (setq input-end (- (point-max) 2))
+      (evil-ghostel-goto-input-position-a (point-max))
+      (expect sent :to-equal nil)
+      (expect (point) :to-equal (point-max))))
+
+  (it "moves down a row without clamping to the input end"
+    (with-temp-buffer
+      (insert "xy\n")
+      (ghostel-tests--insert-row "abcd")
+      (setq input-end 2)
+      (let ((ghostel--term t)
+            (ghostel--cursor-pos (cons 2 0))
+            (ghostel--cursor-char-pos 3))
+        (evil-ghostel-goto-input-position-a (point-max))
+        (expect (cl-count "down" sent :test #'equal) :to-equal 1)
+        (expect (cl-count "up" sent :test #'equal) :to-equal 0)
+        (expect (cl-count "right" sent :test #'equal)
+                :to-equal (+ 2 (length ghostel-tests--prompt)))
+        (expect (seq-uniq mods) :to-equal '(""))
+        (expect (point) :to-equal (point-max)))))
 
   (it "clamps a rightward target to the end of typed input"
     (ghostel-tests--with-row "abcd"
@@ -169,3 +229,7 @@ name the buffer positions around INPUT."
         (expect called :to-be t)))))
 
 ;;; ghostel-tests.el ends here
+
+;; Local Variables:
+;; read-symbol-shorthands: (("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

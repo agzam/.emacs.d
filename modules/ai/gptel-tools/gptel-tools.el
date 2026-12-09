@@ -42,7 +42,7 @@ CALLBACK is called on the result."
          (brave-url-string
           (lambda (q) (concat brave-url "?"
                               (url-build-query-string
-                               `(("q" ,(url-hexify-string q))
+                               `(("q" ,q)
                                  ("count" ,(format "%s" (or count 5)))
                                  ("page" ,(format "%s" 0)))))))
          (url-request-method "GET")

@@ -244,7 +244,11 @@ list is returned as-is."
 (defun doom-lookup-key (keys &rest keymaps)
   "Like `lookup-key', but search active keymaps if KEYMAP is omitted."
   (if keymaps
-      (cl-some (doom-rpartial #'lookup-key keys) keymaps)
+      (cl-some (lambda (map)
+                 ;; a number means the map lacks a prefix of KEYS
+                 (let ((def (lookup-key map keys)))
+                   (unless (numberp def) def)))
+               keymaps)
     (cl-loop for keymap
              in (append (cl-loop for alist in emulation-mode-map-alists
                                  append (mapcar #'cdr
@@ -256,7 +260,8 @@ list is returned as-is."
                         (mapcar #'cdr minor-mode-map-alist)
                         (list (current-global-map)))
              if (keymapp keymap)
-             if (lookup-key keymap keys)
+             if (let ((def (lookup-key keymap keys)))
+                  (unless (numberp def) def))
              return it)))
 
 (defun doom-run-hooks (&rest hooks)

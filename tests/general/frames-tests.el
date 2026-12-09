@@ -6,6 +6,7 @@
           (locate-dominating-file (or load-file-name buffer-file-name)
                                   "helper.el")))
 (require 'buttercup)
+(require 'test-check)
 
 (load-module-file "modules/general/autoload/frames.el")
 
@@ -159,3 +160,76 @@
             '(font-size-decrease font-size-increase font-size-reset
               text-scale-decrease text-scale-increase text-scale-reset
               toggle-frame-full-height))))
+
+(defun frames-tests--workarea (widths left)
+  "Workarea `display-current-workarea' picks for monitors WIDTHS wide.
+The monitors sit side by side from x 0; the frame's left edge is LEFT."
+  (let* ((xs (butlast (seq-reduce (lambda (acc w) (append acc (list (+ (car (last acc)) w))))
+                                  widths '(0))))
+         (monitors (seq-mapn (lambda (x w)
+                               `((geometry ,x 0 ,w 900) (workarea ,x 25 ,w 875)))
+                             xs widths)))
+    (cl-letf (((symbol-function 'display-monitor-attributes-list)
+               (lambda (&rest _) monitors))
+              ((symbol-function 'frame-parameter)
+               (lambda (_fr key) (when (eq key 'left) left))))
+      (display-current-workarea))))
+
+(describe "display-current-workarea"
+  (it "picks the monitor whose span holds the frame's left edge"
+    (tc/checking "monitor pick" (:num-tests 80 :max-size 10)
+        [widths (gen/not-empty (gen/list (gen/choose 1 5)))
+         seed gen/nat]
+      (let* ((left (mod seed (apply #'+ widths)))
+             ;; walk the widths until the running total passes LEFT
+             (index (cl-position-if (lambda (end) (< left end))
+                                   (cdr (seq-reduce (lambda (acc w)
+                                                      (append acc (list (+ (car (last acc)) w))))
+                                                    widths '(0)))))
+             (x (apply #'+ (seq-take widths index))))
+        (expect (frames-tests--workarea widths left)
+                :to-equal (list x 25 (nth index widths) 875)))))
+
+  (it "counts a monitor's left edge as its own"
+    (expect (frames-tests--workarea '(100 50) 100) :to-equal '(100 25 50 875))
+    (expect (frames-tests--workarea '(100 50) 99) :to-equal '(0 25 100 875)))
+
+  (it "finds nothing for a frame off every monitor"
+    (expect (frames-tests--workarea '(100) 150) :to-be nil)))
+
+(describe "font size frame scope"
+  (after-each (setq font-size--initial-height nil))
+
+  (it "changes the height in every frame"
+    (let ((frames nil))
+      (cl-letf (((symbol-function 'face-attribute) (lambda (&rest _) 160))
+                ((symbol-function 'set-face-attribute)
+                 (lambda (_f fr &rest _) (push fr frames))))
+        (font-size-increase)
+        (font-size-reset))
+      (expect frames :to-equal '(nil nil)))))
+
+(defvar ns-auto-hide-menu-bar nil)
+
+(describe "reset-ns-autohide-menu-bar"
+  (defun frames-tests--menu-bar-sets (system)
+    "Values `ns-auto-hide-menu-bar' gets set to on SYSTEM."
+    (let ((sets nil)
+          (system-type system)
+          (ns-auto-hide-menu-bar t))
+      (let ((watch (lambda (_sym val op _where)
+                     (when (eq op 'set) (push val sets)))))
+        (add-variable-watcher 'ns-auto-hide-menu-bar watch)
+        (unwind-protect (reset-ns-autohide-menu-bar)
+          (remove-variable-watcher 'ns-auto-hide-menu-bar watch)))
+      (list (nreverse sets) ns-auto-hide-menu-bar)))
+
+  (it "flips the setting off and back on macOS"
+    (expect (frames-tests--menu-bar-sets 'darwin) :to-equal '((nil t) t)))
+
+  (it "leaves it alone elsewhere"
+    (expect (frames-tests--menu-bar-sets 'gnu/linux) :to-equal '(nil t))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

@@ -14,6 +14,20 @@
 ;; declaring it special keeps the `let' below dynamic, as the code reads it.
 (defvar elpaca-builds-directory)
 
+(defmacro local-dev-tests--confined (root &rest body)
+  "Run BODY with `delete-directory' signaling for any path not strictly inside ROOT."
+  (declare (indent 1))
+  `(cl-letf* ((root (file-name-as-directory (file-truename ,root)))
+              (real-delete-directory (symbol-function 'delete-directory))
+              ((symbol-function 'delete-directory)
+               (lambda (dir &rest args)
+                 ;; a mutant can aim a deletion at ".." of the temp dir
+                 (let ((true (file-name-as-directory (file-truename dir))))
+                   (unless (and (string-prefix-p root true) (not (equal root true)))
+                     (error "Refusing to delete %s outside %s" dir root)))
+                 (apply real-delete-directory dir args))))
+     ,@body))
+
 (describe "local-dev--derive-repo"
   (it "takes the last two path components as OWNER/REPO"
     (expect (local-dev--derive-repo "/home/x/GitHub/agzam/remoto.el")
@@ -67,6 +81,25 @@
         (expect recorded :to-equal
                 (list "git" "clone" "git@github.com:agzam/khalendario.el.git" dir))))
 
+    (it "runs git with no input, no output buffer and no redisplay"
+      (let ((dir (expand-file-name "GitHub/agzam/quiet.el" base))
+            (io nil))
+        (cl-letf (((symbol-function 'call-process)
+                   (lambda (_program infile dest display &rest _)
+                     (setq io (list infile dest display))
+                     0)))
+          (ensure-local-dev-checkouts (list (cons 'quiet dir)) nil #'ignore))
+        (expect io :to-equal '(nil nil nil))))
+
+    (it "reports each clone it starts"
+      (let ((dir (expand-file-name "GitHub/agzam/loud.el" base))
+            (emitted nil))
+        (cl-letf (((symbol-function 'call-process) (lambda (&rest _) 0)))
+          (ensure-local-dev-checkouts
+           (list (cons 'loud dir)) nil
+           (lambda (fmt &rest args) (push (apply #'format fmt args) emitted))))
+        (expect emitted :to-equal (list (format "local-dev: cloning loud -> %s" dir)))))
+
     (it "passes an override branch through to git clone"
       (let ((dir (expand-file-name "GitHub/agzam/emacs-reddigg" base))
             (recorded nil))
@@ -96,13 +129,14 @@
       ;; A non-empty leftover would otherwise make `local-checkout-recipe'
       ;; build in place from junk on the next boot.
       (let ((dir (expand-file-name "GitHub/agzam/partial.el" base)))
-        (cl-letf (((symbol-function 'call-process)
-                   (lambda (&rest _)
-                     (make-directory dir t)
-                     (write-region "junk" nil (expand-file-name "f.el" dir)
-                                   nil 'silent)
-                     1)))
-          (ensure-local-dev-checkouts (list (cons 'partial dir)) nil #'ignore))
+        (local-dev-tests--confined base
+          (cl-letf (((symbol-function 'call-process)
+                     (lambda (&rest _)
+                       (make-directory dir t)
+                       (write-region "junk" nil (expand-file-name "f.el" dir)
+                                     nil 'silent)
+                       1)))
+            (ensure-local-dev-checkouts (list (cons 'partial dir)) nil #'ignore)))
         (expect (file-directory-p dir) :to-be nil)))))
 
 (describe "drop-local-dev-builds"
@@ -118,16 +152,35 @@
                   (delete-directory builds t)))
 
     (it "deletes the build of the named packages only"
-      (expect (drop-local-dev-builds '(prisma) builds #'ignore) :to-equal '(prisma))
+      (local-dev-tests--confined builds
+        (expect (drop-local-dev-builds '(prisma) builds #'ignore) :to-equal '(prisma)))
       (expect (file-directory-p (expand-file-name "prisma" builds)) :to-be nil)
       (expect (file-directory-p (expand-file-name "occult" builds)) :to-be t))
 
     (it "reports nothing for a package elpaca never built"
-      (expect (drop-local-dev-builds '(never-built) builds #'ignore) :to-be nil))
+      (local-dev-tests--confined builds
+        (expect (drop-local-dev-builds '(never-built) builds #'ignore) :to-be nil)))
+
+    (it "reports each build it drops through message by default"
+      (let ((messages nil))
+        (local-dev-tests--confined builds
+          (cl-letf (((symbol-function 'message)
+                     (lambda (fmt &rest args) (push (apply #'format fmt args) messages))))
+            (drop-local-dev-builds '(prisma occult) builds)))
+        (expect (nreverse messages)
+                :to-equal '("local-dev: dropping cached build of prisma"
+                            "local-dev: dropping cached build of occult"))))
+
+    (it "falls back to elpaca's builds dir"
+      (let ((elpaca-builds-directory builds))
+        (local-dev-tests--confined builds
+          (expect (drop-local-dev-builds '(occult) nil #'ignore) :to-equal '(occult))))
+      (expect (file-directory-p (expand-file-name "occult" builds)) :to-be nil))
 
     (it "deletes nothing when elpaca's builds dir is unknown"
       (let ((elpaca-builds-directory nil))
-        (expect (drop-local-dev-builds '(prisma) nil #'ignore) :to-be nil))
+        (local-dev-tests--confined builds
+          (expect (drop-local-dev-builds '(prisma) nil #'ignore) :to-be nil)))
       (expect (file-directory-p (expand-file-name "prisma" builds)) :to-be t))))
 
 ;;; tests/lisp/local-dev-tests.el ends here

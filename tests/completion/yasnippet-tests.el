@@ -45,4 +45,5 @@
           (temporarily-disable-smart-parens)))
       (expect off-called :to-be-truthy)
       (expect (car timer-args) :to-equal 0.1)
+      (expect (nth 1 timer-args) :to-be nil)
       (expect (nth 2 timer-args) :to-be #'turn-on-smartparens-mode))))

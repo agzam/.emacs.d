@@ -11,12 +11,9 @@ Defaults to the current buffer's file (or the file at point in dired)
 and the OS default program."
   (interactive)
   (let* ((path (expand-file-name
-                (replace-regexp-in-string
-                 "'" "\\'"
-                 (or path (if (derived-mode-p 'dired-mode)
-                              (dired-get-file-for-visit)
-                            (buffer-file-name)))
-                 nil t)))
+                (or path (if (derived-mode-p 'dired-mode)
+                             (dired-get-file-for-visit)
+                           (buffer-file-name)))))
          (args (cons "open"
                      (append (if app-name (list "-a" app-name))
                              (list path)))))

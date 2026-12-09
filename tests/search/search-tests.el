@@ -7,6 +7,8 @@
                                   "helper.el")))
 (require 'buttercup)
 (require 'dired)
+(require 'url-parse)
+(require 'test-check)
 
 ;; consult-line-collect-urls requires consult at call time; batch tier has
 ;; no packages
@@ -21,7 +23,9 @@
 
   (it "seeds the query with the mode's GitHub language term"
     (cl-letf (((symbol-function 'read-string)
-               (lambda (_prompt initial) initial))
+               (lambda (prompt initial)
+                 (expect prompt :to-equal "Search Github: ")
+                 initial))
               ((symbol-function 'browse-url)
                (lambda (url) (setq opened url))))
       (with-temp-buffer
@@ -62,11 +66,11 @@
               ((symbol-function 'project-current) (lambda (&rest _) 'proj))
               ((symbol-function 'project-root) (lambda (_) "/proj/")))
       (with-temp-buffer
-        (transient-mark-mode 1)
-        (insert "region payload")
-        (push-mark (point-min) t t)
-        (goto-char (+ (point-min) 6))
-        (search-in-project)))
+        (let ((transient-mark-mode t))
+          (insert "region payload")
+          (push-mark (point-min) t t)
+          (goto-char (+ (point-min) 6))
+          (search-in-project))))
     (expect got :to-equal '("/proj/" "region")))
 
   (it "seeds with the symbol at point"
@@ -75,10 +79,12 @@
               ((symbol-function 'project-current) (lambda (&rest _) 'proj))
               ((symbol-function 'project-root) (lambda (_) "/proj/")))
       (with-temp-buffer
-        (insert "needle")
+        (insert (propertize "needle" 'face 'bold))
         (goto-char (point-min))
         (search-in-project)))
-    (expect got :to-equal '("/proj/" "needle")))
+    (expect got :to-equal '("/proj/" "needle"))
+    ;; the seed is minibuffer input; buffer faces would ride along into it
+    (expect (text-properties-at 0 (cadr got)) :to-be nil))
 
   (it "seeds nothing when point is between symbols"
     ;; doom.d rot pin: (symbol-name (symbol-at-point)) seeded literal "nil"
@@ -122,6 +128,34 @@
       (expect (consult-line-collect-urls--candidates)
               :to-equal '("1: https://one.example/x"))))
 
+  (it "takes the first url of every url-bearing line, where it stands"
+    (tc/checking "url lines" (:num-tests 100 :max-size 20)
+        [lines (gen/list
+                (gen/fmap (lambda (parts) (apply #'concat parts))
+                          (gen/list (gen/elements
+                                     '("word" " " "see" "," "." "(" ")" "[[" "]["
+                                       "]]" "\"" "https://a.example/x"
+                                       "http://b.example/p?q=1" "https://c.example/d.")))))]
+      (with-temp-buffer
+        (insert (string-join lines "\n"))
+        (let ((cands (consult-line-collect-urls--candidates)))
+          (expect (length cands)
+                  :to-equal (seq-count (lambda (line) (string-match-p "https?://" line))
+                                       lines))
+          (dolist (cand cands)
+            (pcase-let* ((`(,n ,url) (split-string cand ": "))
+                         (line (nth (1- (string-to-number n)) lines))
+                         (pos (get-text-property 0 'consult--candidate cand))
+                         (parsed (url-generic-parse-url url)))
+              (expect (string-prefix-p url (substring line (string-match "https?://" line)))
+                      :to-be t)
+              (expect (buffer-substring-no-properties pos (+ pos (length url)))
+                      :to-equal url)
+              (expect (get-text-property 0 'multi-category cand) :to-equal (cons 'url url))
+              (expect (member (url-type parsed) '("http" "https")) :to-be-truthy)
+              (expect (url-host parsed) :not :to-equal "")
+              (expect url :not :to-match "[.,;:!?]\\'")))))))
+
   (it "skips lines matching ignore-regexp anywhere on the line"
     (with-temp-buffer
       (insert "keep https://one.example/x\n"
@@ -161,6 +195,7 @@
                         (funcall (plist-get opts :state) 'return pos)
                         pos))))
           (consult-line-collect-urls))
+        (expect (plist-get captured-opts :prompt) :to-equal "URL: ")
         (expect (plist-get captured-opts :category) :to-be 'multi-category)
         (expect (plist-get captured-opts :require-match) :to-be t)
         (expect (plist-member captured-opts :sort) :to-be-truthy)
@@ -168,3 +203,7 @@
         ;; point landed on the second url, not at bol
         (expect (line-number-at-pos) :to-equal 2)
         (expect (looking-at "https://two\\.example/y") :to-be-truthy)))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

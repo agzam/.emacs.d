@@ -19,11 +19,11 @@
     (setq treesitter-context--fold-supported-mode '(fundamental-mode)
           treesitter-context-fold-mode t))
 
-  ;; stub walks defuns as lines: one step back per call, nil at bob
-  (defun fold-tests--beginning-of-defun (_n)
-    (when (> (point) (point-min))
-      (forward-line -1)
-      t))
+  ;; stub walks defuns as lines: N steps back per call, nil when it can't move
+  (defun fold-tests--beginning-of-defun (n)
+    (let ((start (point)))
+      (forward-line (- n))
+      (< (point) start)))
 
   (it "folds every defun on :close-all without calling through"
     (let (folds orig-called)
@@ -39,6 +39,19 @@
            (lambda (&rest _) (setq orig-called t))
            nil :close-all))
         (expect orig-called :to-be nil)
+        (expect folds :to-equal '(1 2 3)))))
+
+  (it "walks every defun from the end wherever point starts"
+    (let (folds)
+      (cl-letf (((symbol-function 'treesit-beginning-of-defun)
+                 #'fold-tests--beginning-of-defun)
+                ((symbol-function 'treesitter-context-fold-hide)
+                 (lambda () (push (line-number-at-pos) folds))))
+        (with-temp-buffer
+          (insert "one\ntwo\nthree\n")
+          (goto-char (point-min))
+          (fold-all-with-treesitter-context-a #'ignore nil :close-all)
+          (expect (point) :to-equal (point-min)))
         (expect folds :to-equal '(1 2 3)))))
 
   (it "shows every defun on :open-all"

@@ -7,6 +7,8 @@
                                   "helper.el")))
 (require 'buttercup)
 (require 'cl-lib)
+(require 'test-check)
+(require 'spec-test)
 
 (load-module-file "scripts/elpaca-remote.el")
 
@@ -72,6 +74,27 @@ Return (UPSTREAM CLONE)."
   (elpaca-remote-tests--commit upstream "three")
   (elpaca-remote-tests--git clone "fetch" "-q" "--prune"))
 
+(defconst elpaca-remote-tests--section-gen
+  (gen/fmap (lambda (v) (format "[%s]\n\t%s = %s\n" (aref v 0) (aref v 1) (aref v 2)))
+            (gen/tuple (gen/elements '("core" "remote \"fork\"" "branch \"master\""))
+                       (gen/elements '("url" "bare" "remote"))
+                       gen/string-alphanumeric))
+  "A git config section that is not origin's, often with a url of its own.")
+
+(defconst elpaca-remote-tests--config-gen
+  (gen/fmap (lambda (v)
+              (let ((url (concat "https://h/" (aref v 2))))
+                (list (concat (apply #'concat (aref v 0))
+                              "[remote \"origin\"]\n\tfetch = +refs/heads/*\n"
+                              (format (aref v 3) url)
+                              (apply #'concat (aref v 1)))
+                      url)))
+            (gen/tuple (gen/list elpaca-remote-tests--section-gen)
+                       (gen/list elpaca-remote-tests--section-gen)
+                       (gen/not-empty gen/string-alphanumeric)
+                       (gen/elements '("\turl = %s\n" "url=%s\n" "  url =  %s \t\n"))))
+  "A git config TEXT whose origin url is URL, as (TEXT URL).")
+
 (describe "elpaca-remote--config-origin-url"
   (it "reads origin's url among other remotes"
     (expect (elpaca-remote--config-origin-url
@@ -82,7 +105,14 @@ Return (UPSTREAM CLONE)."
              "[remote \"origin\"]\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[remote \"fork\"]\n\turl = https://f/x.git\n")
             :to-be nil))
   (it "is nil without an origin"
-    (expect (elpaca-remote--config-origin-url "[core]\n\tbare = false\n") :to-be nil)))
+    (expect (elpaca-remote--config-origin-url "[core]\n\tbare = false\n") :to-be nil))
+  (it "reads origin's url when origin is the last section"
+    (expect (elpaca-remote--config-origin-url "[core]\n[remote \"origin\"]\n\turl = https://o/x.git\n")
+            :to-equal "https://o/x.git"))
+  (it "reads back origin's url from any config around it"
+    (tc/checking "origin url round trip" (:num-tests 100 :max-size 10)
+        [[text url] elpaca-remote-tests--config-gen]
+      (expect (elpaca-remote--config-origin-url text) :to-equal url))))
 
 (describe "elpaca-remote-origin-url"
   (it "reads a real clone's origin without spawning git"
@@ -99,6 +129,48 @@ Return (UPSTREAM CLONE)."
           (expect (elpaca-remote-origin-url root) :to-be nil)
         (delete-directory root t)))))
 
+(s/def :elpaca-recipe/package (s/and stringp (lambda (s) (< 0 (length s)))))
+(s/def :elpaca-recipe/host '(github gitlab codeberg sourcehut))
+(s/def :elpaca-recipe/repo stringp)
+(s/def :elpaca-recipe/type '(git file))
+(s/def :elpaca-recipe/branch stringp)
+(s/def :elpaca-recipe/tag stringp)
+(s/def :elpaca-recipe/ref stringp)
+(s/def :elpaca-recipe/pin '(t))
+(s/def :elpaca-recipe/remotes (s/coll-of stringp :kind listp :min-count 1))
+(s/def :elpaca/recipe
+  (s/keys :req-un [:elpaca-recipe/package]
+          :opt-un [:elpaca-recipe/host :elpaca-recipe/repo :elpaca-recipe/type
+                   :elpaca-recipe/branch :elpaca-recipe/tag :elpaca-recipe/ref
+                   :elpaca-recipe/pin :elpaca-recipe/remotes]))
+
+(describe "elpaca-remote--pinned-p"
+  (it "is non-nil exactly when the recipe names a branch, tag, ref, pin or remotes"
+    (tc/checking "pin keys" (:num-tests 100 :max-size 10) [recipe (s/gen :elpaca/recipe)]
+      (let ((keys (cl-loop for (k v) on recipe by #'cddr when v collect k)))
+        (expect (and (elpaca-remote--pinned-p recipe) t)
+                :to-equal (and (cl-intersection keys '(:branch :tag :ref :pin :remotes)) t)))))
+  (it "conforms the recipes the suite uses"
+    (expect '(:package "pkg" :host github :repo "mirror/pkg") :to-conform-to :elpaca/recipe)
+    (expect '(:package "pkg" :remotes ("fork")) :to-conform-to :elpaca/recipe)))
+
+(describe "elpaca-remote--recipe-url"
+  (it "is nil without elpaca's git backend"
+    (expect (fboundp 'elpaca-git--repo-uri) :to-be nil)
+    (expect (elpaca-remote--recipe-url 'e) :to-be nil))
+  (it "asks elpaca only for plain git recipes"
+    (tc/checking "recipe url" (:num-tests 100 :max-size 10) [recipe (s/gen :elpaca/recipe)]
+      (cl-letf (((symbol-function 'elpaca<-recipe) (lambda (e) (and (eq e 'e) recipe)))
+                ((symbol-function 'elpaca-git--repo-uri) (lambda (_r) "https://h/x.git")))
+        (expect (elpaca-remote--recipe-url 'e)
+                :to-equal (and (not (eq (plist-get recipe :type) 'file))
+                               (not (plist-get recipe :remotes))
+                               "https://h/x.git")))))
+  (it "is nil when elpaca cannot resolve the recipe"
+    (cl-letf (((symbol-function 'elpaca<-recipe) (lambda (_e) '(:package "pkg")))
+              ((symbol-function 'elpaca-git--repo-uri) (lambda (_r) (error "No repo"))))
+      (expect (elpaca-remote--recipe-url 'e) :to-be nil))))
+
 (describe "elpaca-remote-sync-origins"
   (let (root clone)
     (before-each
@@ -110,7 +182,7 @@ Return (UPSTREAM CLONE)."
       (let ((elpaca-sources-directory (expand-file-name "sources/" root))
             out)
         (elpaca-remote-tests--with-queue '((pkg . e))
-          (cl-letf (((symbol-function 'elpaca<-source-dir) (lambda (_e) clone))
+          (cl-letf (((symbol-function 'elpaca<-source-dir) (lambda (e) (and (eq e 'e) clone)))
                     ((symbol-function 'elpaca<-recipe)
                      (lambda (_e) '(:package "pkg" :host github :repo "mirror/pkg")))
                     ((symbol-function 'elpaca-git--repo-uri)
@@ -144,6 +216,24 @@ Return (UPSTREAM CLONE)."
                                    '(:package "local"))))
                     ((symbol-function 'elpaca-git--repo-uri) (lambda (_recipe) "https://elsewhere/x.git")))
             (expect (elpaca-remote-sync-origins) :to-be nil)))))
+
+    (it "reports an origin git refuses to re-point and returns no id"
+      (let ((elpaca-sources-directory (expand-file-name "sources/" root))
+            (before (elpaca-remote-tests--git clone "remote" "get-url" "origin"))
+            out)
+        ;; a held config lock makes `git remote set-url' fail
+        (write-region "" nil (expand-file-name ".git/config.lock" clone) nil 'silent)
+        (elpaca-remote-tests--with-queue '((pkg . e))
+          (cl-letf (((symbol-function 'elpaca<-source-dir) (lambda (_e) clone))
+                    ((symbol-function 'elpaca<-recipe) (lambda (_e) '(:package "pkg")))
+                    ((symbol-function 'elpaca-git--repo-uri) (lambda (_recipe) "https://elsewhere/x.git")))
+            (expect (elpaca-remote-sync-origins
+                     nil (lambda (fmt &rest args) (push (apply #'format fmt args) out)))
+                    :to-be nil)))
+        (expect (length out) :to-equal 1)
+        (expect (car out) :to-match
+                (concat "^remote: pkg origin " (regexp-quote before)
+                        " -> https://elsewhere/x.git failed: .*lock"))))
 
     (it "honors the package filter"
       (let ((elpaca-sources-directory (expand-file-name "sources/" root)))
@@ -280,7 +370,7 @@ Return (UPSTREAM CLONE)."
         (elpaca-remote-tests--rename-upstream upstream clone)
         (elpaca-remote-tests--with-queue '((pkg . e))
           (cl-letf (((symbol-function 'elpaca<-status) (lambda (_e) 'failed))
-                    ((symbol-function 'elpaca<-source-dir) (lambda (_e) clone))
+                    ((symbol-function 'elpaca<-source-dir) (lambda (e) (and (eq e 'e) clone)))
                     ((symbol-function 'elpaca-merge) (lambda (id &rest _) (push id merged)))
                     ((symbol-function 'elpaca-process-queues) (lambda (&rest _) (setq processed t))))
             (expect (elpaca-remote-retarget-renamed
@@ -347,6 +437,21 @@ Return (UPSTREAM CLONE)."
         (expect merged :to-be nil)
         (expect processed :to-be nil)
         (expect (car out) :to-match "^retarget (renamed): pkg failed: .*main.* already exists")))
+
+    (it "reports a remote that names no default branch"
+      (let ((elpaca-sources-directory (expand-file-name "sources/" root))
+            merged out)
+        (elpaca-remote-tests--rename-upstream upstream clone)
+        (elpaca-remote-tests--with-queue '((pkg . e))
+          (cl-letf (((symbol-function 'elpaca<-status) (lambda (_e) 'failed))
+                    ((symbol-function 'elpaca<-source-dir) (lambda (_e) clone))
+                    ((symbol-function 'elpaca-remote--default-branch) (lambda (&rest _) nil))
+                    ((symbol-function 'elpaca-merge) (lambda (id &rest _) (push id merged))))
+            (expect (elpaca-remote-retarget-renamed
+                     (lambda (fmt &rest args) (push (apply #'format fmt args) out)))
+                    :to-be nil)))
+        (expect merged :to-be nil)
+        (expect out :to-equal '("retarget (renamed): pkg failed: no default branch on origin"))))
 
     (it "leaves pinned recipes, unfailed packages and build-in-place sources alone"
       (elpaca-remote-tests--rename-upstream upstream clone)
@@ -423,7 +528,7 @@ Return (UPSTREAM CLONE)."
         (elpaca-remote-tests--with-queue '((pkg . e))
           (cl-letf (((symbol-function 'elpaca<-status) (lambda (_e) 'failed))
                     ((symbol-function 'elpaca<-current-step) (lambda (_e) 'elpaca-git--merge))
-                    ((symbol-function 'elpaca<-source-dir) (lambda (_e) clone))
+                    ((symbol-function 'elpaca<-source-dir) (lambda (e) (and (eq e 'e) clone)))
                     ((symbol-function 'elpaca-merge) (lambda (id &rest _) (push id merged)))
                     ((symbol-function 'elpaca-process-queues) (lambda (&rest _) (setq processed t))))
             (expect (elpaca-remote-reset-diverged
@@ -434,6 +539,27 @@ Return (UPSTREAM CLONE)."
         (expect processed :to-be t)
         (expect (car out)
                 :to-match "^reset (diverged): pkg master [0-9a-f]+ -> origin/master [0-9a-f]+, 1 dropped commit(s) stay in the reflog$")))
+
+    (it "reports a reset git refuses and re-merges nothing"
+      (let ((elpaca-sources-directory (expand-file-name "sources/" root))
+            (old (elpaca-remote-tests--git clone "rev-parse" "--short" "HEAD"))
+            merged out)
+        (elpaca-remote-tests--rewrite-upstream upstream)
+        (elpaca-remote-tests--git clone "fetch" "-q")
+        ;; a held index lock makes `git reset --hard' fail
+        (write-region "" nil (expand-file-name ".git/index.lock" clone) nil 'silent)
+        (elpaca-remote-tests--with-queue '((pkg . e))
+          (cl-letf (((symbol-function 'elpaca<-status) (lambda (_e) 'failed))
+                    ((symbol-function 'elpaca<-current-step) (lambda (_e) 'elpaca-git--merge))
+                    ((symbol-function 'elpaca<-source-dir) (lambda (_e) clone))
+                    ((symbol-function 'elpaca-merge) (lambda (id &rest _) (push id merged))))
+            (expect (elpaca-remote-reset-diverged
+                     (lambda (fmt &rest args) (push (apply #'format fmt args) out)))
+                    :to-be nil)))
+        (expect (elpaca-remote-tests--git clone "rev-parse" "--short" "HEAD") :to-equal old)
+        (expect merged :to-be nil)
+        (expect (length out) :to-equal 1)
+        (expect (car out) :to-match "^reset (diverged): pkg failed: .*index\\.lock")))
 
     (it "leaves a package that failed in another step alone"
       (let ((elpaca-sources-directory (expand-file-name "sources/" root))
@@ -460,4 +586,6 @@ Return (UPSTREAM CLONE)."
             (expect (elpaca-remote-reset-diverged) :to-be nil)))
         (expect (elpaca-remote-tests--git clone "rev-parse" "--short" "HEAD") :to-equal old)))))
 
-;;; tests/scripts/elpaca-remote-tests.el ends here
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

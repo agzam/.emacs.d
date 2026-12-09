@@ -6,6 +6,7 @@
           (locate-dominating-file (or load-file-name buffer-file-name)
                                   "helper.el")))
 (require 'buttercup)
+(require 'desktop)
 
 ;; tab-bar and transient are built-in; the module file requires them for
 ;; real.  window-undo/window-redo (general module) are tab-bar-transient
@@ -22,6 +23,28 @@ rename-dups' in-place setf relies on the cons being there."
 
 (defun tab-bar-tests--names (tabs)
   (mapcar (lambda (tab) (alist-get 'name tab)) tabs))
+
+(defun tab-bar-tests--name (&rest opts)
+  "Answer of `tab-bar-name-fn' for a buffer OPTS describe, then project calls.
+A project is its root directory; :rev-parse maps git options to answers."
+  (let ((calls nil))
+    (with-fake-feature 'magit
+      (with-temp-buffer
+        (setq major-mode (or (plist-get opts :mode) 'fundamental-mode))
+        (cl-letf (((symbol-function 'buffer-file-name)
+                   (lambda (&optional _) (plist-get opts :file)))
+                  ((symbol-function 'buffer-name)
+                   (lambda (&optional _) (or (plist-get opts :name) "*fixture*")))
+                  ((symbol-function 'magit-get-current-branch)
+                   (lambda () (plist-get opts :branch)))
+                  ((symbol-function 'magit-rev-parse)
+                   (lambda (opt) (cdr (assoc opt (plist-get opts :rev-parse)))))
+                  ((symbol-function 'project-current)
+                   (lambda (&rest args)
+                     (push args calls)
+                     (plist-get opts (if (cadr args) :file-project :project))))
+                  ((symbol-function 'project-root) #'identity))
+          (cons (tab-bar-name-fn) (reverse calls)))))))
 
 (defun tab-bar-tests--layout-symbols (prefix)
   "Symbol suffix commands of PREFIX's layout.
@@ -89,10 +112,43 @@ interns for lambda suffixes."
       (cl-letf (((symbol-function 'tab-bar-close-tab)
                  (lambda (&rest _) (setq closed t)))
                 ((symbol-function 'run-with-timer)
-                 (lambda (secs _repeat fn) (setq timer (list secs fn)))))
+                 (lambda (secs repeat fn) (setq timer (list secs repeat fn)))))
         (tab-bar-kill-tab)
         (expect closed :to-be t)
-        (expect timer :to-equal (list 0.3 #'tab-bar-rename-dups))))))
+        (expect timer :to-equal (list 0.3 nil #'tab-bar-rename-dups))))))
+
+(describe "tab-bar-add-new-tab"
+  (it "opens the tab rightmost on scratch, then offers the templates"
+    (let (calls)
+      (cl-letf (((symbol-function 'tab-bar-new-tab)
+                 (lambda (&rest _) (push (list 'new-tab tab-bar-new-tab-to) calls)))
+                ((symbol-function 'switch-to-scratch-buffer)
+                 (lambda (&rest _) (push 'scratch calls)))
+                ((symbol-function 'tab-bar-new-tab-transient)
+                 (lambda (&rest _) (push 'transient calls))))
+        (tab-bar-add-new-tab)
+        (expect (nreverse calls)
+                :to-equal '((new-tab rightmost) scratch transient))))))
+
+(describe "desktop commands"
+  (it "quicksave writes the desktop into the first desktop-path dir"
+    (let ((desktop-path '("/state/" "/other/"))
+          saved)
+      (cl-letf (((symbol-function 'desktop-save)
+                 (lambda (dir &rest _) (setq saved dir))))
+        (quicksave-session)
+        (expect saved :to-equal "/state/"))))
+
+  (it "restore loads magit, turns tab-bar-mode on, reads the state dir"
+    (with-fake-feature 'magit
+      (let (calls)
+        (cl-letf (((symbol-function 'tab-bar-mode)
+                   (lambda (&rest args) (push (cons 'tab-bar-mode args) calls)))
+                  ((symbol-function 'desktop-read)
+                   (lambda (&rest args) (push (cons 'desktop-read args) calls))))
+          (restore-desktop-and-tabs)
+          (expect (nreverse calls)
+                  :to-equal `((tab-bar-mode 1) (desktop-read ,doom-state-dir))))))))
 
 (describe "tab-bar-duplicate / tab-bar-rename"
   (it "duplicate wraps the built-in then dedups"
@@ -141,7 +197,28 @@ interns for lambda suffixes."
                 ((symbol-function 'goto-char) #'ignore))
         (tab-bar-move-buffer-to-tab)
         (expect deleted :to-be t)
-        (expect buried :to-be nil)))))
+        (expect buried :to-be nil))))
+
+  (it "picks the tab, splits there, shows the buffer at its old point"
+    (with-temp-buffer
+      (insert "some text")
+      (goto-char 3)
+      (let ((buf (current-buffer))
+            calls)
+        (cl-letf (((symbol-function 'window-list) (lambda (&rest _) '(w1)))
+                  ((symbol-function 'bury-buffer) #'ignore)
+                  ((symbol-function 'call-interactively)
+                   (lambda (fn &rest _) (push (list 'pick fn) calls)))
+                  ((symbol-function 'split-window-sensibly)
+                   (lambda (&rest _) (push 'split calls)))
+                  ((symbol-function 'switch-to-buffer)
+                   (lambda (b &rest _) (push (list 'show b) calls)))
+                  ((symbol-function 'goto-char)
+                   (lambda (pos) (push (list 'goto pos) calls))))
+          (tab-bar-move-buffer-to-tab)
+          (expect (nreverse calls)
+                  :to-equal `((pick tab-bar-select-tab-by-name) split
+                              (show ,buf) (goto 3))))))))
 
 (describe "tab-bar-kill-project-buffers"
   (it "kills project buffers, then the tab"
@@ -159,17 +236,28 @@ interns for lambda suffixes."
   (it "switches to the owning tab by name"
     (with-fake-feature 'consult
       (let ((buf (generate-new-buffer " *fixture*"))
-            switched)
+            asked switched)
         (unwind-protect
             (cl-letf (((symbol-function 'consult-buffer)
                        (lambda () (funcall (symbol-function 'consult--buffer-action) buf)))
                       ((symbol-function 'tab-bar-get-buffer-tab)
-                       (lambda (_) '(tab (name . "T2"))))
+                       (lambda (b) (setq asked b) '(tab (name . "T2"))))
                       ((symbol-function 'tab-bar-switch-to-tab)
                        (lambda (name) (setq switched name))))
               (tab-bar-find-buffer-in-tabs)
+              (expect asked :to-be buf)
               (expect switched :to-equal "T2"))
           (kill-buffer buf)))))
+
+  ;; a recent file or a bookmark opens through another consult action
+  (it "asks about no buffer when consult picked none"
+    (with-fake-feature 'consult
+      (let ((asked 'untouched))
+        (cl-letf (((symbol-function 'consult-buffer) #'ignore)
+                  ((symbol-function 'tab-bar-get-buffer-tab)
+                   (lambda (b) (setq asked b) nil)))
+          (tab-bar-find-buffer-in-tabs)
+          (expect asked :to-be nil)))))
 
   (it "selects the buffer's window when the current tab owns it"
     (with-fake-feature 'consult
@@ -258,7 +346,47 @@ interns for lambda suffixes."
                    (lambda (&optional _) " *Minibuf-1*"))
                   ((symbol-function 'magit-get-current-branch) #'ignore)
                   ((symbol-function 'project-current) #'ignore))
-          (expect (tab-bar-name-fn) :to-equal ""))))))
+          (expect (tab-bar-name-fn) :to-equal "")))))
+
+  (cl-flet ((branch (name label) (concat name (string #xE0020) " ▸ " label)))
+    (it "names a file in a repo subdirectory after the repo"
+      ;; below the repo root, git answers an absolute path ending in .git
+      (expect (tab-bar-tests--name
+               :file "/repo/src/file.el" :branch "main"
+               :rev-parse '(("--git-dir" . "/repo/.git")
+                            ("--git-common-dir" . "/repo/.git"))
+               :project "/repo/" :file-project "/repo/")
+              :to-equal (list (branch "repo" "main") '(nil) '(nil "/repo/src/"))))
+
+    (it "tells a linked worktree by its git dir outside the common one"
+      (expect (car (tab-bar-tests--name
+                    :file "/wt/co/src/file.el" :branch "feature"
+                    :rev-parse '(("--git-dir" . "/repo/.git/worktrees/co")
+                                 ("--git-common-dir" . "/repo/.git"))
+                    :project "/wt/co/" :file-project "/wt/co/"))
+              :to-equal (branch "wt" "feature")))
+
+    (it "names a dired buffer in a repo after the repo"
+      (expect (car (tab-bar-tests--name
+                    :mode 'dired-mode :branch "main"
+                    :rev-parse '(("--git-dir" . ".") ("--git-common-dir" . "."))
+                    :project "/repo/"))
+              :to-equal (branch "repo" "main")))
+
+    (it "names a file in a project without git after the project"
+      (expect (car (tab-bar-tests--name :file "/proj/src/a.el"
+                                        :project "/proj/" :file-project "/proj/"))
+              :to-equal "proj"))
+
+    (it "names a buffer without a file after itself, inside a project too"
+      (expect (car (tab-bar-tests--name :name "*Messages*" :project "/repo/"))
+              :to-equal "*Messages*"))
+
+    (it "names the tab when git answers nothing about its dirs"
+      (expect (car (tab-bar-tests--name
+                    :file "/repo/src/file.el" :branch "main"
+                    :project "/repo/" :file-project "/repo/"))
+              :to-match " ▸ main\\'"))))
 
 (describe "tab-bar-hints-off-h"
   (it "turns hints off and unhooks itself"

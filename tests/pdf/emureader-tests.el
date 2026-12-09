@@ -26,14 +26,17 @@
 
 (defun emureader-tests--toggle-from (mode)
   "Run `toggle-emureader' in a buffer in MODE; return what `find-file' saw."
-  (let (seen)
+  (let (seen killed)
     (with-temp-buffer
       (setq major-mode mode
             buffer-file-name "/tmp/book.pdf")
-      (cl-letf (((symbol-function 'kill-buffer) #'ignore)
+      (cl-letf (((symbol-function 'kill-buffer)
+                 (lambda (&rest args) (setq killed (cons (current-buffer) args))))
                 ((symbol-function 'find-file)
                  (lambda (file)
                    (setq seen (list :file file
+                                    :killed (and (eq (car killed) (current-buffer))
+                                                 (null (cdr killed)))
                                     :remap major-mode-remap-alist
                                     :magic magic-mode-alist
                                     :auto auto-mode-alist)))))
@@ -47,12 +50,14 @@
   (it "forces emureader on a document in another viewer"
     (let ((seen (emureader-tests--toggle-from 'pdf-view-mode)))
       (expect (plist-get seen :file) :to-equal "/tmp/book.pdf")
+      (expect (plist-get seen :killed) :to-be t)
       (expect (plist-get seen :magic) :to-be nil)
       (expect (plist-get seen :auto) :to-equal '(("" . emureader-mode)))))
 
   (it "reopens out of emureader without the remap"
     (let ((seen (emureader-tests--toggle-from 'emureader-mode)))
       (expect (plist-get seen :file) :to-equal "/tmp/book.pdf")
+      (expect (plist-get seen :killed) :to-be t)
       (expect (plist-get seen :remap) :to-be nil)
       (expect (plist-get seen :magic) :to-equal '(("%PDF" . pdf-view-mode)))))
 
@@ -70,13 +75,22 @@
               ((symbol-function 'emureader--get-current-doc-image-size)
                (lambda (&rest _) (cons width-after-height-fit 1000)))
               ((symbol-function 'window-body-width)
-               (lambda (&rest _) window-width)))
+               (lambda (&optional window pixelwise)
+                 (cl-assert (null window))
+                 ;; a 10-pixel column: without PIXELWISE the window looks tiny
+                 (if pixelwise window-width (/ window-width 10)))))
       (fit-emureader-page))
     (nreverse fits)))
 
 (describe "fit-emureader-page"
   (it "keeps the height fit when the page is narrower than the window"
     (expect (emureader-tests--fit 1200 800) :to-equal '(height)))
+
+  (it "keeps the height fit when the page fills the window exactly"
+    (expect (emureader-tests--fit 800 800) :to-equal '(height)))
+
+  (it "compares the window with the page's width, not its height"
+    (expect (emureader-tests--fit 900 800) :to-equal '(height)))
 
   (it "falls back to the width fit when the height fit overflows the window"
     (expect (emureader-tests--fit 600 800) :to-equal '(height width))))
@@ -98,8 +112,9 @@ mutool exits with STATUS; return the text and mutool's arguments."
           (cl-letf (((symbol-function 'emureader-current-doc-pagenumber)
                      (lambda (&rest _) 7))
                     ((symbol-function 'call-process)
-                     (lambda (_program _infile _destination _display &rest process-args)
-                       (setq args process-args)
+                     (lambda (program infile destination display &rest process-args)
+                       (setq args (append (list program infile destination display)
+                                          process-args))
                        (insert output)
                        status)))
             (list :text (current-emureader-page-text) :args args))
@@ -113,7 +128,8 @@ mutool exits with STATUS; return the text and mutool's arguments."
                         "Eran cinco.\n\n\f\n")
                 0)))
       (expect (plist-get got :args)
-              :to-equal '("draw" "-q" "-F" "txt" "-O" "dehyphenate"
+              :to-equal '("mutool" nil (t nil) nil
+                          "draw" "-q" "-F" "txt" "-O" "dehyphenate"
                           "-o" "-" "/tmp/book.epub" "7"))
       (expect (plist-get got :text)
               :to-equal "I\n\nLlegaron al canal por la brecha que sube.\n\nEran cinco.")))
@@ -157,10 +173,21 @@ mutool exits with STATUS; return the text and mutool's arguments."
 
 (describe "installed-mupdf-version"
   (it "reads the version mutool -v reports"
+    (let (args)
+      (cl-letf (((symbol-function 'executable-find)
+                 (lambda (name) (and (equal name "mutool") "/usr/bin/mutool")))
+                ((symbol-function 'call-process)
+                 (lambda (&rest call) (setq args call) (insert "mutool version 1.28.7\n") 0)))
+        (expect (installed-mupdf-version) :to-equal "1.28.7"))
+      (expect args :to-equal '("/usr/bin/mutool" nil (t t) nil "-v"))))
+
+  (it "answers nil when mutool names no version, or is missing"
     (cl-letf (((symbol-function 'executable-find) (lambda (&rest _) "/usr/bin/mutool"))
               ((symbol-function 'call-process)
-               (lambda (&rest _) (insert "mutool version 1.28.7\n") 0)))
-      (expect (installed-mupdf-version) :to-equal "1.28.7"))))
+               (lambda (&rest _) (insert "usage: mutool <command>\n") 1)))
+      (expect (installed-mupdf-version) :to-be nil))
+    (cl-letf (((symbol-function 'executable-find) #'ignore))
+      (expect (installed-mupdf-version) :to-be nil))))
 
 (defun emureader-tests--drop-module (built-for installed)
   "Run `drop-stale-emureader-module-a' on a module built for MuPDF BUILT-FOR.
@@ -180,8 +207,15 @@ mutool reports INSTALLED; return which of the module and its object remain."
       (delete-directory dir t))))
 
 (describe "drop-stale-emureader-module-a"
-  (it "deletes a module built for another MuPDF, with its objects"
+  (it "deletes a module built for another MuPDF, with its objects, and says so"
+    (spy-on 'message)
     (expect (emureader-tests--drop-module "1.28.6" "1.28.7")
+            :to-equal '(:module nil :object nil))
+    (expect 'message :to-have-been-called-with
+            "emureader: the module was built for another MuPDF than %s" "1.28.7"))
+
+  (it "tells a version from a longer one that starts with it"
+    (expect (emureader-tests--drop-module "1.28.70" "1.28.7")
             :to-equal '(:module nil :object nil)))
 
   (it "keeps a module built for the installed MuPDF"

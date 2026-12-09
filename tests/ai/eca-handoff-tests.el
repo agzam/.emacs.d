@@ -6,6 +6,7 @@
           (locate-dominating-file (or load-file-name buffer-file-name)
                                   "helper.el")))
 (require 'buttercup)
+(require 'test-check)
 
 (load-module-file "modules/ai/autoload/eca-handoff.el")
 
@@ -106,7 +107,49 @@ this barf, so the barf is what the reader hits."
   (it "takes no successor name as no name to show"
     (with-temp-buffer
       (eca-chat-handoff-lock "")
-      (expect eca-chat-handoff-successor :to-be nil))))
+      (expect eca-chat-handoff-successor :to-be nil)))
+
+  (it "says whether it locked or armed, and for which successor"
+    (with-temp-buffer
+      (expect (eca-chat-handoff-lock "next") :to-equal '(:locked t :successor "next")))
+    (with-temp-buffer
+      (setq-local eca-chat--chat-loading t)
+      (expect (eca-chat-handoff-lock "next") :to-equal '(:armed t :successor "next"))))
+
+  ;; the state is (LOCKED ARMED): read-only, and waiting for the turn to end
+  (it "keeps the chat read-only exactly while locked, whatever the order of events"
+    (tc/checking "lock model" (:num-tests 100 :max-size 15)
+        [ops (gen/list (gen/elements '(lock-idle lock-busy reclaim finish)))]
+      (with-temp-buffer
+        (seq-reduce
+         (lambda (state op)
+           (pcase-let* ((`(,locked ,armed) state)
+                        (next (pcase op
+                                ('lock-idle (setq-local eca-chat--chat-loading nil)
+                                            (eca-chat-handoff-lock "next")
+                                            (list t armed))
+                                ('lock-busy (setq-local eca-chat--chat-loading t)
+                                            (eca-chat-handoff-lock "next")
+                                            (list locked t))
+                                ('reclaim (eca-chat-handoff-reclaim)
+                                          (list nil nil))
+                                ('finish (run-hooks 'eca-chat-finished-hook)
+                                         (list (or locked armed) nil)))))
+             (expect (list buffer-read-only
+                           (and (memq #'eca-chat-handoff--lock-h eca-chat-finished-hook) t))
+                     :to-equal next)
+             next))
+         ops '(nil nil))))))
+
+(describe "eca-chat-handoff--refresh"
+  (it "redraws the transient area with read-only lifted as the lock goes on and off"
+    (with-temp-buffer
+      (let ((seen nil))
+        (cl-letf (((symbol-function 'eca-chat--refresh-transient-area)
+                   (lambda () (push (list inhibit-read-only buffer-read-only) seen))))
+          (eca-chat-handoff-lock-mode 1)
+          (eca-chat-handoff-lock-mode -1))
+        (expect (reverse seen) :to-equal '((t t) (t nil)))))))
 
 (describe "eca-chat-handoff-reclaim"
   (it "gives back a chat the lock already closed"
@@ -125,3 +168,7 @@ this barf, so the barf is what the reader hits."
       (eca-chat-handoff-reclaim)
       (run-hooks 'eca-chat-finished-hook)
       (expect eca-chat-handoff-lock-mode :to-be nil))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

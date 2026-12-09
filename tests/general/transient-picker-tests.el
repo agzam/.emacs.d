@@ -22,6 +22,7 @@
     ("s" "Stay put" transient-picker-tests-record :transient t)]
    ["Leave"
     ("l" "Leave menu" transient-picker-tests-record)
+    (:info "An aside")
     ("i" "Inapt one" transient-picker-tests-record :inapt-if always)
     ("h" "Hidden one" transient-picker-tests-record :if ignore)]]
   [("a" "Anonymous" (lambda () (interactive)))])
@@ -55,6 +56,23 @@
          (expect keys :to-contain "C-g")
          (expect keys :not :to-contain "i")
          (expect keys :not :to-contain "h")))))
+
+  (it "skips the menu's information lines"
+    (transient-picker-tests-in-menu
+     (lambda ()
+       (expect (seq-find (lambda (candidate) (string-search "An aside" (car candidate)))
+                         (transient-suffix-candidates))
+               :to-be nil))))
+
+  (it "draws plain text, not the menu's navigation buttons"
+    (transient-picker-tests-in-menu
+     (lambda ()
+       (let ((transient-enable-menu-navigation 'verbose))
+         (expect (seq-filter (lambda (candidate)
+                               (text-property-not-all 0 (length (car candidate))
+                                                      'button nil (car candidate)))
+                             (transient-suffix-candidates))
+                 :to-be nil)))))
 
   (it "draws an infix with its argument"
     (transient-picker-tests-in-menu
@@ -136,6 +154,18 @@
          (expect (car (car unread-command-events)) :to-be 'transient-picked-suffix)
          (expect (cadr (car unread-command-events)) :to-be (cdr picked))
          (expect prefix-arg :to-equal '(4))))))
+
+  (it "prompts with the menu's name and requires a match"
+    (transient-picker-tests-in-menu
+     (lambda ()
+       (let ((unread-command-events nil)
+             (seen nil))
+         (cl-letf (((symbol-function 'completing-read)
+                    (lambda (prompt _table predicate require-match &rest _)
+                      (setq seen (list prompt predicate require-match))
+                      "")))
+           (transient-pick-suffix))
+         (expect seen :to-equal '("transient-picker-tests-menu: " nil t))))))
 
   (it "hands nothing back when the read comes back empty"
     (transient-picker-tests-in-menu

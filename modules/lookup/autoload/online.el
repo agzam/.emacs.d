@@ -26,7 +26,7 @@ When called for the first time, or with a non-nil prefix argument, prompt for
 the search engine to use."
   (lookup-online
    identifier
-   (lookup--online-provider (not current-prefix-arg))))
+   (lookup--online-provider current-prefix-arg)))
 
 ;;;###autoload
 (defun lookup-online (query provider)
@@ -51,7 +51,7 @@ QUERY must be a string, and PROVIDER must be a key of
         (cond ((stringp backend)
                (funcall lookup-open-url-fn
                         (format backend
-                                (url-encode-url
+                                (url-hexify-string
                                  (or query
                                      (read-string (format "Search for (on %s): " provider)
                                                   (thing-at-point 'symbol t)))))))

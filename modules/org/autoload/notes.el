@@ -1,5 +1,8 @@
 ;;; modules/org/autoload/notes.el -*- lexical-binding: t; -*-
 
+;; consult may load after this file; its preview key must bind dynamically
+(defvar consult-preview-key)
+
 (defvar vulpea-backlinks--target-id nil
   "Target note ID from the most recent `vulpea-backlinks' session.
 Used by embark actions to show sparse trees in collect buffers.")
@@ -292,7 +295,7 @@ Returns the number of fixes applied."
 
       ;; 3. Remove blank lines at file start before property drawer
       (goto-char (point-min))
-      (when (looking-at "\n+\\(:PROPERTIES:[[:blank:]]*$\\)")
+      (when (looking-at "\n+\\([[:blank:]]*:PROPERTIES:[[:blank:]]*$\\)")
         (replace-match "\\1")
         (cl-incf fixed))
 
@@ -396,7 +399,7 @@ directory exists and listed files in ORG_ATTACH_FILES are present."
                        (line (line-number-at-pos (org-element-property :begin hl)))
                        (file-list
                         (or (org-element-property :ORG_ATTACH_FILES hl)
-                            (let ((names (org-element-map hl 'link
+                            (let ((names (org-element-map (org-element-contents hl) 'link
                                            (lambda (l)
                                              (when (string= "attachment"
                                                             (org-element-property :type l))
@@ -455,7 +458,7 @@ and the ORG_ATTACH_FILES property."
       (let ((parent (file-name-directory (directory-file-name attach-dir))))
         (when (and (file-directory-p parent)
                    (null (directory-files parent nil "\\`[^.]" t)))
-          (delete-directory parent))))
+          (delete-directory parent t))))
     (org-toggle-tag org-attach-auto-tag 'off)
     (org-entry-delete nil "ORG_ATTACH_FILES")
     (message "Attachment removed%s"

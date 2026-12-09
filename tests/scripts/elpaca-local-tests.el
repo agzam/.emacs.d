@@ -7,6 +7,7 @@
                                   "helper.el")))
 (require 'buttercup)
 (require 'cl-lib)
+(require 'test-check)
 
 (load-module-file "scripts/elpaca-local.el")
 
@@ -23,6 +24,8 @@
 (unless (fboundp 'elpaca-update-all) (defun elpaca-update-all (&optional _interactive) nil))
 (unless (fboundp 'elpaca-pinned-p) (defun elpaca-pinned-p (_e) nil))
 (unless (fboundp 'elpaca-fetch) (defun elpaca-fetch (_id &optional _interactive) nil))
+(unless (fboundp 'elpaca<-build-dir) (defun elpaca<-build-dir (_e) nil))
+(unless (fboundp 'elpaca--files) (defun elpaca--files (_e &optional _files _nocons) nil))
 ;; `elpaca--queued' gets no such stub: the report suite asserts elpaca is
 ;; absent from this sandbox, so it may only exist inside a spec that needs it.
 (defmacro elpaca-local-tests--with-queue (queue &rest body)
@@ -121,6 +124,19 @@
         (expect (file-exists-p tgt) :to-be nil)
         (expect (elpaca-local--dirty-p (list (cons s tgt)) build) :to-be-truthy)))
 
+    (it "is non-nil when one source of several is newer than the build"
+      (let ((old (expand-file-name "a.el" src))
+            (new (expand-file-name "b.el" src)))
+        (elpaca-local-tests--touch old 1000)
+        (elpaca-local-tests--touch new 3000)
+        (elpaca-local-tests--touch (expand-file-name "a.el" build) 2000)
+        (elpaca-local-tests--touch (expand-file-name "b.el" build) 2000)
+        (expect (elpaca-local--dirty-p
+                 (list (cons old (expand-file-name "a.el" build))
+                       (cons new (expand-file-name "b.el" build)))
+                 build)
+                :to-be-truthy)))
+
     (it "treats a build missing its autoloads as dirty"
       (let ((s (expand-file-name "a.el" src))
             (tgt (expand-file-name "a.el" build))
@@ -150,6 +166,16 @@
       (unwind-protect
           (progn (elpaca-local-tests--git-repo dir "test-branch")
                  (expect (elpaca-local--branch dir) :to-equal "test-branch"))
+        (delete-directory dir t))))
+
+  (it "names a detached HEAD by its short sha"
+    (let ((dir (make-temp-file "branch-test" t)))
+      (unwind-protect
+          (let ((default-directory (file-name-as-directory dir)))
+            (elpaca-local-tests--git-repo dir "test-branch")
+            (call-process "git" nil nil nil "checkout" "-q" "--detach")
+            (expect (elpaca-local--branch dir)
+                    :to-equal (car (process-lines "git" "rev-parse" "--short" "HEAD"))))
         (delete-directory dir t))))
 
   (it "is nil where there is no git worktree"
@@ -190,15 +216,53 @@
                 "gptel-tools - /x/modules/ai/gptel-tools"))))
 
   (it "has nothing to say about an empty set"
-    (expect (elpaca-local--skip-lines nil) :to-be nil)))
+    (expect (elpaca-local--skip-lines nil) :to-be nil))
+
+  (it "pads nothing when every name is empty"
+    (cl-letf (((symbol-function 'elpaca-local--branch) (lambda (_d) nil)))
+      (expect (elpaca-local--skip-lines (list (cons (intern "") "/x/a/")))
+              :to-equal '(" - /x/a"))))
+
+  (it "aligns the dash after the widest name and the branch after the widest branch path"
+    (tc/checking "skip-line columns" (:num-tests 100 :max-size 10)
+        [cells (gen/list (gen/tuple gen/string-alphanumeric gen/string-alphanumeric
+                                    (gen/elements '(nil "main" "master" "topic" "fix/x"))))]
+      (let* ((packages (seq-map-indexed
+                        (lambda (cell i)
+                          (list (intern (aref cell 0)) (format "/x/%d%s/" i (aref cell 1))
+                                (aref cell 2)))
+                        cells))
+             (lines (cl-letf (((symbol-function 'elpaca-local--branch)
+                               (lambda (dir) (nth 2 (seq-find (lambda (p) (equal (nth 1 p) dir))
+                                                              packages)))))
+                      (elpaca-local--skip-lines
+                       (mapcar (lambda (p) (cons (car p) (nth 1 p))) packages))))
+             (id-width (apply #'max 0 (mapcar (lambda (p) (length (symbol-name (car p)))) packages)))
+             (shown (lambda (p) (not (member (nth 2 p) '(nil "main" "master")))))
+             (path-end (+ id-width 3 (apply #'max 0 (mapcar (lambda (p)
+                                                              (if (funcall shown p)
+                                                                  (1- (length (nth 1 p)))
+                                                                0))
+                                                            packages)))))
+        (expect (length lines) :to-equal (length packages))
+        (cl-loop for line in lines for p in packages
+                 for path = (directory-file-name (nth 1 p))
+                 do (expect (string-trim-right (substring line 0 id-width))
+                            :to-equal (symbol-name (car p)))
+                 do (expect (substring line id-width (+ id-width 3)) :to-equal " - ")
+                 do (expect (string-prefix-p path (substring line (+ id-width 3))) :to-be t)
+                 do (if (funcall shown p)
+                        (expect (substring line path-end) :to-equal (concat " -- " (nth 2 p)))
+                      (expect (substring line (+ id-width 3)) :to-equal path)))))))
 
 (describe "elpaca-local--skip-merge-a"
   (it "leaves a build-in-place source alone"
     (let (merged)
       (cl-letf (((symbol-function 'elpaca-get) (lambda (id) id))
                 ((symbol-function 'elpaca-local-package-p) (lambda (_e) t)))
-        (elpaca-local--skip-merge-a
-         (lambda (&rest args) (push args merged)) 'pdf-text 'fetch nil))
+        (expect (elpaca-local--skip-merge-a
+                 (lambda (&rest args) (push args merged)) 'pdf-text 'fetch nil)
+                :to-be nil))
       (expect merged :to-be nil)))
 
   (it "passes a package elpaca clones straight through, arguments intact"
@@ -341,4 +405,44 @@
          (lambda (fmt &rest args) (push (apply #'format fmt args) lines)))
         (expect lines :to-equal '("rebuild (local change): go-jira"))))))
 
+(describe "elpaca-local--generated-p property"
+  (it "flags exactly the names ending in -autoloads.el or -pkg.el"
+    (tc/checking "generated names" (:num-tests 100 :max-size 12)
+        [base gen/string-alphanumeric
+         suffix (gen/elements '("-autoloads.el" "-pkg.el" ".el" "-core.el" "-autoloads.elc"
+                                "autoloads.el" "-pkg.el~"))]
+      (expect (and (elpaca-local--generated-p (concat "/x/" base suffix)) t)
+              :to-equal (and (member suffix '("-autoloads.el" "-pkg.el")) t)))))
+
+(describe "elpaca-local-build-dirty-p"
+  (it "compares the package's files against its build dir"
+    (let (seen)
+      (cl-letf (((symbol-function 'elpaca<-build-dir) (lambda (_e) "/b/pkg/"))
+                ((symbol-function 'elpaca--files) (lambda (_e &rest _) '(("/s/a.el" . "/b/pkg/a.el"))))
+                ((symbol-function 'elpaca-local--dirty-p)
+                 (lambda (files build) (setq seen (list files build)) 'dirty)))
+        (expect (elpaca-local-build-dirty-p 'e) :to-be 'dirty)
+        (expect seen :to-equal '((("/s/a.el" . "/b/pkg/a.el")) "/b/pkg/")))))
+
+  (it "is nil when elpaca knows no build dir or no files"
+    (cl-letf (((symbol-function 'elpaca-local--dirty-p) (lambda (&rest _) 'dirty))
+              ((symbol-function 'elpaca<-build-dir) (lambda (_e) (error "No build")))
+              ((symbol-function 'elpaca--files) (lambda (_e &rest _) '(("/s/a.el" . "/b/a.el")))))
+      (expect (elpaca-local-build-dirty-p 'e) :to-be nil))
+    (cl-letf (((symbol-function 'elpaca-local--dirty-p) (lambda (&rest _) 'dirty))
+              ((symbol-function 'elpaca<-build-dir) (lambda (_e) "/b/"))
+              ((symbol-function 'elpaca--files) (lambda (_e &rest _) nil)))
+      (expect (elpaca-local-build-dirty-p 'e) :to-be nil))))
+
+(describe "elpaca-local-changed"
+  (it "returns the queued packages that build in place and changed, in queue order"
+    (elpaca-local-tests--with-queue '((a . a-e) (b . b-e) (c . c-e) (d . d-e))
+      (cl-letf (((symbol-function 'elpaca-local-package-p) (lambda (e) (memq e '(a-e b-e d-e))))
+                ((symbol-function 'elpaca-local-build-dirty-p) (lambda (e) (memq e '(b-e c-e d-e)))))
+        (expect (elpaca-local-changed) :to-equal '(b-e d-e))))))
+
 ;;; tests/scripts/elpaca-local-tests.el ends here
+
+;; Local Variables:
+;; read-symbol-shorthands: (("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

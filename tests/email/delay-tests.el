@@ -75,6 +75,24 @@
                 ((symbol-function 'message-send-and-exit) (lambda (&rest _) (push 'sent calls))))
         (send-later)))
     (expect calls :to-equal '(sent)))
+  (it "says whom it queued the message for, a post's groups when it has no To"
+    (dolist (case '(("" "" . "Sending to bob@example.com in 1m")
+                    ("Newsgroups: gnu.emacs.help\n" "To: eve@example.com\n" . "Sending to gnu.emacs.help in 1m")))
+      (with-temp-buffer
+        (delay-mode-hooks (message-mode))
+        (insert "From: a@example.com\n"
+                (if (string-empty-p (car case)) "To: bob@example.com\n" (car case))
+                "Subject: s\n" mail-header-separator "\n" (cadr case) "Hello\n")
+        (let ((gnus-delay-default-delay "1m")
+              said)
+          (cl-letf (((symbol-function 'gnus-alive-p) #'always)
+                    ((symbol-function 'message-fix-before-sending) #'ignore)
+                    ((symbol-function 'message-news-p) #'ignore)
+                    ((symbol-function 'gnus-delay-article) #'ignore)
+                    ((symbol-function 'message)
+                     (lambda (format &rest args) (push (apply #'format format args) said))))
+            (send-later))
+          (expect said :to-equal (list (cddr case)))))))
   (it "refuses a post that fails the news checks the queue would skip"
     (delay-tests-with-message ""
       (cl-letf (((symbol-function 'gnus-alive-p) #'always)
@@ -96,7 +114,30 @@
                          (insert "Subject: s\nTo: bob@example.com\n"))
                        t)))
             (expect (queued-mail-recipient 3 "nndraft:delayed") :to-equal "bob@example.com"))
+        (kill-buffer nntp-server-buffer))))
+  (it "reads a post's groups, and gives ? when the head does not come"
+    (let ((nntp-server-buffer (get-buffer-create " *delay-tests nntp*")))
+      (unwind-protect
+          (progn
+            (cl-letf (((symbol-function 'gnus-request-head)
+                       (lambda (&rest _)
+                         (with-current-buffer nntp-server-buffer
+                           (erase-buffer)
+                           (insert "Subject: s\nNewsgroups: gnu.emacs.help\n"))
+                         t)))
+              (expect (queued-mail-recipient 3 "nndraft:delayed") :to-equal "gnu.emacs.help"))
+            (cl-letf (((symbol-function 'gnus-request-head) #'ignore))
+              (expect (queued-mail-recipient 3 "nndraft:delayed") :to-equal "?")))
         (kill-buffer nntp-server-buffer)))))
+
+(describe "remove-delay-header"
+  (it "drops the header and leaves a body line that looks like it"
+    (delay-tests-with-message "X-Gnus-Delayed: Mon, 12 Oct 2026 10:00:00 +0000\n"
+      (goto-char (point-max))
+      (insert "X-Gnus-Delayed: kept\n")
+      (remove-delay-header)
+      (expect (delay-tests-headers) :not :to-match "X-Gnus-Delayed")
+      (expect (buffer-string) :to-match "^X-Gnus-Delayed: kept\n\\'"))))
 
 (describe "send-queued-article-a"
   :var (expired asked)
@@ -244,14 +285,14 @@
     (let ((gnus-newsrc-hashtb (make-hash-table :test #'equal)))
       (puthash "nndraft:delayed" t gnus-newsrc-hashtb)
       (cl-letf (((symbol-function 'gnus-alive-p) #'always)
-                ((symbol-function 'gnus-activate-group) #'ignore)
+                ((symbol-function 'gnus-activate-group) (lambda (group &rest _) (push (list 'active group) sent)))
                 ((symbol-function 'nndraft-articles) (lambda () '(4 7)))
                 ((symbol-function 'gnus-draft-send)
                  (lambda (article group &rest _)
                    (push (list article group (and (memq #'remove-delay-header message-send-hook) t))
                          sent))))
         (expect (send-queued-mail) :to-equal '(nil nil))))
-    (expect (reverse sent) :to-equal '((4 "nndraft:delayed" t) (7 "nndraft:delayed" t))))
+    (expect (reverse sent) :to-equal '((active "nndraft:delayed") (4 "nndraft:delayed" t) (7 "nndraft:delayed" t))))
   (it "has nothing to send without Gnus or without the queue group"
     (let ((gnus-newsrc-hashtb (make-hash-table :test #'equal)))
       (cl-letf (((symbol-function 'gnus-alive-p) #'always)

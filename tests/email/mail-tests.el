@@ -6,6 +6,7 @@
           (locate-dominating-file (or load-file-name buffer-file-name)
                                   "helper.el")))
 (require 'buttercup)
+(require 'test-check)
 
 (defvar gmail-maildir "/nonexistent-mail-tests/")
 (defvar news-maildir "/nonexistent-mail-tests-news/")
@@ -22,6 +23,30 @@
 (load-module-file "modules/email/autoload/load.el")
 (load-module-file "modules/email/autoload/mail.el")
 (load-module-file "modules/email/autoload/news.el")
+
+(defun mail-tests--call-guarded (fn)
+  "Call FN with file deletes and renames refused outside temp dirs named mail*."
+  (let* ((real-delete-directory (symbol-function 'delete-directory))
+         (real-delete-file (symbol-function 'delete-file))
+         (real-rename-file (symbol-function 'rename-file))
+         (root (file-name-as-directory (expand-file-name temporary-file-directory)))
+         (check (lambda (file)
+                  (let ((path (expand-file-name file)))
+                    ;; stubbing a primitive compiles a trampoline in a temp file
+                    (unless (or (string-prefix-p "emacs-int-comp-" (file-name-nondirectory path))
+                                (and (string-prefix-p root path)
+                                     (string-prefix-p "mail" (substring path (length root)))))
+                      (error "Refusing to touch %s outside the spec's temp dirs" path))))))
+    (cl-letf (((symbol-function 'delete-directory)
+               (lambda (dir &rest args) (funcall check dir) (apply real-delete-directory dir args)))
+              ((symbol-function 'delete-file)
+               (lambda (file &rest args) (funcall check file) (apply real-delete-file file args)))
+              ((symbol-function 'rename-file)
+               (lambda (file new &rest args)
+                 (funcall check file)
+                 (funcall check new)
+                 (apply real-rename-file file new args))))
+      (funcall fn))))
 
 (defun mail-tests--newsrc (specs)
   "Newsrc hashtable and group list for SPECS, each (GROUP LEVEL METHOD).
@@ -426,7 +451,7 @@ and the news group have no folder in the store."
                     (lambda (&rest _) (push (list 'redraw (buffer-name)) ,calls)))
                    ((symbol-function 'refresh-mail-labels-soon)
                     (lambda (&rest _) (push '(labels) ,calls))))
-           ,@body)
+           (mail-tests--call-guarded (lambda () ,@body)))
        (kill-buffer gnus-group-buffer)
        (delete-directory gmail-maildir t))))
 
@@ -898,7 +923,7 @@ would have been bounded by in `large'."
            (make-directory root)
            (make-directory news-root)
            (mail-tests--fill-store root ,files)
-           ,@body)
+           (mail-tests--call-guarded (lambda () ,@body)))
        (delete-directory parent t))))
 
 (defun mail-tests--in (root &rest files)
@@ -1254,7 +1279,7 @@ groups are read, and the renamed-file advice is on as config.el puts it."
            (pcase-dolist (`(,advice . ,fns) advised)
              (dolist (fn fns)
                (advice-add fn :before advice)))
-           ,@body)
+           (mail-tests--call-guarded (lambda () ,@body)))
        (pcase-dolist (`(,advice . ,fns) advised)
          (dolist (fn fns)
            (advice-remove fn advice)))
@@ -1373,3 +1398,199 @@ TIMES maps each routine group to its state file's time, nil for none."
     (mail-tests--in-store '("inbox/cur/1.x:2,")
       (let ((gnus-secondary-select-methods `((nnmaildir "gmail" (directory ,root)))))
         (expect (mail-sync-state-time "nnmaildir+gmail:inbox") :to-be nil)))))
+
+;;; More cases and properties
+
+(describe "drop-vanished-mail-groups message"
+  (it "names every group that went, comma separated"
+    (let (calls said)
+      (mail-tests--with-store '("inbox") calls
+        (cl-letf (((symbol-function 'message)
+                   (lambda (format &rest args) (setq said (apply #'format format args)))))
+          (drop-vanished-mail-groups)))
+      (expect said :to-equal "Groups gone with their folders: job, gone"))))
+
+(describe "refresh-mail-group"
+  (it "scans the group, then merges its flags and counts it when the newsrc has it"
+    (let* ((info (gnus-info-make "nnmaildir+gmail:inbox" 3 nil nil '(nnmaildir "gmail")))
+           (gnus-newsrc-hashtb (mail-tests--newsrc nil))
+           (gnus-active-hashtb (make-hash-table :test #'equal))
+           calls)
+      (puthash "nnmaildir+gmail:inbox" (list nil info) gnus-newsrc-hashtb)
+      (puthash "nnmaildir+gmail:inbox" '(1 . 5) gnus-active-hashtb)
+      (cl-letf (((symbol-function 'gnus-find-method-for-group) (lambda (_) '(nnmaildir "gmail")))
+                ((symbol-function 'gnus-activate-group)
+                 (lambda (&rest args) (push (cons 'activate args) calls)))
+                ((symbol-function 'gnus-request-update-info)
+                 (lambda (&rest args) (push (cons 'update args) calls)))
+                ((symbol-function 'gnus-get-unread-articles-in-group)
+                 (lambda (&rest args) (push (cons 'count args) calls))))
+        (refresh-mail-group "nnmaildir+gmail:inbox")
+        (expect (nreverse calls)
+                :to-equal `((activate "nnmaildir+gmail:inbox" scan nil (nnmaildir "gmail"))
+                            (update ,info (nnmaildir "gmail"))
+                            (count ,info (1 . 5))))
+        (setq calls nil)
+        (remhash "nnmaildir+gmail:inbox" gnus-newsrc-hashtb)
+        (refresh-mail-group "nnmaildir+gmail:inbox")
+        (expect (mapcar #'car calls) :to-equal '(activate))))))
+
+(describe "open-mail-inbox waiting"
+  (it "says it waits to open the inbox, then enters it with all its articles, none selected"
+    (let ((read nil)
+          (gnus-group-buffer " *mail-tests group*"))
+      (get-buffer-create gnus-group-buffer)
+      (unwind-protect
+          (mail-tests--with-empty-loader
+            (cl-letf (((symbol-function 'gnus-alive-p) (lambda () t))
+                      ((symbol-function 'subscribe-mail-group) #'ignore)
+                      ((symbol-function 'load-mail-groups)
+                       (lambda (groups &rest _) (setq mail-load-queue groups)))
+                      ((symbol-function 'mail-group-loaded-p) (lambda (_) t))
+                      ((symbol-function 'gnus-summary-read-group)
+                       (lambda (&rest args) (push args read))))
+              (open-mail-inbox)
+              (expect (seq-take (car mail-load-waiters) 2) :to-equal '(open "to open the inbox"))
+              (setq mail-load-queue nil)
+              (mail-load-run-waiters)
+              (expect read :to-equal '(("nnmaildir+gmail:inbox" t t)))))
+        (kill-buffer gnus-group-buffer)))))
+
+(describe "read-mail-search-limit"
+  (it "asks for a count up to the most a search shows, the usual one offered"
+    (cl-letf (((symbol-function 'read-number) (lambda (&rest args) args)))
+      (expect (read-mail-search-limit)
+              :to-equal '("Show how many of the newest matches (up to 2000): " 500)))))
+
+(describe "search-mail more"
+  (it "waits for the loads saying it waits for the search"
+    (mail-tests--searching 3
+      (setq mail-load-running (list "nnmaildir+gmail:archive"))
+      (search-mail "List:x")
+      (expect (nth 1 (car mail-load-waiters)) :to-equal "for the search")))
+  (it "shows a single match when asked for one"
+    (mail-tests--searching 3
+      (cl-letf (((symbol-function 'count-mail) (lambda (_) '(3)))
+                ((symbol-function 'message) #'ignore))
+        (search-mail "List:x" 1))
+      (expect (alist-get 'limit (cdr (assq 'search-query-spec captured))) :to-equal 1)))
+  (it "hands Gnus specs it need not parse"
+    (mail-tests--searching 3
+      (let (args)
+        (cl-letf (((symbol-function 'gnus-group-read-ephemeral-search-group)
+                   (lambda (&rest given) (setq args given) nil)))
+          (search-mail-now "List:x" nil))
+        (expect (car args) :to-be t)))))
+
+(describe "when-mail-loaded more"
+  (it "subscribes the groups mbsync made before it looks for unloaded ones"
+    (let (calls)
+      (cl-letf (((symbol-function 'gnus-alive-p) (lambda () t))
+                ((symbol-function 'subscribe-mail-groups) (lambda () (push 'subscribe calls)))
+                ((symbol-function 'load-unloaded-mail-groups) (lambda () (push 'load calls)))
+                ((symbol-function 'mail-load-busy-p) #'ignore))
+        (when-mail-loaded "for the test" (lambda () (push 'ran calls))))
+      (expect (nreverse calls) :to-equal '(subscribe load ran)))))
+
+(describe "mail-copy-rank"
+  (it "ranks the inbox, a label, news, All Mail, a list label, trash, then no store"
+    (mail-tests--in-store nil
+      (expect (mapcar #'mail-copy-rank
+                      (list (concat root "inbox/cur/1") (concat root "job/cur/1")
+                            (concat news-root "gmane.test/cur/1") (concat root "archive/cur/1")
+                            (concat root "emacs/cur/1") (concat root "trash/cur/1")
+                            "/elsewhere/cur/1"))
+              :to-equal '(0 1 2 3 4 5 6)))))
+
+(describe "maildir-file-names on disk"
+  (it "files each message file of a directory, and nothing else, under its base name"
+    (tc/checking "maildir names" (:num-tests 50 :max-size 10)
+        ;; the store's file system may ignore case
+        [files (gen/fmap (lambda (pairs)
+                           (seq-uniq pairs (lambda (a b) (string-equal-ignore-case (car a) (car b)))))
+                         (gen/list (gen/fmap (lambda (pair) (append pair nil))
+                                             (gen/tuple (gen/not-empty gen/string-alphanumeric)
+                                                        (gen/elements '("" ":2," ":2,S" ":2,FS"))))))]
+      (let ((dir (file-name-as-directory (make-temp-file "mail-tests-cur" t))))
+        (unwind-protect
+            (progn
+              (pcase-dolist (`(,base ,suffix) files)
+                (write-region "" nil (concat dir base suffix) nil 'silent))
+              (let ((names (maildir-file-names dir)))
+                (expect (hash-table-count names) :to-equal (length files))
+                (pcase-dolist (`(,base ,suffix) files)
+                  (expect (gethash base names) :to-equal (concat base suffix)))))
+          (delete-directory dir t))))))
+
+(describe "keep-flags-set-elsewhere-a more"
+  (it "passes the new flags on when the file now has no maildir info"
+    (mail-tests--in-store '("inbox/cur/1.x")
+      (let ((article (make-nnmaildir--art :prefix "1.x" :suffix ":2,S"))
+            (cur (concat root "inbox/cur/"))
+            called)
+        (keep-flags-set-elsewhere-a (lambda (&rest args) (setq called args)) article ":2," cur)
+        (expect called :to-equal (list article ":2," cur))))))
+
+(describe "emacs-list-inbox more"
+  (it "reads a bare List-Id at the start of the head"
+    (expect (mail-tests--inbox "List-Id: emacs-devel.gnu.org\n") :to-equal "emacs-devel"))
+  (it "keeps a bare List-Id apart from the To after it"
+    (expect (mail-tests--inbox "List-Id: info.example.org\nTo: emacs-devel@gnu.org\n")
+            :to-equal "emacs-devel"))
+  (it "keeps a bare To address apart from the Cc after it"
+    (expect (mail-tests--inbox "To: ann@example.org\nCc: emacs-devel@gnu.org\n")
+            :to-equal "emacs-devel")))
+
+(describe "list-archive-message-url more"
+  (it "finds a google group in Cc, apart from the To before it"
+    (expect (list-archive-message-url
+             "Message-ID: <id@x>\nTo: ann@example.org\nCc: clojure@googlegroups.com\n")
+            :to-equal "https://groups.google.com/forum/#!topicsearchin/clojure/messageid$3A%22id%40x%22")))
+
+(describe "message-copies round trip"
+  (it "gives back the messages whose copies were listed in a row"
+    (tc/checking "message copies" (:num-tests 100 :max-size 20)
+        [sizes (gen/list (gen/choose 1 4))]
+      (let ((messages (seq-map-indexed (lambda (size i)
+                                         (mapcar (lambda (j) (format "/s/m%d-%d" i j))
+                                                 (number-sequence 0 (1- size))))
+                                       sizes)))
+        (expect (message-copies (apply #'append messages) (mapcar #'car messages))
+                :to-equal messages)))))
+
+(defconst mail-tests--flags-gen
+  (gen/fmap (lambda (flags) (concat ":2," (apply #'string (sort (seq-uniq flags) #'<))))
+            (gen/list (gen/elements '(?D ?F ?P ?R ?S ?T))))
+  "Maildir info suffixes with sorted flags.")
+
+(describe "rebase-mail-flags rules"
+  (it "sets each flag Gnus changed as Gnus did and keeps every other as the file has it"
+    (tc/checking "rebase flags" (:num-tests 100 :max-size 20)
+        [from mail-tests--flags-gen to mail-tests--flags-gen onto mail-tests--flags-gen]
+      (let ((result (rebase-mail-flags from to onto))
+            (has (lambda (suffix flag) (seq-contains-p (substring suffix 3) flag))))
+        (expect (substring result 0 3) :to-equal ":2,")
+        (expect (substring result 3)
+                :to-equal (apply #'string (sort (seq-uniq (string-to-list (substring result 3))) #'<)))
+        (dolist (flag '(?D ?F ?P ?R ?S ?T))
+          (expect (funcall has result flag)
+                  :to-be (if (eq (funcall has from flag) (funcall has to flag))
+                             (funcall has onto flag)
+                           (funcall has to flag)))))))
+  (it "gives Gnus's flags when the file kept the ones nnmaildir read"
+    (tc/checking "rebase onto from" (:num-tests 100 :max-size 20)
+        [from mail-tests--flags-gen to mail-tests--flags-gen]
+      (expect (rebase-mail-flags from to from) :to-equal to))))
+
+(describe "mail-base-without-uid"
+  (it "strips the UID mbsync appends, and leaves a base without one alone"
+    (tc/checking "uid strip" (:num-tests 100 :max-size 20)
+        [base (gen/fmap (lambda (parts) (string-join parts "."))
+                        (gen/not-empty (gen/list (gen/not-empty gen/string-alphanumeric))))
+         uid gen/nat]
+      (expect (mail-base-without-uid (format "%s,U=%d" base uid)) :to-equal base)
+      (expect (mail-base-without-uid base) :to-equal base))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

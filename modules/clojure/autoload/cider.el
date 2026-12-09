@@ -122,7 +122,7 @@ Tries cursorInfo/raw first (structured data), falls back to hover parsing."
                (code-line (when (string-match "```clojure\n\\(.*\\)" s)
                             (match-string 1 s))))
      (or
-      (when (string-match "\\([a-zA-Z][a-zA-Z0-9._$-]*/[a-zA-Z0-9._*+!?<>=&#'-]+\\)" code-line)
+      (when (string-match "\\([a-zA-Z][a-zA-Z0-9._$-]*/\\(?:/\\|[a-zA-Z0-9._*+!?<>=&#'-]+\\)\\)" code-line)
         (match-string 1 code-line))
       (when (string-match "\\([a-zA-Z*+!_?-][a-zA-Z0-9._*+!?<>=&#'-]*\\)" code-line)
         (match-string 1 code-line))))))
@@ -147,7 +147,7 @@ gets the name suitable for :require of ns declaration."
 
                     (t (message "Neither lsp nor cider are connected")))))
     (if for-req  ; want ns header name, e.g.: "[foo.core :as foo]"
-        (if-let* ((m (string-match "^\\(.*\\)\\/" sym))) ; anything before the slash
+        (if-let* ((m (string-match "^\\([^/]+\\)/" sym))) ; anything before the slash
             (let* ((suffix (match-string 1 sym)) ; 'foo.core' of 'foo.core/my-thing'
                    ;; grep for '[foo.core :as ...' in the project
                    (grepped (string-trim
@@ -281,7 +281,7 @@ great for Polylith projects - prefer the workspace root when present."
   "Advising function for editing clojure blocks that respect :nrepl-host header."
   (let ((find-matching-session
          (lambda (host port sessions)
-           (let ((rx (format ".*\\:%s\\:%s" host port)))
+           (let ((rx (format ".*\\:%s\\:%s\\b" host port)))
              (seq-find (lambda (x)
                          (string-match-p rx (car x)))
                        sessions)))))

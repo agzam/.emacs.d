@@ -1217,4 +1217,160 @@ The inbox's info holds 11 read and 12 starred; github's holds nothing."
       (expect 'nnselect-request-update-info :not :to-have-been-called)
       (expect gnus-newsgroup-unreads :to-equal '(1 2)))))
 
+(describe "mail-mark-glyph"
+  (it "keeps the archive arrow's colour through line highlighting"
+    (expect (get-text-property 0 'gnus-face (mail-mark-glyph 'archive)) :to-be t)))
+
+(describe "draw-mail-mark-symbols from point elsewhere"
+  (it "draws from START whatever point is"
+    (marks-tests-with-symbols (list (format " %c  subject" gnus-unread-mark))
+      (goto-char (point-max))
+      (let ((inhibit-read-only t))
+        (draw-mail-mark-symbols (point-min) (point-max)))
+      (expect (get-text-property (1+ (point-min)) 'display) :to-equal "●"))))
+
+(describe "mail-move-below an article the summary lacks"
+  (it "neither fetches the article nor complains"
+    (marks-tests-in-summary '((1 0) (2 0))
+      (spy-on 'gnus-summary-insert-subject)
+      (spy-on 'gnus-message)
+      (mail-move-below '(9))
+      (expect 'gnus-summary-insert-subject :not :to-have-been-called)
+      (expect 'gnus-message :not :to-have-been-called))))
+
+(describe "group-articles-by-id over several lines"
+  (it "pairs every NOV line's Message-ID with its article"
+    (let ((nntp-server-buffer (generate-new-buffer " *marks-tests nntp*")))
+      (unwind-protect
+          (cl-letf (((symbol-function 'gnus-retrieve-headers)
+                     (lambda (&rest _)
+                       (with-current-buffer nntp-server-buffer
+                         (erase-buffer)
+                         (dolist (n '(101 102 103))
+                           (insert (format "%d\ts\tann@x\tMon, 21 Sep 2026 10:00:00 +0000\t<%d@x>\t\t0\t0\t\n" n n))))
+                       'nov)))
+            (expect (sort (group-articles-by-id "g" '("<101@x>" "<102@x>" "<103@x>")) :key #'cdr)
+                    :to-equal '(("<101@x>" . 101) ("<102@x>" . 102) ("<103@x>" . 103))))
+        (kill-buffer nntp-server-buffer)))))
+
+(describe "mail-mark-redraw"
+  (it "redraws the article's line with its thread shown, and nothing when it is not shown"
+    (let (calls)
+      (cl-letf (((symbol-function 'gnus-summary-goto-subject)
+                 (lambda (article &rest args) (push (cons 'goto (cons article args)) calls) (= article 1)))
+                ((symbol-function 'gnus-summary-show-thread) (lambda () (push 'show calls)))
+                ((symbol-function 'gnus-summary-update-article-line)
+                 (lambda (article header) (push (list 'update article header) calls))))
+        (mail-mark-redraw 1)
+        (mail-mark-redraw 2))
+      (expect (reverse calls)
+              :to-equal '((goto 1 nil t) show (update 1 nil) (goto 2 nil t))))))
+
+(describe "mail-mark-articles archiving inbox mail"
+  (it "says nothing when every message is in the inbox"
+    (marks-tests-in-summary '((7 0) (8 0))
+      (let ((gnus-newsgroup-name "nnmaildir+gmail:github")
+            (marks-tests-inbox '(("<7@x>" . 107) ("<8@x>" . 108))))
+        (spy-on 'message)
+        (mail-mark-articles '(7 8) 'archive)
+        (expect 'message :not :to-have-been-called)
+        (expect mail-marks :to-equal '((8 . archive) (7 . archive)))))))
+
+(describe "mail-mark-keeping-star on an unstarred message"
+  (it "stars nothing it marks unread"
+    (marks-tests-in-summary '((1 0))
+      (mail-mark-keeping-star 1 gnus-unread-mark)
+      (expect gnus-newsgroup-unreads :to-equal '(1))
+      (expect gnus-newsgroup-marked :to-be nil))))
+
+(describe "local-only-group-p"
+  (it "holds for a maildir store other than Gmail's, and nothing else"
+    (expect (mapcar (lambda (group) (and (local-only-group-p group) t))
+                    '("nnmaildir+news:gmane.test" "nnmaildir+gmail:inbox" "nntp+news:gmane.test" "nnselect:x"))
+            :to-equal '(t nil nil nil))))
+
+(describe "mail-execute-marks's report"
+  (it "moves the deletions with no prefix, refreshes the inbox's group line and says what it did"
+    (marks-tests-in-summary '((2 0) (4 0))
+      (let ((gnus-newsgroup-name "nnmaildir+gmail:github")
+            (marks-tests-inbox '(("<2@x>" . 102)))
+            moved updated said)
+        (setq-local mail-marks '((2 . archive) (4 . delete)))
+        (marks-tests-with-execute-stubs
+          (cl-letf (((symbol-function 'gnus-summary-move-article)
+                     (lambda (&rest args) (push args moved)))
+                    ((symbol-function 'gnus-group-update-group)
+                     (lambda (&rest args) (push args updated)))
+                    ((symbol-function 'message)
+                     (lambda (format &rest args) (push (apply #'format format args) said))))
+            (mail-execute-marks)))
+        (expect moved :to-equal `((nil ,mail-trash-group)))
+        (expect updated :to-equal `((,mail-inbox-group t)))
+        (expect said :to-equal '("Trashed 1, archived 1")))))
+  (it "counts the posts it deleted where they lie"
+    (marks-tests-in-summary '((4 0) (9 0))
+      (let ((gnus-newsgroup-name "nnmaildir+news:gmane.test")
+            said)
+        (setq-local mail-marks '((4 . delete) (9 . delete)))
+        (marks-tests-with-execute-stubs
+          (cl-letf (((symbol-function 'message)
+                     (lambda (format &rest args) (push (apply #'format format args) said))))
+            (mail-execute-marks)))
+        (expect said :to-equal '("Trashed 0, archived 0, deleted 2 posts"))))))
+
+(describe "mail-set-read-and-star on an article already so"
+  (it "marks nothing"
+    (marks-tests-in-summary '((1 0) (2 0))
+      (setq gnus-newsgroup-marked (list 2))
+      (mail-set-read-and-star 1 nil nil)
+      (mail-set-read-and-star 2 nil t)
+      (expect marks-tests-marked :to-be nil)
+      (expect marks-tests-redrawn :to-be nil))))
+
+(describe "carry-search-marks-h and stars"
+  (it "carries a new star, and not a star the article had all along"
+    (let ((inbox (get-buffer-create "*Summary nnmaildir+gmail:inbox*"))
+          carried)
+      (unwind-protect
+          (marks-tests-in-summary '((1 0) (2 0))
+            (let ((gnus-newsgroup-name "nnselect:search")
+                  (gnus-newsgroup-selection [["nnmaildir+gmail:inbox" 11 100]
+                                             ["nnmaildir+gmail:inbox" 12 100]])
+                  (gnus-newsgroup-articles (list 1 2)))
+              (setq-local mail-entry-marks (cons nil (list 1)))
+              (setq gnus-newsgroup-marked (list 1 2))
+              (cl-letf (((symbol-function 'mail-set-read-and-star)
+                         (lambda (&rest args) (push args carried))))
+                (carry-search-marks-h))))
+        (kill-buffer inbox))
+      (expect carried :to-equal '((12 nil t))))))
+
+(describe "activate-search-hit-groups-h at the range's end"
+  (it "leaves a group whose range ends at its top hit, and activates one without a range for hit 1"
+    (let (activated)
+      (spy-on 'gnus-activate-group :and-call-fake (lambda (group &rest _) (push group activated)))
+      (marks-tests-in-summary '((1 0) (2 0))
+        (let ((gnus-newsgroup-name "nnselect:search")
+              (gnus-newsgroup-selection [["nnmaildir+gmail:inbox" 1066 100]
+                                         ["nnmaildir+gmail:kids" 1 100]])
+              (gnus-newsgroup-articles (list 1 2))
+              (gnus-active-hashtb (make-hash-table :test #'equal)))
+          (puthash "nnmaildir+gmail:inbox" '(2 . 1066) gnus-active-hashtb)
+          (activate-search-hit-groups-h)))
+      (expect activated :to-equal '("nnmaildir+gmail:kids")))))
+
+(describe "keep-newer-read-marks-a at the edges"
+  (it "counts only the mail above the summary's range"
+    (let (called)
+      (marks-tests-updating "nnmaildir+gmail:inbox" '(2 . 1065) '(2 . 1068) '((1 . 1063) 1066 1068)
+        (keep-newer-read-marks-a (lambda (&rest args) (setq called args))
+                                 "nnmaildir+gmail:inbox" (list 1065)))
+      (expect called :to-equal '("nnmaildir+gmail:inbox" (1065 1067) nil))))
+  (it "passes the call on untouched when the group's range shrank"
+    (let (called)
+      (marks-tests-updating "nnmaildir+gmail:inbox" '(2 . 1065) '(2 . 1060) '((1 . 1064))
+        (keep-newer-read-marks-a (lambda (&rest args) (setq called (cons gnus-newsgroup-active args)))
+                                 "nnmaildir+gmail:inbox" (list 1065)))
+      (expect called :to-equal '((2 . 1065) "nnmaildir+gmail:inbox" (1065) nil)))))
+
 ;;; marks-tests.el ends here

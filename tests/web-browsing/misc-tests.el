@@ -7,6 +7,7 @@
                                   "helper.el")))
 (require 'buttercup)
 (require 'browse-url)
+(require 'test-check)
 
 (load-module-file "modules/web-browsing/autoload/misc.el")
 
@@ -58,6 +59,40 @@
         (process-external-url "https://example.com/article")))
     (expect calls :to-equal '((eww "https://example.com/article"))))
 
+  (it "loads embark, which builds the url patterns"
+    (let (required)
+      (with-fake-feature 'embark
+        (cl-letf* ((fake-require (symbol-function 'require))
+                   ((symbol-function 'require)
+                    (lambda (f &rest args) (push f required) (apply fake-require f args))))
+          (let ((embark-url-patterns nil)
+                (embark-url-config '((nil :actions (("RET" . ignore))))))
+            (process-external-url "https://example.com/"))))
+      (expect required :to-contain 'embark)))
+
+  (it "runs the RET of the first row that matches, else the shared RET"
+    (tc/checking "url table" (:num-tests 100 :max-size 20)
+        [has-ret (gen/vector gen/boolean 1 5)
+         picks (gen/list (gen/choose 0 6))]
+      (let* ((rows (number-sequence 0 (1- (length has-ret))))
+             (url (apply #'concat "https://x.example/"
+                         (mapcar (lambda (i) (format "tok%d/" i)) picks)))
+             (hit (seq-find (lambda (i) (memq i picks)) rows))
+             (seen nil)
+             (record (lambda (tag) (lambda (u) (setq seen (list tag u))))))
+        (with-fake-feature 'embark
+          (let ((embark-url-patterns
+                 (mapcar (lambda (i) (list i (format "/tok%d/" i))) rows))
+                (embark-url-config
+                 (cons `(nil :actions (("RET" . ,(funcall record 'shared))))
+                       (mapcar (lambda (i)
+                                 `(,i :actions ,(when (aref has-ret i)
+                                                  `(("RET" . ,(funcall record i))))))
+                               rows))))
+            (process-external-url url)))
+        (expect seen :to-equal
+                (list (if (and hit (aref has-ret hit)) hit 'shared) url)))))
+
   (it "routes bug-reference-style strings to the forge action"
     ;; pin the regexp: the lab installs an org/repo#N one at runtime
     (with-fake-feature 'embark
@@ -91,3 +126,7 @@
           (browse-url-externally "https://github.com/org/repo/pull/436")))
       (expect seen :to-equal
               '((external . "https://github.com/org/repo/pull/436"))))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

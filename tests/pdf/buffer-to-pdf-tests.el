@@ -9,6 +9,7 @@
 ;; show-pdf binds save-place-alist; without saveplace loaded it is not special
 ;; and a let would bind it lexically, out of the function's sight.
 (require 'saveplace)
+(require 'test-check)
 
 (defun buffer-to-pdf-tests--read-form (file marker)
   "Read the form that starts at MARKER in FILE, relative to the config root.
@@ -121,7 +122,33 @@ neither `use-package' nor general (behind `map!') is available."
 
   (it "leaves usable colors alone"
     (expect (normalize-hex-colors "a { color: #655370 } b { color: red }")
-            :to-equal "a { color: #655370 } b { color: red }")))
+            :to-equal "a { color: #655370 } b { color: red }"))
+
+  (it "keeps the high byte of every 16-bit channel"
+    (tc/checking "16-bit channels" (:num-tests 100)
+        [channels (gen/vector (gen/choose 0 65535) 3)
+         upper gen/boolean]
+      (let* ((spec (apply #'format "#%04x%04x%04x" (append channels nil)))
+             (css (normalize-hex-colors
+                   (format "a { color: %s; }" (if upper (upcase spec) spec)))))
+        (expect css :to-match "\\`a { color: #[[:xdigit:]]\\{6\\}; }\\'")
+        (expect (mapcar (lambda (v) (/ v 257))
+                        (color-values-from-color-spec (substring css 11 18)))
+                :to-equal (mapcar (lambda (v) (ash v -8)) channels)))))
+
+  (it "keeps the high byte of every 12-bit channel"
+    (tc/checking "12-bit channels" (:num-tests 100)
+        [channels (gen/vector (gen/choose 0 4095) 3)]
+      (expect (mapcar (lambda (v) (/ v 257))
+                      (color-values-from-color-spec
+                       (normalize-hex-colors
+                        (apply #'format "#%03x%03x%03x" (append channels nil)))))
+              :to-equal (mapcar (lambda (v) (ash v -4)) channels))))
+
+  (it "leaves text without a hex color as it is"
+    (tc/checking "no color, no change" (:num-tests 100 :max-size 40)
+        [text (gen/fmap (lambda (s) (string-replace "#" "" s)) gen/string)]
+      (expect (normalize-hex-colors text) :to-equal text))))
 
 (describe "page-pixels"
   (it "reads the pixel dimensions of an orientation"
@@ -145,6 +172,15 @@ neither `use-package' nor general (behind `map!') is available."
       (with-temp-buffer
         (setq-local line-spacing 3)
         (expect (line-spacing-pixels (current-buffer)) :to-equal 3))))
+
+  (it "takes the selected frame's line-spacing when the buffer has none"
+    (cl-letf (((symbol-function 'frame-char-height) (lambda (&rest _) 20))
+              ((symbol-function 'frame-parameter)
+               (lambda (frame parameter)
+                 (and (null frame) (eq parameter 'line-spacing) 4))))
+      (with-temp-buffer
+        (setq-local line-spacing nil)
+        (expect (line-spacing-pixels (current-buffer)) :to-equal 4))))
 
   (it "adds nothing when neither buffer nor frame asks for it"
     (cl-letf (((symbol-function 'frame-char-height) (lambda (&rest _) 20))
@@ -203,7 +239,9 @@ neither `use-package' nor general (behind `map!') is available."
   (it "spells out a static composition"
     ;; (FROM TO COMPONENTS RELATIVE-P MOD-FUNC WIDTH), what compose-region makes.
     (expect (composed-text '(1 2 [?◉] t nil 1)) :to-equal "◉")
-    (expect (composed-text '(1 2 ?○ t nil 1)) :to-equal "○"))
+    (expect (composed-text '(1 2 ?○ t nil 1)) :to-equal "○")
+    (expect (composed-text '(1 3 "->" t nil 2)) :to-equal "->")
+    (expect (composed-text '(1 2 [?◉] t)) :to-equal "◉"))
 
   (it "leaves automatic compositions alone"
     ;; Those are (FROM TO GSTRING) - the shaper's ligatures.  Substituting them
@@ -264,6 +302,64 @@ neither `use-package' nor general (behind `map!') is available."
                       (buffer-substring-no-properties (point-min) (point-max)))
                     :to-equal "(defun foo () 42)\n")
           (kill-buffer copy))))))
+
+(describe "default-font-metrics"
+  (it "reads the default face's family, size and cell"
+    (cl-letf (((symbol-function 'face-attribute)
+               (lambda (face attribute &rest _)
+                 (and (eq face 'default)
+                      (pcase attribute (:family "Fira Code") (:font 'fira-font)))))
+              ((symbol-function 'font-get)
+               (lambda (font property) (and (eq font 'fira-font) (eq property :size) 16)))
+              ((symbol-function 'frame-char-width) (lambda (&rest _) 10))
+              ((symbol-function 'frame-char-height) (lambda (&rest _) 20)))
+      (expect (default-font-metrics) :to-equal '("Fira Code" 16 10 20)))))
+
+(defun buffer-to-pdf-tests--html-for-print (htmlized)
+  "Run `buffer-html-for-print' on \"text\" while htmlize writes HTMLIZED.
+Return the HTML, the text htmlize saw, the features required and the
+buffers left behind."
+  (let ((before (buffer-list))
+        (real-require (symbol-function 'require))
+        seen required)
+    (cl-letf (((symbol-function 'htmlize-buffer)
+               (lambda (&rest _)
+                 (setq seen (buffer-string))
+                 (with-current-buffer (generate-new-buffer " htmlized")
+                   (insert htmlized)
+                   (current-buffer))))
+              ((symbol-function 'require)
+               (lambda (feature &rest args)
+                 (if (eq feature 'htmlize)
+                     (push feature required)
+                   (apply real-require feature args)))))
+      (let ((html (with-temp-buffer
+                    (insert "text")
+                    (setq-local word-wrap t)
+                    (buffer-html-for-print (current-buffer) 'landscape))))
+        (list :html html
+              :seen seen
+              :required required
+              :left (seq-difference (buffer-list) before))))))
+
+(describe "buffer-html-for-print"
+  (before-each (spy-on 'default-font-metrics :and-return-value '("Fira Code" 16 10 20)))
+
+  (it "styles the htmlized copy for the page and makes its colors printable"
+    (let* ((got (buffer-to-pdf-tests--html-for-print
+                 "<style>pre { color: #fbfbf8f8efee; }</style><pre>text</pre>"))
+           (html (plist-get got :html)))
+      (expect (plist-get got :seen) :to-equal "text")
+      (expect (plist-get got :required) :to-equal '(htmlize))
+      (expect html :to-match "\\`<style>pre { color: #fbf8ef; }\n      /\\* No page margin")
+      (expect html :to-match "@page { size: 1144px 888px; margin: 0; }")
+      (expect html :to-match "word-break: normal")
+      (expect html :to-match "</style><pre>text</pre>\\'")
+      (expect (plist-get got :left) :to-be nil)))
+
+  (it "returns htmlize's output unstyled when it has no stylesheet"
+    (expect (plist-get (buffer-to-pdf-tests--html-for-print "<pre>text</pre>") :html)
+            :to-equal "<pre>text</pre>")))
 
 (describe "exported-pdf-path"
   (it "names a file buffer after its file, as the package does"
@@ -336,13 +432,21 @@ neither `use-package' nor general (behind `map!') is available."
       (expect (chromium-executable) :to-equal "/usr/bin/chromium"))))
 
 (describe "print-buffer-with-browser"
-  (let (invocation)
+  (let (invocation temp-file-args)
     (before-each
-      (setq invocation nil)
+      (setq invocation nil
+            temp-file-args nil)
+      ;; never a directory: one left in TMPDIR breaks the specs that run after
+      (let ((real-make-temp-file (symbol-function 'make-temp-file)))
+        (spy-on 'make-temp-file
+                :and-call-fake (lambda (prefix &optional dir-flag suffix text)
+                                 (setq temp-file-args (list prefix dir-flag suffix text))
+                                 (funcall real-make-temp-file prefix nil suffix text))))
       (spy-on 'chromium-executable :and-return-value "/opt/chrome")
       (spy-on 'buffer-html-for-print :and-return-value "<html></html>"))
 
     (it "prints the buffer into buffer-to-pdf-directory"
+      (spy-on 'message)
       (cl-letf (((symbol-function 'call-process)
                  (lambda (&rest args) (setq invocation args) 0)))
         (let ((buffer (generate-new-buffer "probe")))
@@ -350,11 +454,15 @@ neither `use-package' nor general (behind `map!') is available."
               (expect (print-buffer-with-browser buffer 'landscape)
                       :to-equal (expand-file-name "probe.pdf" buffer-to-pdf-directory))
             (kill-buffer buffer))))
-      (expect (car invocation) :to-equal "/opt/chrome")
-      (expect (member (concat "--print-to-pdf="
-                              (expand-file-name "probe.pdf" buffer-to-pdf-directory))
-                      invocation)
-              :to-be-truthy)
+      (expect (butlast invocation)
+              :to-equal (list "/opt/chrome" nil t nil
+                              "--headless" "--disable-gpu" "--no-pdf-header-footer"
+                              (concat "--print-to-pdf="
+                                      (expand-file-name "probe.pdf" buffer-to-pdf-directory))))
+      (expect temp-file-args :to-equal '("buffer-to-pdf" nil ".html" "<html></html>"))
+      (expect 'message :to-have-been-called-with "Printing %s..." "probe")
+      (expect 'message :to-have-been-called-with
+              "Wrote %s" (expand-file-name "probe.pdf" buffer-to-pdf-directory))
       ;; The rendered page is scratch: it must not outlive the run.
       (expect (file-exists-p (car (last invocation))) :to-be nil))
 
@@ -365,3 +473,7 @@ neither `use-package' nor general (behind `map!') is available."
                 :to-throw 'error)))))
 
 ;;; buffer-to-pdf-tests.el ends here
+
+;; Local Variables:
+;; read-symbol-shorthands: (("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

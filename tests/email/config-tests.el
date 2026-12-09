@@ -75,12 +75,15 @@ in this process, which the mail suite performs."
 (describe "email module thread view"
   ;; the view's shading at load goes through html.el, autoloaded in a session
   (before-all
-    (load-module-file "modules/email/autoload/html.el"))
+    (unless (featurep 'mail-html)
+      (load-module-file "modules/email/autoload/html.el")))
   (it "shades its guide bars and senders again whenever a theme is enabled"
-    (load-module-file "modules/email/autoload/thread.el")
+    (unless (featurep 'mail-thread)
+      (load-module-file "modules/email/autoload/thread.el"))
     (expect (memq #'mail-thread-shade-faces enable-theme-functions) :to-be-truthy))
   (it "reads in variable pitch"
-    (load-module-file "modules/email/autoload/thread.el")
+    (unless (featurep 'mail-thread)
+      (load-module-file "modules/email/autoload/thread.el"))
     (expect (memq #'variable-pitch-mode mail-thread-mode-hook) :to-be-truthy)
     (with-temp-buffer
       (mail-thread-mode)
@@ -579,7 +582,8 @@ KEYS holds a prefix's key and the key under it apart by a space, as
       (expect (buffer-string)
               :to-match "^;;;###autoload\n(defun render-mail-html ")))
   (it "shades the background of code again whenever a theme is enabled"
-    (load-module-file "modules/email/autoload/html.el")
+    (unless (featurep 'mail-html)
+      (load-module-file "modules/email/autoload/html.el"))
     (expect (memq #'shade-mail-code-face enable-theme-functions) :to-be-truthy))
   (it "wraps article lines at the window edge instead of cutting them"
     ;; Gnus applies gnus-article-truncate-lines after the mode hooks, so
@@ -631,7 +635,8 @@ window and deletes the summary's."
          (expect (window-total-width beside) :to-equal 40)))))
 
   (it "puts the thread view to the right of the summary, where the article goes"
-    (load-module-file "modules/email/autoload/thread.el")
+    (unless (featurep 'mail-thread)
+      (load-module-file "modules/email/autoload/thread.el"))
     (email-tests--gnus-layout
      (lambda (beside)
        (gnus-get-buffer-create mail-thread-buffer-name)

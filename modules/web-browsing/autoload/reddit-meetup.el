@@ -126,7 +126,7 @@ A POST stating no date announced the meeting due when it went up."
   (let ((text (replace-regexp-in-string reddit-meetup--notes-link-regexp "" body)))
     (setq text (replace-regexp-in-string "\n\\{3,\\}" "\n\n" text))
     ;; the horizontal rule that fenced the link is left with nothing to fence
-    (replace-regexp-in-string "^-\\{3,\\}[ \t]*\n+\\(-\\{3,\\}[ \t]*\n\\)" "\\1" text)))
+    (replace-regexp-in-string "^\\(?:-\\{3,\\}[ \t]*\n+\\)+\\(-\\{3,\\}[ \t]*\n\\)" "\\1" text)))
 
 (defun reddit-meetup--add-previous (body url)
   "Put URL at the head of the previous-meetings list in BODY."

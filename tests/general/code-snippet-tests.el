@@ -7,6 +7,7 @@
                                   "helper.el")))
 (require 'buttercup)
 (require 'org)
+(require 'test-check)
 
 (load-module-file "modules/general/autoload/code-snippet.el")
 
@@ -100,3 +101,114 @@
       (insert "run ls -la now")
       (goto-char 6)
       (expect (embark-target-code-snippet) :to-be nil))))
+
+(describe "markdown-fenced-code-snippet bounds"
+  (it "counts the end of the closing fence line as inside"
+    (expect (cdr (fenced-snippet fenced-fixture 31)) :to-equal '(8 . 31)))
+
+  (it "counts the middle of the closing fence line as inside"
+    (expect (car (fenced-snippet fenced-fixture 29)) :to-equal "echo hi\nls -l")))
+
+(defconst code-snippet-tests--line-gen
+  (gen/fmap (lambda (parts) (apply #'concat (append parts nil)))
+            (gen/vector (gen/elements '("a" "b" " " "#" "x1")) 0 5))
+  "A prose or body line: no backtick and no tilde, so never a fence.")
+
+(defconst code-snippet-tests--doc-gen
+  (gen/list
+   (gen/tuple (gen/list code-snippet-tests--line-gen)
+              (gen/list code-snippet-tests--line-gen)
+              (gen/elements '("```" "~~~" "  ```" "```sh")))))
+
+(defun code-snippet-tests--build (parts)
+  "Text of PARTS, (PROSE BODY FENCE) triples, and the expected blocks.
+Each block is (BODY-TEXT OPEN-BOL . CLOSE-EOL); positions are 1-based."
+  (with-temp-buffer
+    (let ((blocks
+           (mapcar
+            (pcase-lambda (`[,prose ,body ,fence])
+              (dolist (line prose) (insert line "\n"))
+              (let ((open (point)))
+                (insert fence "\n")
+                (dolist (line body) (insert "x" line "\n"))
+                (insert fence)
+                (prog1 (cons (mapconcat (lambda (l) (concat "x" l)) body "\n")
+                             (cons open (point)))
+                  (insert "\n"))))
+            parts)))
+      (cons (buffer-string) blocks))))
+
+(describe "markdown-fenced-code-snippet property"
+  (it "finds the block around every position and nothing between blocks"
+    (tc/checking "fence pairing" (:num-tests 60 :max-size 6)
+        [parts code-snippet-tests--doc-gen]
+      (pcase-let ((`(,text . ,blocks) (code-snippet-tests--build parts)))
+        (dolist (pos (number-sequence 1 (1+ (length text))))
+          (expect (fenced-snippet text pos)
+                  :to-equal (seq-find (lambda (b) (<= (cadr b) pos (cddr b)))
+                                      blocks)))))))
+
+(describe "org-inline-code-snippet property"
+  (it "spans exactly the delimited code from any position inside it"
+    (tc/checking "org bounds" (:num-tests 40 :max-size 6)
+        [code (gen/not-empty gen/string-alphanumeric)
+         delim (gen/elements '("~" "="))
+         blanks (gen/choose 1 3)]
+      (let ((text (concat "run " delim code delim (make-string blanks ?\s) "now")))
+        (dolist (pos (number-sequence 5 (+ 5 (length code) 1)))
+          (pcase-let ((`(,value ,beg . ,end) (snippet-in-org text pos)))
+            (expect value :to-equal code)
+            (expect (substring text (1- beg) (1- end))
+                    :to-equal (concat delim code delim))))))))
+
+(defun code-snippet-tests--fake-inline-code (open code close)
+  "A `markdown-inline-code-at-point' stand-in for the first OPEN CODE CLOSE.
+It sets the match data the way markdown-mode does: groups 1 and 3 hold
+the backtick runs, group 2 the code."
+  (lambda ()
+    (save-excursion
+      (goto-char (point-min))
+      (when-let* ((b (search-forward (concat open code close) nil t)))
+        (let* ((s (- b (length (concat open code close))))
+               (cb (+ s (length open)))
+               (ce (+ cb (length code))))
+          (set-match-data (list s b s cb cb ce ce b))
+          t)))))
+
+(describe "markdown-inline-code-snippet"
+  (it "reads the code without its backticks over the backtick bounds"
+    (cl-letf (((symbol-function 'markdown-inline-code-at-point)
+               (code-snippet-tests--fake-inline-code "``" "ls -la" "``")))
+      (with-temp-buffer
+        (insert "run ``ls -la`` now")
+        (goto-char 9)
+        (expect (markdown-inline-code-snippet) :to-equal '("ls -la" 5 . 15)))))
+
+  (it "finds nothing away from inline code"
+    (cl-letf (((symbol-function 'markdown-inline-code-at-point) #'ignore))
+      (with-temp-buffer
+        (insert "run ls now")
+        (expect (markdown-inline-code-snippet) :to-be nil)))))
+
+(describe "code-snippet-at-point in markdown"
+  ;; derived-mode-p reads `major-mode', so the name stands in for the mode
+  (it "prefers inline code"
+    (cl-letf (((symbol-function 'markdown-inline-code-snippet)
+               (lambda () '("inline" 1 . 2)))
+              ((symbol-function 'markdown-fenced-code-snippet)
+               (lambda () '("fenced" 1 . 9))))
+      (with-temp-buffer
+        (setq major-mode 'markdown-mode)
+        (expect (code-snippet-at-point) :to-equal '("inline" 1 . 2)))))
+
+  (it "falls back to the fenced block"
+    (cl-letf (((symbol-function 'markdown-inline-code-snippet) #'ignore)
+              ((symbol-function 'markdown-fenced-code-snippet)
+               (lambda () '("fenced" 1 . 9))))
+      (with-temp-buffer
+        (setq major-mode 'markdown-mode)
+        (expect (code-snippet-at-point) :to-equal '("fenced" 1 . 9))))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

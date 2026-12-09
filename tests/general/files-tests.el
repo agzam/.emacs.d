@@ -69,3 +69,41 @@
   (it "errors when the buffer visits no file"
     (with-temp-buffer
       (expect (sudo-save-buffer) :to-throw 'user-error))))
+
+(describe "insert-file-path prompt"
+  (it "asks for the path to insert"
+    (let (prompt)
+      (cl-letf (((symbol-function 'read-file-name)
+                 (lambda (p &rest _) (setq prompt p) "/tmp/x")))
+        (with-temp-buffer (insert-file-path nil)))
+      (expect prompt :to-equal "Insert path: "))))
+
+(describe "sudo-save-buffer on a real file"
+  ;; the root TRAMP path is swapped for a temp file, so the real
+  ;; write-region runs with the arguments the command gives it
+  (it "writes the whole buffer, forgets the old modtime and says so"
+    (let* ((dir (file-truename (make-temp-file "sudo-save" t)))
+           (file (expand-file-name "visited.txt" dir))
+           (target (expand-file-name "as-root.txt" dir))
+           (real-write-region (symbol-function 'write-region)))
+      (unwind-protect
+          (progn
+            (with-temp-file file (insert "old"))
+            (spy-on 'message)
+            (cl-letf (((symbol-function 'write-region)
+                       (lambda (start end path &rest rest)
+                         (expect path :to-equal (sudo-file-path file))
+                         (apply real-write-region start end target rest))))
+              (with-temp-buffer
+                (setq buffer-file-name file)
+                (set-visited-file-modtime)
+                (insert "edited text")
+                (sudo-save-buffer)
+                (expect (visited-file-modtime) :to-equal 0)
+                (expect (buffer-modified-p) :to-be nil)
+                (setq buffer-file-name nil)))
+            (expect (with-temp-buffer (insert-file-contents target) (buffer-string))
+                    :to-equal "edited text")
+            (expect 'message :to-have-been-called-with
+                    "Saved as root: %s" (abbreviate-file-name file)))
+        (delete-directory dir t)))))

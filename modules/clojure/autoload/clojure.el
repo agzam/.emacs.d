@@ -43,7 +43,7 @@
 (defun edn-string->json (edn-str)
   "Attempts to convert edn string to json using jet."
   (shell-command-to-string
-   (concat "echo '" edn-str "' | "
+   (concat "printf '%s' " (shell-quote-argument edn-str) " | "
            "jet --from edn --to json")))
 
 ;;;###autoload
@@ -122,7 +122,9 @@ convert from JSON."
       (map! :map cider-mode-map "C-c C-k" nil)
       (let ((buf (edit-indirect-region (region-beginning) (region-end) :display-buffer)))
         (with-current-buffer buf
-          (use-local-map cider-mode-map)
+          (use-local-map (let ((map (make-sparse-keymap)))
+                           (set-keymap-parent map cider-mode-map)
+                           map))
           (search-backward ":require")
           (sp-end-of-sexp)
           (newline-and-indent)
@@ -185,8 +187,8 @@ convert from JSON."
                (content (buffer-substring-no-properties (region-beginning) (region-end))))
           (delete-region beg end)
           (insert (replace-regexp-in-string
-                   "^\\s-*(comment\\b\\s-*\n?" ""
-                   (replace-regexp-in-string ")\\s-*$" "" content)))))
+                   "\\`\\s-*(comment\\b\\s-*\n?" ""
+                   (replace-regexp-in-string ")\\s-*\\'" "" content)))))
     (progn
       (unless (use-region-p)
         (unless (looking-at-p "(+\\|\\[+\\|{+")

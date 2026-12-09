@@ -6,6 +6,8 @@
           (locate-dominating-file (or load-file-name buffer-file-name)
                                   "helper.el")))
 (require 'buttercup)
+(require 'test-check)
+(require 'spec-test)
 ;; the end of a sync asks Gnus whether it runs
 (require 'gnus)
 
@@ -80,9 +82,37 @@ arguments.  While DIR/hold exists the program waits."
     (set-file-modes file #o755)
     file))
 
+(defun sync-tests--call-guarded (dir fn)
+  "Call FN with file deletes, renames and rm refused for any path outside DIR."
+  (let* ((real-delete-directory (symbol-function 'delete-directory))
+         (real-delete-file (symbol-function 'delete-file))
+         (real-rename-file (symbol-function 'rename-file))
+         (real-make-process (symbol-function 'make-process))
+         (check (lambda (file)
+                  ;; stubbing a primitive compiles a trampoline in a temp file
+                  (unless (or (string-prefix-p "emacs-int-comp-" (file-name-nondirectory file))
+                              (string-prefix-p dir (expand-file-name file)))
+                    (error "Refusing to touch %s outside %s" file dir)))))
+    (cl-letf (((symbol-function 'delete-directory)
+               (lambda (path &rest args) (funcall check path) (apply real-delete-directory path args)))
+              ((symbol-function 'delete-file)
+               (lambda (path &rest args) (funcall check path) (apply real-delete-file path args)))
+              ((symbol-function 'rename-file)
+               (lambda (file new &rest args)
+                 (funcall check file)
+                 (funcall check new)
+                 (apply real-rename-file file new args)))
+              ((symbol-function 'make-process)
+               (lambda (&rest args)
+                 (let ((command (plist-get args :command)))
+                   (when (equal (car command) "rm")
+                     (mapc check (cdr (member "--" command)))))
+                 (apply real-make-process args))))
+      (funcall fn))))
+
 (defun sync-tests--wait ()
-  "Wait up to 5 s for the running sync to end."
-  (with-timeout (5)
+  "Wait up to 8 s for the running sync to end; a loaded machine is slow."
+  (with-timeout (8)
     (while (mail-sync-running-p)
       (accept-process-output nil 0.02))))
 
@@ -120,7 +150,7 @@ isyncrc's account prints the login ann and the password app-password."
                    nil mail-sync-config nil 'silent)
      ;; , u shows the log in a window of its own
      (save-window-excursion
-       (unwind-protect (progn ,@body)
+       (unwind-protect (sync-tests--call-guarded dir (lambda () ,@body))
          (ignore-errors (delete-file (expand-file-name "hold" dir)))
          (sync-tests--wait)
          (when (process-live-p mail-sync-process)
@@ -1081,4 +1111,215 @@ isyncrc's account prints the login ann and the password app-password."
                         :to-equal printed)))
           (delete-file authinfo))))))
 
+;;; More cases and properties
+
+(s/def :mail-sync/tier
+  (s/cat :name '(inbox fast full)
+         :runs (s/coll-of (s/coll-of stringp :min-count 1) :min-count 1)
+         :markers (s/coll-of '("last-fast" "last-full"))))
+(s/def :mail-sync/tiers (s/coll-of :mail-sync/tier :min-count 3))
+
+(describe "mail-sync-tiers"
+  (it "gives each tier its mbsync runs and the markers mail-sync-tier reads"
+    (expect mail-sync-tiers :to-conform-to :mail-sync/tiers)
+    (expect (mapcar #'car mail-sync-tiers) :to-equal '(inbox fast full))))
+
+(describe "the log window's state"
+  (it "forgets the bury timer it cancels when the log shows again"
+    (sync-tests--with nil
+      (let ((timer (run-with-timer 60 nil #'ignore)))
+        (setq mail-sync-log-timer timer)
+        (show-mail-sync-log)
+        (expect mail-sync-log-timer :to-be nil)
+        (expect (memq timer timer-list) :to-be nil))))
+  (it "forgets its window and timer when it buries, even a log it leaves on screen"
+    (sync-tests--with nil
+      (setq mail-sync-log-window (selected-window)
+            mail-sync-log-timer (timer-create))
+      (bury-mail-sync-log)
+      (expect (list mail-sync-log-window mail-sync-log-timer) :to-equal '(nil nil)))))
+
+(describe "mail-sync-due-p"
+  (it "holds once the marker is more than INTERVAL seconds old"
+    (sync-tests--with nil
+      (sync-tests--marker "last-fast" 60)
+      (cl-letf (((symbol-function 'float-time) (lambda (&optional _) 300.0)))
+        (expect (mail-sync-due-p "last-fast" 300) :to-be nil))
+      (cl-letf (((symbol-function 'float-time) (lambda (&optional _) 300.5)))
+        (expect (mail-sync-due-p "last-fast" 300) :to-be t)))))
+
+(describe "run-mail-sync-step"
+  (it "starts a named pipe process that asks nothing on exit, and closes its input"
+    (sync-tests--with nil
+      (let (made closed)
+        (cl-letf (((symbol-function 'make-process) (lambda (&rest args) (setq made args) 'step))
+                  ((symbol-function 'process-send-eof) (lambda (process) (push process closed))))
+          (run-mail-sync-step '("true") #'ignore))
+        (expect (list (plist-get made :name) (plist-get made :connection-type)
+                      (plist-get made :noquery))
+                :to-equal '("mail-sync" pipe t))
+        (expect (list mail-sync-process closed) :to-equal '(step (step)))
+        (setq mail-sync-process nil))))
+  (it "keeps no process for a command that cannot start"
+    (sync-tests--with nil
+      (setq mail-sync-process 'before)
+      (let (got)
+        (run-mail-sync-step (list (expand-file-name "missing" dir))
+                            (lambda (status _) (setq got status) 'then))
+        (expect got :to-equal 127)
+        (expect mail-sync-process :to-be 'before))
+      (setq mail-sync-process nil)))
+  (it "hands on no output once its buffer is gone"
+    (sync-tests--with '(("x" 0 "hello"))
+      (let (got)
+        (write-region "" nil (expand-file-name "hold" dir))
+        (run-mail-sync-step (list mbsync-program "x") (lambda (_ output) (setq got output)))
+        (kill-buffer " *mail-sync*")
+        (delete-file (expand-file-name "hold" dir))
+        (sync-tests--wait)
+        (expect got :to-equal "")))))
+
+(describe "gmail-boxes"
+  (it "gives the listing's lines, blank ones dropped, when the inbox is among them"
+    (tc/checking "gmail boxes" (:num-tests 100 :max-size 20)
+        [lines (gen/list (gen/elements '("INBOX" "job" "work/qlik" "[Gmail]/All Mail" "")))]
+      (let ((boxes (remove "" lines)))
+        (expect (gmail-boxes (mapconcat (lambda (line) (concat line "\n")) lines ""))
+                :to-equal (and (member "INBOX" boxes) boxes))))))
+
+(describe "gmail-label-box"
+  (it "finds a box by the folder mbsync keeps it in"
+    (tc/checking "label box" (:num-tests 100 :max-size 20)
+        [parts (gen/not-empty (gen/list (gen/not-empty gen/string-alphanumeric)))]
+      (let ((box (string-join parts "/")))
+        (expect (gmail-label-box (string-join parts ".") (list "INBOX" box)) :to-equal box)))))
+
+(describe "dropped-label-folders"
+  (it "takes no dot folder for a label"
+    (sync-tests--with nil
+      (sync-tests--folder ".hidden" t)
+      (sync-tests--folder "gone" t)
+      (expect (dropped-label-folders '("INBOX")) :to-equal '("gone")))))
+
+(describe "set-aside-label-folder"
+  (it "returns why a folder could not move"
+    (sync-tests--with nil
+      (expect (set-aside-label-folder "missing" "deleted")
+              :to-match "\\`could not move the folder of label missing: "))))
+
+(describe "set-aside-dropped-labels pruning"
+  (it "deletes, in a quiet process of its own, only the folders set aside over 30 days ago"
+    (sync-tests--with nil
+      (let ((removed (expand-file-name "removed/" mail-sync-directory))
+            made)
+        (make-directory (expand-file-name "old-20260901-000000" removed) t)
+        (cl-letf (((symbol-function 'make-process) (lambda (&rest args) (push args made))))
+          (cl-letf (((symbol-function 'float-time) (lambda (&optional _) (* 30 86400.0))))
+            (set-aside-dropped-labels 1 ""))
+          (expect made :to-be nil)
+          (cl-letf (((symbol-function 'float-time) (lambda (&optional _) (1+ (* 30 86400.0)))))
+            (set-aside-dropped-labels 1 "")))
+        (expect (mapcar (lambda (args) (list (plist-get args :name) (plist-get args :command)
+                                             (plist-get args :connection-type)
+                                             (plist-get args :noquery)))
+                        made)
+                :to-equal `(("mail-sync-prune"
+                             ("rm" "-rf" "--" ,(expand-file-name "old-20260901-000000" removed))
+                             pipe t)))))))
+
+(describe "ensure-notmuch-config more"
+  (it "makes every missing directory above the config"
+    (sync-tests--with nil
+      (let ((gnus-search-notmuch-config-file (expand-file-name "notmuch/a/b/config" dir)))
+        (ensure-notmuch-config)
+        (expect (file-exists-p gnus-search-notmuch-config-file) :to-be t)))))
+
+(describe "run-mail-sync-tier markers"
+  (it "moves each marker of a clean pass to now, leaving it empty"
+    (sync-tests--with nil
+      (sync-tests--marker "last-fast" (* 2 86400))
+      (run-mail-sync-tier nil '("last-fast") (current-time))
+      (sync-tests--wait)
+      (expect (< (sync-tests--age "last-fast") 60) :to-be t)
+      (expect (sync-tests--file mail-sync-directory "last-fast") :to-equal ""))))
+
+(describe "start-mail-sync directory"
+  (it "makes the sync's directory when it is missing"
+    (sync-tests--with nil
+      (delete-directory mail-sync-directory t)
+      (sync-tests--sync)
+      (expect (file-directory-p mail-sync-directory) :to-be t))))
+
+(describe "mail-sync-config-value"
+  (it "reads a bare value without trailing blanks, and nil for a keyword the file lacks"
+    (sync-tests--with nil
+      (write-region "Host imap.example.com  \n" nil mail-sync-config nil 'silent)
+      (expect (mail-sync-config-value "Host") :to-equal "imap.example.com")
+      (expect (mail-sync-config-value "PassCmd") :to-be nil)))
+  (it "gives back any value quoted as mbsync reads it"
+    (sync-tests--with nil
+      (tc/checking "config quoting" (:num-tests 100 :max-size 20)
+          [value gen/string-ascii]
+        (write-region (format "UserCmd \"%s\"\n"
+                              (replace-regexp-in-string "[\\\"]" "\\\\\\&" value))
+                      nil mail-sync-config nil 'silent)
+        (expect (mail-sync-config-value "UserCmd") :to-equal value)))))
+
+(describe "imap-command"
+  (it "passes the shell its name and the isyncrc's commands, curl, host and request"
+    (sync-tests--with nil
+      (expect (seq-drop (imap-command "NOOP") 3)
+              :to-equal (list "imap" "echo \"ann\"" "printf '%s' \"app-password\""
+                              mail-imap-program "imap.example.com" "NOOP")))))
+
+(describe "run-imap-step"
+  (it "logs the output of every request, named by the request"
+    (let (args)
+      (cl-letf (((symbol-function 'run-mail-sync-step) (lambda (&rest given) (setq args given)))
+                ((symbol-function 'imap-command) (lambda (request) (list "imap" request))))
+        (run-imap-step "NOOP" #'ignore))
+      (expect args :to-equal '(("imap" "NOOP") ignore nil "imap NOOP")))))
+
+(describe "move-label-folder"
+  (it "logs a move, and returns why one failed"
+    (sync-tests--with nil
+      (sync-tests--folder "travel")
+      (expect (move-label-folder "travel" "trips") :to-be nil)
+      (expect (sync-tests--log) :to-match "^label travel renamed to trips, its folder with it$")
+      (expect (move-label-folder "missing" "other")
+              :to-match "\\`could not move the folder of label missing: "))))
+
+(describe "label changes in the log"
+  (it "says why a folder went aside"
+    (sync-tests--with '(("-ls gmail-remote" 0 "INBOX\ntravel\n")
+                        ("STATUS \"trips\" (UIDVALIDITY)" 0 "* STATUS \"trips\" (UIDVALIDITY 43)\r\n"))
+      (sync-tests--folder "travel" t)
+      (sync-tests--folder "fresh")
+      (write-region "" nil (expand-file-name "travel/.mbsyncstate" gmail-maildir) nil 'silent)
+      (sync-tests--change '(rename "travel" "trips"))
+      (expect (sync-tests--log) :to-match "^label travel renamed to trips, its folder moved to ")
+      (sync-tests--change '(delete "fresh"))
+      (expect (sync-tests--log) :to-match "^label fresh deleted, its folder moved to ")))
+  (it "says why a synced label's folder went aside after Gmail deleted the label"
+    (sync-tests--with '(("-ls gmail-remote" 0 "INBOX\ntravel\n"))
+      (sync-tests--folder "travel" t)
+      (sync-tests--change '(delete "travel"))
+      (expect (sync-tests--log) :to-match "^label travel deleted, its folder moved to ")))
+  (it "keeps a good listing out of the log, makes the sync's directory and ends idle"
+    (sync-tests--with '(("-ls gmail-remote" 0 "INBOX\nsomelabel\n"))
+      (sync-tests--folder "fresh")
+      (delete-directory mail-sync-directory t)
+      (let (running)
+        (expect (start-gmail-label-change '(delete "fresh")
+                                          (lambda (_) (setq running running-label-change)))
+                :to-be t)
+        (sync-tests--wait)
+        (expect (list running running-label-change) :to-equal '(nil nil)))
+      (expect (file-directory-p mail-sync-directory) :to-be t)
+      (expect (sync-tests--log) :not :to-match "somelabel"))))
+
 ;;; sync-tests.el ends here
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

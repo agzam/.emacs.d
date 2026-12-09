@@ -56,15 +56,24 @@
   (it "rewires shell-pop-shell-type to the chosen shell"
     (spy-on 'completing-read :and-return-value "ghostel")
     (shell-pop-choose)
-    (expect (car shell-pop-shell-type) :to-equal "ghostel")
-    (expect (cadr shell-pop-shell-type) :to-equal "*ghostel*")
+    (expect shell-pop-shell-type
+            :to-equal '("ghostel" "*ghostel*" (lambda () (ghostel))))
+    (expect 'completing-read :to-have-been-called-with
+            "Shell: " '(ghostel eshell))
     (expect 'shell-pop :to-have-been-called))
 
   (it "builds an eshell entry for the eshell choice"
     (spy-on 'completing-read :and-return-value "eshell")
     (shell-pop-choose)
-    (expect (car shell-pop-shell-type) :to-equal "eshell")
-    (expect (cadr shell-pop-shell-type) :to-equal "*eshell*")))
+    (expect shell-pop-shell-type
+            :to-equal '("eshell" "*eshell*" (lambda () (eshell))))
+    (expect 'shell-pop :to-have-been-called-with nil))
+
+  (it "loads shell-pop for its setter before rewiring"
+    (spy-on 'completing-read :and-return-value "eshell")
+    (spy-on 'require :and-call-through)
+    (shell-pop-choose)
+    (expect 'require :to-have-been-called-with 'shell-pop)))
 
 (describe "insert-current-filename"
   (it "inserts the file behind the selected window's buffer"
@@ -82,6 +91,22 @@
         (with-current-buffer file-buf
           (setq buffer-file-name nil))
         (kill-buffer file-buf))))
+
+  (it "inserts the dired entry at point when the window shows dired"
+    (let ((dired-buf (generate-new-buffer " *filename-dired*")))
+      (unwind-protect
+          (progn
+            (with-current-buffer dired-buf
+              (setq major-mode 'dired-mode))
+            (with-temp-buffer
+              (setq major-mode 'minibuffer-mode)
+              (cl-letf (((symbol-function 'window-buffer)
+                         (lambda (&optional _w) dired-buf))
+                        ((symbol-function 'dired-get-filename)
+                         (lambda (&rest _) "/tmp/entry.txt")))
+                (insert-current-filename))
+              (expect (buffer-string) :to-equal "/tmp/entry.txt")))
+        (kill-buffer dired-buf))))
 
   (it "does nothing outside the minibuffer"
     (with-temp-buffer

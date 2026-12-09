@@ -12,12 +12,12 @@
                         (point)))
                (_ (re-search-forward "\\(https://\\(?:redd\\.it\\|reddit\\.com\\).*\\|/r/[^/]+/comments/.*\"\\)"
                                      bound :no-error))
-               (lnk (match-string-no-properties 0))
+               (lnk (string-remove-suffix "\"" (match-string-no-properties 0)))
                (url (if (string-match-p "https://.*" lnk)
                         lnk
                       (format "https://old.reddit.com%s" lnk))))
      (kill-new url)
-     (message url)
+     (message "%s" url)
      url)))
 
 ;;;###autoload
@@ -42,7 +42,7 @@
                     bound :no-error))
                 (url (match-string-no-properties 1)))
       (kill-new url)
-      (message url)
+      (message "%s" url)
       url)))
 
 ;;;###autoload

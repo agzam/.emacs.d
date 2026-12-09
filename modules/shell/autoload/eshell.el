@@ -150,16 +150,16 @@ listen_on unix:/tmp/kitty_sock"
       (concat
        "kitten @ --to unix:%1$s "
        "launch --type=tab "
-       "--cwd '%3$s' "
+       "--cwd %3$s "
        (when keep-tab? "--hold ")
-       "/bin/zsh -i -c '%2$s "
-       (unless keep-tab? (concat " 2>&1 | tee " tmpf))
-       (when keep-tab? "; exec zsh")
-       "' "
+       "/bin/zsh -i -c %2$s "
        (unless no-focus? "&& kitten @ --to unix:%1$s focus-window"))
       ksock
-      cmd
-      (eshell/pwd)))
+      (shell-quote-argument
+       (concat cmd " "
+               (unless keep-tab? (concat " 2>&1 | tee " (shell-quote-argument tmpf)))
+               (when keep-tab? "; exec zsh")))
+      (shell-quote-argument (eshell/pwd))))
     (eshell-add-input-to-history cmd)
     (eshell-reset)
     (unless keep-tab?

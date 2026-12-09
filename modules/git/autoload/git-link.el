@@ -64,7 +64,7 @@
                      repo))
              (ssh-url (format "git@%s:%s/%s.git" domain user repo)))
         (kill-new ssh-url)
-        (message ssh-url))
+        (message "%s" ssh-url))
     (error "Invalid HTTPS URL format")))
 
 ;;; browse-at-remote wrappers (bindings-tree names; Doom's +vc/* lineage)

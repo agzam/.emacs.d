@@ -96,6 +96,10 @@ The bare name is what `get-buffer' and friends accept; the printed
             (select-window (get-buffer-window "*Diff*")))
         (message "Buffer has no file!")))))
 
+;; the lets below must stay dynamic before ibuffer or the sidebar loads
+(defvar ibuffer-jump-offer-only-visible-buffers)
+(defvar ibuffer-sidebar-pop-to-sidebar-on-toggle-open)
+
 ;;;###autoload
 (defun ibuffer-sidebar-jump ()
   "Find ibuffer-sidebar window and jump to the line listing current buffer."

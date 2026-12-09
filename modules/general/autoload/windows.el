@@ -13,8 +13,8 @@ window."
 
 (defun toggle-window-divider ()
   (interactive)
-  (setf right-divider-width (if window-divider-mode 1 6))
-  (setf left-divider-width (if window-divider-mode 1 6))
+  (setf window-divider-default-right-width (if window-divider-mode 1 6))
+  (setf window-divider-default-bottom-width (if window-divider-mode 1 6))
   (window-divider-mode 'toggle))
 
 

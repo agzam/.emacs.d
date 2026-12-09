@@ -9,13 +9,14 @@
     (require 'ox-clip)
     (cond ((featurep :system 'macos)
            (shell-command-on-region
-            (point-min) (point-max) ox-clip-osx-cmd))
+            (point-min) (point-max) (ox-clip-get-command ox-clip-osx-cmd)))
           ((featurep :system 'linux)
-           (let ((html (buffer-string)))
-             (with-temp-file (make-temp-file "ox-clip-md" nil ".html")
-               (insert html))
+           (let ((file (make-temp-file "ox-clip-md" nil ".html" (buffer-string))))
              (apply #'start-process "ox-clip" "*ox-clip*"
-                    (split-string ox-clip-linux-cmd " ")))))))
+                    (split-string-and-unquote
+                     (format-spec (ox-clip-get-command ox-clip-linux-cmd)
+                                  `((?f . ,file)))
+                     " ")))))))
 
 ;;;###autoload
 (defun org-export-to-clipboard-as-rich-text (beg end)

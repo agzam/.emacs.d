@@ -6,6 +6,7 @@
           (locate-dominating-file (or load-file-name buffer-file-name)
                                   "helper.el")))
 (require 'buttercup)
+(require 'test-check)
 
 ;; live.el's top-level (require 'consult) must no-op in the batch tier;
 ;; the specs stub the consult calls the command makes
@@ -115,6 +116,10 @@
       (expect (substring-no-properties (mail-live-candidate (live-tests--thread) "q"))
               :to-equal (concat "   Today, 17:59     Ann, Bob, Cy" (make-string 12 ?\s)
                                 " 2/3 Release plan"))))
+  (it "leaves the authors and subject blank when notmuch gives none"
+    (cl-letf (((symbol-function 'mail-live-date) (lambda (_) "Today, 17:59")))
+      (expect (substring-no-properties (mail-live-candidate '(:thread "t" :timestamp 0 :total 1) "q"))
+              :to-equal (concat "   Today, 17:59     " (make-string 24 ?\s) " "))))
   (it "leaves the count off a thread of one message"
     (cl-letf (((symbol-function 'mail-live-date) (lambda (_) "Today, 17:59")))
       (expect (mail-live-candidate (live-tests--thread :matched 1 :total 1) "q")
@@ -171,7 +176,20 @@
              (live-tests--thread :query '("id:\"odd id@x\" id:\"say \"\"hi\"\"@x\"" nil)))
             :to-equal '("<odd id@x>" "<say \"hi\"@x>")))
   (it "reads nothing from a thread notmuch gave no query"
-    (expect (mail-live-message-ids (live-tests--thread)) :to-be nil)))
+    (expect (mail-live-message-ids (live-tests--thread)) :to-be nil))
+  (it "reads back every id of the queries notmuch writes, quoted or not"
+    (tc/checking "message ids" (:num-tests 100 :max-size 12)
+        [queries (gen/list (gen/list (gen/fmap (lambda (chars) (apply #'string chars))
+                                               (gen/not-empty (gen/list (gen/elements '(?a ?@ ?. ?\s ?\( ?\) ?\" ?x)))))))]
+      (let ((encoded (mapcar (lambda (ids)
+                               (and ids (mapconcat (lambda (id)
+                                                     (if (string-match-p "[ (\"]" id)
+                                                         (concat "id:\"" (string-replace "\"" "\"\"" id) "\"")
+                                                       (concat "id:" id)))
+                                                   ids " ")))
+                             queries)))
+        (expect (mail-live-message-ids (list :thread "t" :query encoded))
+                :to-equal (mapcar (lambda (id) (concat "<" id ">")) (apply #'append queries)))))))
 
 (describe "mail-live-candidates"
   (it "makes one candidate per thread line and drops the rest"
@@ -265,14 +283,15 @@
                                  "Subject: =?UTF-8?Q?Caf=C3=A9_plan?="
                                  "Message-ID: <1@x>"
                                  ""
-                                 "The plan, as posted.")
+                                 "The plan, as posted."
+                                 "Date: in the body")
             (let ((text (mail-live-preview-text file)))
               (expect (substring-no-properties text)
                       :to-equal (concat "From: Ann <ann@example.com>\n"
                                         "To: Bob <bob@example.com>\n"
                                         "Cc: Cy <cy@example.com>, Di <di@example.com>\n"
                                         "Subject: Café plan\n"
-                                        "\nThe plan, as posted."))
+                                        "\nThe plan, as posted.\nDate: in the body"))
               (expect (get-text-property 0 'face text) :to-be 'gnus-header-name)))
         (delete-directory dir t))))
   (it "renders an HTML message as the thread view does"
@@ -294,6 +313,20 @@
               (expect body :to-match "\\`Agreed\\.")
               (expect body :to-match "^> The plan\\.")
               (expect body :not :to-match "<p>")))
+        (delete-directory dir t))))
+  (it "renders a message as the group of its folder"
+    (let* ((dir (file-name-as-directory (make-temp-file "live-tests" t)))
+           (gmail-maildir dir)
+           (news-maildir (concat dir "news/"))
+           (gnus-secondary-select-methods `((nnmaildir "gmail" (directory ,dir))))
+           (file (concat dir "kids/cur/1.x:2,")))
+      (unwind-protect
+          (progn
+            (live-tests--message file "From: Ann <ann@example.com>" "" "body")
+            (spy-on 'mail-render-message :and-return-value "rendered")
+            (mail-live-preview-text file)
+            (expect (cadr (spy-calls-args-for 'mail-render-message 0))
+                    :to-equal "nnmaildir+gmail:kids"))
         (delete-directory dir t)))))
 
 (describe "mail-live-preview-buffer"
@@ -307,6 +340,18 @@
               (expect buffer-read-only :to-be t)
               (expect (point) :to-be 1))
           (kill-buffer buffer)))))
+  (it "replaces what the preview showed before, and wraps lines"
+    (let ((files '("/m/1.x" "/m/2.x")))
+      (cl-letf (((symbol-function 'mail-live-newest-file) (lambda (&rest _) (pop files)))
+                ((symbol-function 'mail-live-preview-text) (lambda (file) (concat "text of " file))))
+        (let ((buffer (mail-live-preview-buffer (live-tests--thread) "q")))
+          (unwind-protect
+              (progn
+                (mail-live-preview-buffer (live-tests--thread) "q")
+                (with-current-buffer buffer
+                  (expect (buffer-string) :to-equal "text of /m/2.x")
+                  (expect visual-line-mode :to-be-truthy)))
+            (kill-buffer buffer))))))
   (it "says so when the message left the store"
     (cl-letf (((symbol-function 'mail-live-newest-file) #'ignore))
       (let ((buffer (mail-live-preview-buffer (live-tests--thread) "q")))
@@ -320,12 +365,15 @@
     (save-window-excursion
       (delete-other-windows)
       (let* ((origin (selected-window))
+             (origin-buffer (window-buffer origin))
              (beside (split-window-right))
              (shown (generate-new-buffer " *live-tests shown*"))
              (preview (generate-new-buffer " *live-tests preview*")))
         (unwind-protect
             (progn
               (set-window-buffer beside shown)
+              (set-window-prev-buffers beside (list (list origin-buffer 1 1)))
+              (set-window-next-buffers beside (list origin-buffer))
               (cl-letf (((symbol-function 'minibuffer-selected-window) (lambda () origin))
                         ((symbol-function 'mail-live-preview-buffer) (lambda (&rest _) preview)))
                 (let ((state (mail-live-preview-state))
@@ -334,7 +382,9 @@
                   (expect (list (window-buffer origin) (window-buffer beside))
                           :to-equal (list before preview))
                   (funcall state 'exit nil)
-                  (expect (window-buffer beside) :to-be shown))))
+                  (expect (window-buffer beside) :to-be shown)
+                  (expect (mapcar #'car (window-prev-buffers beside)) :to-equal (list origin-buffer))
+                  (expect (window-next-buffers beside) :to-equal (list origin-buffer)))))
           (kill-buffer shown)
           (when (buffer-live-p preview)
             (kill-buffer preview))))))
@@ -365,6 +415,13 @@
             (expect (get-buffer mail-live-preview-name) :to-be-truthy)
             (funcall state 'exit nil)
             (expect (get-buffer mail-live-preview-name) :to-be nil))))))
+  (it "takes the selected window as the origin outside a minibuffer"
+    (save-window-excursion
+      (delete-other-windows)
+      (cl-letf (((symbol-function 'minibuffer-selected-window) #'ignore))
+        (expect (mail-live-preview-window) :to-be (selected-window))
+        (let ((beside (split-window-right)))
+          (expect (mail-live-preview-window) :to-be beside)))))
   (it "previews nothing for a line that carries no thread"
     (save-window-excursion
       (delete-other-windows)
@@ -540,8 +597,9 @@
               :to-equal '(collection mail-live-command
                                      (:transform (transform mail-live-candidates))))
       (expect (list (plist-get props :category) (plist-get props :require-match)
-                    (plist-get props :sort) (functionp (plist-get props :state)))
-              :to-equal '(mail-thread t nil t))
+                    (plist-get props :sort) (functionp (plist-get props :state))
+                    (plist-get props :prompt))
+              :to-equal '(mail-thread t nil t "Search mail: "))
       ;; the line's own query, not the last one sent
       (expect opened :to-equal '("0000000000000abc" "from:ann"))))
   (it "reads nothing when the search is left without a pick"
@@ -699,6 +757,7 @@ Each line keeps its properties and is the line's tabulated-list id."
           (spy-on 'mail-label-tables :and-call-fake (lambda () now))
           (mail-live-draw-labels)
           (expect (live-tests--shown-labels) :to-equal '("  job   kids  " " "))
+          (expect (get-text-property (point-min) 'display) :to-be nil)
           (expect (buffer-modified-p) :to-be nil))))))
 
 (describe "mail-live-line-at-point"
@@ -724,5 +783,9 @@ Each line keeps its properties and is the line's tabulated-list id."
           (run-on-mail-live-line #'forward-mail))
         (expect opened :to-equal "abc")
         (expect called :to-be t)))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:
 
 ;;; live-tests.el ends here

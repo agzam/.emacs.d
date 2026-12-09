@@ -7,6 +7,8 @@
                                   "helper.el")))
 (require 'buttercup)
 (require 'cl-lib)
+(require 'test-check)
+(require 'spec-test)
 
 (load-module-file "scripts/elpaca-update-report.el")
 
@@ -18,6 +20,33 @@
 (unless (fboundp 'elpaca--url) (defun elpaca--url (_e) nil))
 (unless (fboundp 'elpaca<-id) (defun elpaca<-id (_e) nil))
 (unless (fboundp 'elpaca<-current-step) (defun elpaca<-current-step (_e) nil))
+(unless (fboundp 'elpaca<-status) (defun elpaca<-status (_e) nil))
+
+(defmacro elpaca-update-report-tests--with-queue (queue &rest body)
+  "Run BODY with `elpaca--queued' answering QUEUE, leaving it unbound after."
+  (declare (indent 1))
+  `(let ((bound (fboundp 'elpaca--queued)))
+     (unwind-protect
+         (cl-letf (((symbol-function 'elpaca--queued) (lambda () ,queue)))
+           ,@body)
+       (unless bound (fmakunbound 'elpaca--queued)))))
+
+(defun elpaca-update-report-tests--fake-clone (head &optional files)
+  "Make a temp dir whose .git/HEAD holds HEAD, plus FILES, an alist (NAME . TEXT)."
+  (let ((dir (file-name-as-directory (file-truename (make-temp-file "eur-fake" t)))))
+    (make-directory (expand-file-name ".git" dir))
+    (write-region head nil (expand-file-name ".git/HEAD" dir) nil 'silent)
+    (pcase-dolist (`(,name . ,text) files)
+      (write-region text nil (expand-file-name name (expand-file-name ".git" dir)) nil 'silent))
+    dir))
+
+(defun elpaca-update-report-tests--slurp (file)
+  "FILE's contents."
+  (with-temp-buffer (insert-file-contents file) (buffer-string)))
+
+(defun elpaca-update-report-tests--session (name char n)
+  "A persistent-log session NAME with a body of N CHARs: 29 + N bytes for a two-char NAME."
+  (concat "===== update session " name " [x]\n" (make-string n char) "\n"))
 
 (defun elpaca-update-report-tests--git (dir &rest args)
   "Run git ARGS in DIR, discarding output."
@@ -454,9 +483,10 @@ Return a plist (:dir DIR :revs (SHA...)) with revs oldest-first."
               (write-region (point-min) (point-max) f nil 'silent))
             (elpaca-update-report--trim-log f 300)
             (let ((out (with-temp-buffer (insert-file-contents f) (buffer-string))))
-              (expect out :to-match "older sessions trimmed")
+              (expect out :to-match "\\`===== \\[older sessions trimmed")
               (expect out :to-match "S3")
               (expect out :not :to-match "S1")
+              (expect out :not :to-match "S2")
               (expect out :to-match "^===== update session S")))
         (delete-file f))))
   (it "leaves a single oversized session intact (a session is atomic)"
@@ -480,4 +510,343 @@ Return a plist (:dir DIR :revs (SHA...)) with revs oldest-first."
                     :to-equal "big\n"))
         (delete-file f)))))
 
-;;; tests/scripts/elpaca-update-report-tests.el ends here
+(describe "elpaca-update-report--head on hand-made .git dirs"
+  (it "matches the whole ref name in packed-refs"
+    (let ((dir (elpaca-update-report-tests--fake-clone
+                "ref: refs/heads/main\n"
+                '(("packed-refs" . "# pack-refs\naaaa refs/heads/main-old\nbbbb refs/heads/main\n")))))
+      (unwind-protect
+          (expect (elpaca-update-report--head dir) :to-equal "bbbb")
+        (delete-directory dir t))))
+  (it "is nil for a ref neither loose nor packed"
+    (let ((dir (elpaca-update-report-tests--fake-clone
+                "ref: refs/heads/none\n" '(("packed-refs" . "aaaa refs/heads/main\n")))))
+      (unwind-protect
+          (expect (elpaca-update-report--head dir) :to-be nil)
+        (delete-directory dir t)))))
+
+(describe "elpaca-update-report-snapshot"
+  (it "maps each queued package's source dir to its HEAD, once per dir"
+    (let ((one (elpaca-update-report-tests--fake-clone "1111\n"))
+          (two (elpaca-update-report-tests--fake-clone "2222\n"))
+          (bare (file-truename (make-temp-file "eur-bare" t))))
+      (unwind-protect
+          (elpaca-update-report-tests--with-queue
+              '((a . ea) (a-extras . eb) (b . ec) (local . ed) (odd . ee))
+            (cl-letf (((symbol-function 'elpaca<-source-dir)
+                       (lambda (e)
+                         (pcase e
+                           ((or 'ea 'eb) one) ('ec two) ('ed bare)
+                           (_ (error "No source dir"))))))
+              (let ((snapshot (elpaca-update-report-snapshot)))
+                (expect (hash-table-count snapshot) :to-equal 2)
+                (expect (gethash one snapshot) :to-equal "1111")
+                (expect (gethash two snapshot) :to-equal "2222"))))
+        (dolist (dir (list one two bare)) (delete-directory dir t))))))
+
+(describe "elpaca-update-report--url"
+  (it "returns elpaca's URL for the package"
+    (cl-letf (((symbol-function 'elpaca--url) (lambda (e) (and (eq e 'e) "https://x/y"))))
+      (expect (elpaca-update-report--url 'e) :to-equal "https://x/y")))
+  (it "is nil for a recipe elpaca has no URL for"
+    (cl-letf (((symbol-function 'elpaca--url) (lambda (_e) (error "Not a git recipe"))))
+      (expect (elpaca-update-report--url 'e) :to-be nil))))
+
+(describe "elpaca-update-report--render exact output"
+  (let (dir revs)
+    (before-each
+      (let ((repo (elpaca-update-report-tests--repo
+                   '("add one" "add two" "add three" "add four"))))
+        (setq dir (plist-get repo :dir) revs (plist-get repo :revs))))
+    (after-each (delete-directory dir t))
+
+    (it "prints the range, the commits and the remainder, one per line"
+      (let* ((process-environment (cons "ELPACA_UPDATE_LOG_LIMIT=2" process-environment))
+             (elpaca-update-report-color nil)
+             (old (nth 0 revs)) (new (nth 3 revs)))
+        (expect (elpaca-update-report--render dir "https://github.com/a/b" old new)
+                :to-match
+                (concat "\\`    " (substring old 0 8) "\\.\\." (substring new 0 8)
+                        "  3 commits  https://github\\.com/a/b/compare/" old "\\.\\.\\." new "\n"
+                        "      [0-9a-f]+ add four ([^)\n]+)\n"
+                        "      [0-9a-f]+ add three ([^)\n]+)\n"
+                        "      … 1 more\\'"))))
+
+    (it "lists every commit when the limit is 0, with no URL and no remainder"
+      (let* ((process-environment (cons "ELPACA_UPDATE_LOG_LIMIT=0" process-environment))
+             (elpaca-update-report-color nil)
+             (old (nth 0 revs)) (new (nth 3 revs)))
+        (expect (elpaca-update-report--render dir nil old new)
+                :to-match
+                (concat "\\`    " (substring old 0 8) "\\.\\." (substring new 0 8) "  3 commits\n"
+                        "      [0-9a-f]+ add four ([^)\n]+)\n"
+                        "      [0-9a-f]+ add three ([^)\n]+)\n"
+                        "      [0-9a-f]+ add two ([^)\n]+)\\'"))))
+
+    (it "shows one commit under a limit of 1"
+      (let* ((process-environment (cons "ELPACA_UPDATE_LOG_LIMIT=1" process-environment))
+             (elpaca-update-report-color nil)
+             (old (nth 0 revs)) (new (nth 3 revs)))
+        (expect (elpaca-update-report--render dir nil old new)
+                :to-match
+                (concat "\\`    " (substring old 0 8) "\\.\\." (substring new 0 8) "  3 commits\n"
+                        "      [0-9a-f]+ add four ([^)\n]+)\n"
+                        "      … 2 more\\'"))))
+
+    (it "says 1 commit, without a remainder line, when all of one commit shows"
+      (let* ((process-environment (cons "ELPACA_UPDATE_LOG_LIMIT=1" process-environment))
+             (elpaca-update-report-color nil)
+             (old (nth 2 revs)) (new (nth 3 revs)))
+        (expect (elpaca-update-report--render dir nil old new "")
+                :to-match
+                (concat "\\`" (substring old 0 8) "\\.\\." (substring new 0 8) "  1 commit\n"
+                        "  [0-9a-f]+ add four ([^)\n]+)\\'"))))
+
+    (it "paints the range and lets git paint each commit when color is on"
+      (let* ((elpaca-update-report-color t)
+             (old (nth 0 revs)) (new (nth 3 revs))
+             (lines (split-string (elpaca-update-report--render dir nil old new) "\n")))
+        (expect (car lines)
+                :to-equal (concat "    " (string 27) "[33m" (substring old 0 8) ".."
+                                  (substring new 0 8) (string 27) "[0m  3 commits"))
+        (expect (cadr lines) :to-match (concat "\\`      " (string 27) "\\[33m[0-9a-f]+"))))
+
+    (it "follows the count and limit rules for any pair of revisions"
+      (tc/checking "render rules" (:num-tests 30)
+          [i (gen/choose 0 3) j (gen/choose 0 3) limit (gen/choose 0 5)]
+        (let* ((process-environment
+                (cons (format "ELPACA_UPDATE_LOG_LIMIT=%d" limit) process-environment))
+               (elpaca-update-report-color nil)
+               (out (elpaca-update-report--render dir nil (nth i revs) (nth j revs)))
+               (n (abs (- j i)))
+               (shown (if (zerop limit) n (min limit n))))
+          (if (= i j)
+              (expect out :to-be nil)
+            (let ((lines (split-string out "\n")))
+              (expect (length lines) :to-equal (+ 1 shown (if (< shown n) 1 0)))
+              (expect (car lines)
+                      :to-match (concat "  " (if (< j i) "rolled back " "")
+                                        (number-to-string n)
+                                        (if (= n 1) " commit\\'" " commits\\'")))
+              ;; newest commit of the range comes first; subjects are "add one".."add four"
+              (expect (cadr lines)
+                      :to-match (nth (max i j) '("one" "two" "three" "four")))
+              (expect (car (last lines))
+                      :to-match (if (< shown n)
+                                    (format "\\`      … %d more\\'" (- n shown))
+                                  "\\`      [0-9a-f]+ add ")))))))))
+
+(describe "elpaca-update-report-batcher width"
+  (it "defaults to 72 columns"
+    (expect (cdr (elpaca-update-report-batcher)) :to-equal 72))
+  (it "keeps a line that fills the width exactly"
+    (let ((b (elpaca-update-report-batcher 14)) out)
+      (let ((emit (lambda (fmt &rest args) (push (apply #'format fmt args) out))))
+        (elpaca-update-report-note b emit "aa")
+        (elpaca-update-report-note b emit "bb")
+        (elpaca-update-report-flush b emit)
+        (expect out :to-equal '("pulled: aa, bb")))))
+  (it "counts the separator toward the width"
+    (let ((b (elpaca-update-report-batcher 13)) out)
+      (let ((emit (lambda (fmt &rest args) (push (apply #'format fmt args) out))))
+        (elpaca-update-report-note b emit "aa")
+        (elpaca-update-report-note b emit "bb")
+        (elpaca-update-report-flush b emit)
+        (expect (nreverse out) :to-equal '("pulled: aa" "pulled: bb")))))
+  (it "packs names in order into lines that fit, each as full as it can be"
+    (tc/checking "batcher packing" (:num-tests 100 :max-size 15)
+        [names (gen/list (gen/not-empty gen/string-alphanumeric))
+         width (gen/choose 10 40)]
+      (let ((b (elpaca-update-report-batcher width)) out)
+        (let ((emit (lambda (fmt &rest args) (push (apply #'format fmt args) out))))
+          (dolist (name names) (elpaca-update-report-note b emit name))
+          (elpaca-update-report-flush b emit))
+        (let* ((lines (nreverse out))
+               (groups (mapcar (lambda (l) (split-string (string-remove-prefix "pulled: " l) ", "))
+                               lines)))
+          (expect (apply #'append groups) :to-equal names)
+          (dolist (l lines) (expect (string-prefix-p "pulled: " l) :to-be t))
+          (cl-loop for l in lines for g in groups
+                   do (expect (or (<= (length l) width) (= 1 (length g))) :to-be t))
+          ;; the next line's first name would not have fit on this one
+          (cl-loop for (l next) on lines while next
+                   do (expect (< width (+ (length l) 2 (length (car (split-string (string-remove-prefix "pulled: " next) ", ")))))
+                              :to-be t)))))))
+
+(describe "elpaca-update-report-flush-stale boundaries"
+  (it "flushes once the silence equals the interval"
+    (let ((b (elpaca-update-report-batcher)) out)
+      (elpaca-update-report-note b #'ignore "aa")
+      (elpaca-update-report-flush-stale b (lambda (fmt &rest args) (push (apply #'format fmt args) out))
+                                        100.0 5 105.0)
+      (expect out :to-equal '("pulled: aa"))))
+  (it "honors an interval longer than the default"
+    (let ((b (elpaca-update-report-batcher)) out)
+      (elpaca-update-report-note b #'ignore "aa")
+      (elpaca-update-report-flush-stale b (lambda (&rest _) (push t out)) 100.0 5 103.0)
+      (expect out :to-be nil)))
+  (it "defaults the interval to 2 seconds"
+    (let ((b (elpaca-update-report-batcher)) out)
+      (elpaca-update-report-note b #'ignore "aa")
+      (elpaca-update-report-flush-stale b (lambda (&rest _) (push t out)) 100.0 nil 102.0)
+      (expect out :to-equal '(t)))))
+
+(describe "elpaca-update-report-pending"
+  (it "lists queued packages not yet finished or failed, in queue order"
+    (elpaca-update-report-tests--with-queue '((a . ea) (b . eb) (c . ec) (d . ed))
+      (cl-letf (((symbol-function 'elpaca<-status)
+                 (lambda (e) (alist-get e '((ea . finished) (eb . building)
+                                            (ec . failed) (ed . queued))))))
+        (expect (elpaca-update-report-pending) :to-equal '((b . building) (d . queued))))))
+  (it "is nil without elpaca"
+    (expect (fboundp 'elpaca--queued) :to-be nil)
+    (expect (elpaca-update-report-pending) :to-be nil)))
+
+(s/def :elpaca/pending-entry
+  (s/with-gen
+   (lambda (x) (and (consp x) (symbolp (car x)) (symbolp (cdr x))))
+   (lambda ()
+     (gen/fmap (lambda (v) (cons (intern (aref v 0)) (aref v 1)))
+               (gen/tuple (gen/not-empty gen/string-alphanumeric)
+                          (gen/elements '(queued cloning building blocked)))))))
+(s/def :elpaca/pending (s/coll-of :elpaca/pending-entry :kind listp))
+
+(s/fdef elpaca-update-report-format-pending
+  :args (s/cat :pending :elpaca/pending :limit (s/? (s/int-in 1 9)))
+  :ret stringp
+  ;; shows min(n, limit) entries and counts the rest
+  :fn (lambda (%)
+        (let* ((args (plist-get % :args))
+               (n (length (plist-get args :pending)))
+               (limit (or (plist-get args :limit) 6))
+               (ret (plist-get % :ret)))
+          (and (= (min n limit) (cl-count ?= ret))
+               (if (< limit n)
+                   (string-suffix-p (format ", … +%d more" (- n limit)) ret)
+                 (not (string-search "more" ret)))))))
+
+(describe "elpaca-update-report-format-pending limits"
+  (it "shows 6 entries by default"
+    (expect (elpaca-update-report-format-pending
+             '((a . x) (b . x) (c . x) (d . x) (e . x) (f . x) (g . x)))
+            :to-equal "a=x, b=x, c=x, d=x, e=x, f=x, … +1 more"))
+  (it "counts nothing more when the list fills the limit exactly"
+    (expect (elpaca-update-report-format-pending '((a . x) (b . x)) 2) :to-equal "a=x, b=x"))
+  (it "follows its contract on generated queues"
+    (stest/checking 'elpaca-update-report-format-pending
+                    '(:spec-test-check/opts (:num-tests 100)))))
+
+(describe "elpaca-update-report-heartbeat-line boundary"
+  (it "speaks once the silence equals the interval"
+    (expect (elpaca-update-report-heartbeat-line '((a . building)) 100.0 10 110.0)
+            :to-equal "still working (10s, 1 pending): a=building")))
+
+(describe "elpaca-update-report-package-events half-loaded"
+  (it "is nil while elpaca's event accessors are missing"
+    (cl-letf (((symbol-function 'elpaca-event-log) (lambda (_id) '((:output "x")))))
+      (expect (fboundp 'elpaca-event<-payload) :to-be nil)
+      (expect (elpaca-update-report-package-events 'foo) :to-be nil))))
+
+(s/def :elpaca/event
+  (s/with-gen
+   (lambda (x) (and (consp x) (memq (car x) '(output info)) (stringp (cdr x))))
+   (lambda ()
+     (gen/fmap (lambda (v) (cons (aref v 0) (aref v 1)))
+               (gen/tuple (gen/elements '(output info))
+                          (gen/elements '("fatal: boom" "error: x" "hint: y" "Merge failed"
+                                          "Cloning" "terror" "")))))))
+
+(s/fdef elpaca-update-report-failure-reason
+  :args (s/cat :events (s/coll-of :elpaca/event :kind listp))
+  :ret (lambda (r) (or (null r) (stringp r)))
+  ;; the reason is one of the event texts, and nil only for no events
+  :fn (lambda (%)
+        (let ((events (plist-get (plist-get % :args) :events))
+              (ret (plist-get % :ret)))
+          (if events
+              (member ret (mapcar #'cdr events))
+            (null ret)))))
+
+(describe "elpaca-update-report-failure-reason contract"
+  (it "picks one of the event texts"
+    (stest/checking 'elpaca-update-report-failure-reason
+                    '(:spec-test-check/opts (:num-tests 100)))))
+
+(describe "elpaca-update-report--trim-log edges"
+  (let (dir)
+    (before-each (setq dir (file-name-as-directory (file-truename (make-temp-file "eur-trim" t)))))
+    (after-each (delete-directory dir t))
+
+    (it "does nothing for a nil or missing file"
+      (expect (elpaca-update-report--trim-log nil 10) :to-be nil)
+      (expect (elpaca-update-report--trim-log (expand-file-name "none.log" dir) 10) :to-be nil)
+      (expect (directory-files dir nil directory-files-no-dot-files-regexp) :to-be nil))
+
+    (it "leaves a file that is exactly MAX bytes alone"
+      (let ((f (expand-file-name "log" dir))
+            (text (concat (elpaca-update-report-tests--session "S1" ?a 71)
+                          (elpaca-update-report-tests--session "S2" ?b 71))))
+        (write-region text nil f nil 'silent)
+        (elpaca-update-report--trim-log f 200)
+        (expect (elpaca-update-report-tests--slurp f) :to-equal text)))
+
+    (it "cuts at a session whose remainder is one byte under MAX"
+      (let ((f (expand-file-name "log" dir))
+            (s2 (elpaca-update-report-tests--session "S2" ?b 71)))
+        (write-region (concat (elpaca-update-report-tests--session "S1" ?a 71) s2) nil f nil 'silent)
+        (elpaca-update-report--trim-log f 101)
+        (expect (elpaca-update-report-tests--slurp f)
+                :to-equal (concat "===== [older sessions trimmed to keep under 101 bytes] =====\n" s2))))
+
+    (it "keeps a session whose remainder equals MAX"
+      (let ((f (expand-file-name "log" dir))
+            (text (concat (elpaca-update-report-tests--session "S1" ?a 71)
+                          (elpaca-update-report-tests--session "S2" ?b 71))))
+        (write-region text nil f nil 'silent)
+        (elpaca-update-report--trim-log f 100)
+        (expect (elpaca-update-report-tests--slurp f) :to-equal text)))
+
+    (it "cuts only at a header that starts a line"
+      (let ((f (expand-file-name "log" dir))
+            (s2 (elpaca-update-report-tests--session "S2" ?b 71)))
+        (write-region (concat (elpaca-update-report-tests--session "S1" ?a 60)
+                              "x ===== update session F\n" s2)
+                      nil f nil 'silent)
+        (elpaca-update-report--trim-log f 150)
+        (expect (elpaca-update-report-tests--slurp f)
+                :to-equal (concat "===== [older sessions trimmed to keep under 150 bytes] =====\n" s2))))
+
+    (it "leaves an oversized file without session headers alone"
+      (let ((f (expand-file-name "log" dir)))
+        (write-region "plain\nlines\n" nil f nil 'silent)
+        (elpaca-update-report--trim-log f 5)
+        (expect (elpaca-update-report-tests--slurp f) :to-equal "plain\nlines\n")))))
+
+(describe "elpaca-update-report-open-session trimming and stamps"
+  (let (dir)
+    (before-each (setq dir (file-name-as-directory (file-truename (make-temp-file "eur-open" t)))))
+    (after-each (delete-directory dir t))
+
+    (it "trims the log to the cap before it appends a timestamped header"
+      (let* ((f (expand-file-name "log" dir))
+             (s2 (elpaca-update-report-tests--session "S2" ?b 71))
+             (process-environment
+              (append (list (concat "ELPACA_UPDATE_LOG_FILE=" f) "ELPACA_UPDATE_LOG_MAX_BYTES=101")
+                      process-environment)))
+        (write-region (concat (elpaca-update-report-tests--session "S1" ?a 71) s2) nil f nil 'silent)
+        (expect (elpaca-update-report-open-session "live") :to-equal f)
+        (expect (elpaca-update-report-tests--slurp f)
+                :to-match
+                (concat "\\`===== \\[older sessions trimmed to keep under 101 bytes\\] =====\n"
+                        (regexp-quote s2)
+                        "===== update session [0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\} "
+                        "[0-9]\\{2\\}:[0-9]\\{2\\}:[0-9]\\{2\\} \\[live\\]\n\\'"))))
+
+    (it "returns nil when the header cannot be written"
+      (let ((process-environment
+             (cons (concat "ELPACA_UPDATE_LOG_FILE=" dir "missing/x.log") process-environment)))
+        (expect (elpaca-update-report-open-session "live") :to-be nil)))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

@@ -41,6 +41,15 @@
                    (funcall real-require f filename noerror)))))
      ,@body))
 
+(defun accept-process-output-until (predicate &optional seconds)
+  "Accept process output until PREDICATE returns non-nil or SECONDS (5) pass.
+Return PREDICATE's last value.  A fixed short wait misses output under load."
+  (let ((deadline (+ (float-time) (or seconds 5))))
+    ;; polls processes: there is no sequence to map over
+    (while (and (not (funcall predicate)) (< (float-time) deadline))
+      (accept-process-output nil 0.02))
+    (funcall predicate)))
+
 (defun transient-layout-commands (node)
   "Collect suffix command symbols from a parsed transient layout NODE.
 Walks both layout dialects: suffixes as (CLASS :command CMD ...) with a

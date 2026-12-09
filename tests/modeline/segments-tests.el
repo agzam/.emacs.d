@@ -23,6 +23,17 @@
         (apply-custom-modeline)
         (expect got :to-equal (cons 'main modeline-segments)))))
 
+  (it "loads doom-modeline before defining the layout"
+    (let (required)
+      (cl-letf* ((real-require (symbol-function 'require))
+                 ((symbol-function 'require)
+                  (lambda (feature &rest args)
+                    (push feature required)
+                    (apply real-require feature args)))
+                 ((symbol-function 'doom-modeline-def-modeline) #'ignore))
+        (apply-custom-modeline))
+      (expect required :to-contain 'doom-modeline)))
+
   (it "keeps dead segments out of the layout"
     ;; persp-name (persp-mode nowhere) and modals (modal-icon dropped with
     ;; it) were removed on port; this pins against silent reintroduction.

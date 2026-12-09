@@ -81,6 +81,7 @@ buffer's `default-directory'; PROJECT-NAME namespaces buffer and file."
         (or buffer (get-buffer-create buffer-name))
       (setq default-directory directory)
       (setq-local so-long--inhibited t)
+      (setq-local scratch-current-project (or project-name scratch-default-file))
       (if dont-restore-p
           (erase-buffer)
         (unless buffer

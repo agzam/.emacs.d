@@ -6,6 +6,8 @@
           (locate-dominating-file (or load-file-name buffer-file-name)
                                   "helper.el")))
 (require 'buttercup)
+(require 'test-check)
+(require 'spec-test)
 
 ;; The autoload file requires the (absent) package; fake the feature and
 ;; the defcustoms/fns it reaches for.  Valued defvars - module fns let-bind
@@ -296,7 +298,57 @@
                          :result)
               :to-be nil)
       (expect (plist-get (edit-with (lambda () (translate-field-submit))) :result)
-              :to-be nil))))
+              :to-be nil))
+
+    (it "hands back nothing when the edit ends some other way"
+      (expect (plist-get (edit-with #'ignore) :result) :to-be nil))
+
+    (it "enters insert state in the field and watches selection only while open"
+      (let (state hooked)
+        (cl-letf (((symbol-function 'evil-insert-state)
+                   (lambda (&rest _) (setq state (current-buffer)))))
+          (edit-with (lambda ()
+                       (setq hooked (memq 'translate-field-leave-h
+                                          window-selection-change-functions)))))
+        (expect state :to-be (plist-get seen :buffer))
+        (expect hooked :to-be-truthy)
+        (expect (memq 'translate-field-leave-h window-selection-change-functions)
+                :to-be nil)))
+
+    (it "remembers the depth of its own recursive edit"
+      (let (depth)
+        (edit-with (lambda () (setq depth translate-field--depth)))
+        (expect depth :to-equal (1+ (recursion-depth)))))
+
+    (it "closes no window when the field fails before it opens"
+      (save-window-excursion
+        (delete-other-windows)
+        (split-window)
+        (let ((windows (window-list))
+              (buffers (buffer-list)))
+          (cl-letf (((symbol-function 'translate-field--prepare)
+                     (lambda () (error "No field"))))
+            (expect (translate-field-edit) :to-throw 'error))
+          (expect (window-list) :to-equal windows)
+          (expect (buffer-list) :to-equal buffers))))
+
+    (it "selects the origin again when the user left the field"
+      (save-window-excursion
+        (delete-other-windows)
+        (let* ((origin (selected-window))
+               (other (split-window origin nil 'right))
+               ;; batch Emacs 32 aborts on this narrow field window when
+               ;; doom-defaults has put line numbers on text modes
+               (text-mode-hook nil)
+               (google-translate-default-source-language "auto")
+               (google-translate-default-target-language "en"))
+          (cl-letf (((symbol-function 'exit-recursive-edit) #'ignore)
+                    ((symbol-function 'recursive-edit)
+                     (lambda ()
+                       (translate-field-cancel)
+                       (select-window other))))
+            (translate-field-edit)
+            (expect (selected-window) :to-be origin)))))))
 
 (describe "translate-field-leave-h"
   (it "cancels once a window other than the field or the minibuffer is selected"
@@ -378,3 +430,269 @@
                  (lambda (&rest _) (setq called t))))
         (translate-at-point-smart)
         (expect called :to-be nil)))))
+
+(describe "set-google-translate-languages"
+  (it "takes source and target from the prompt and reports them"
+    (let ((google-translate-default-source-language "auto")
+          (google-translate-default-target-language "en")
+          asked said)
+      (cl-letf (((symbol-function 'google-translate-read-args)
+                 (lambda (&rest args) (setq asked args) '("es" "ru")))
+                ((symbol-function 'message)
+                 (lambda (fmt &rest args) (setq said (apply #'format fmt args)))))
+        (set-google-translate-languages '(4))
+        (expect asked :to-equal '((4) nil))
+        (expect google-translate-default-source-language :to-equal "es")
+        (expect google-translate-default-target-language :to-equal "ru")
+        (expect said :to-equal
+                "Set google translate source language to es and target to ru")
+        (set-google-translate-target-language)
+        (expect asked :to-equal '(nil nil))))))
+
+(describe "fixed-direction translation commands"
+  (it "query with the languages their names give"
+    (let (seen)
+      (cl-letf (((symbol-function 'google-translate-query-translate)
+                 (lambda ()
+                   (push (list google-translate-default-source-language
+                               google-translate-default-target-language)
+                         seen))))
+        (google-translate-es->en)
+        (google-translate-en->es)
+        (expect seen :to-equal '(("en" "es") ("es" "en")))))))
+
+(describe "number-to-words commands"
+  (it "probes node for the package, installs it with npm, then asks node"
+    (let* ((number-to-words-workdir
+            (file-name-as-directory
+             (expand-file-name "ntw/" (file-truename (make-temp-file "ntw" t)))))
+           calls command)
+      (cl-letf (((symbol-function 'call-process)
+                 (lambda (&rest args) (push args calls) (if (equal (car args) "node") 1 0)))
+                ((symbol-function 'shell-command-to-string)
+                 (lambda (cmd) (setq command cmd) "twenty\n")))
+        (expect (number-to-words 20) :to-equal "twenty")
+        (expect (file-directory-p number-to-words-workdir) :to-be-truthy)
+        (expect (reverse calls)
+                :to-equal '(("node" nil nil nil "-e" "require('number-to-words')")
+                            ("npm" nil nil nil "install" "number-to-words")))
+        (expect command :to-equal
+                "node -e \"var toWords = require('number-to-words'); console.log(toWords.toWords(20));\"")))))
+
+(describe "translate--select-source pairs"
+  (it "pairs Russian with English whatever the current target"
+    (let ((google-translate-default-source-language "auto")
+          (google-translate-default-target-language "es"))
+      (translate--select-source "ru")
+      (expect google-translate-default-target-language :to-equal "en")))
+
+  (it "keeps source and target apart, preferring a valid given target"
+    (tc/checking "select source" (:num-tests 100)
+        [lang (gen/elements translate--langs-src)
+         target (gen/elements '(nil "auto" "xx" "en" "es" "ru"))
+         current (gen/elements '(nil "auto" "xx" "en" "es" "ru"))]
+      (let ((google-translate-default-source-language "auto")
+            (google-translate-default-target-language current))
+        (translate--select-source lang target)
+        (expect google-translate-default-source-language :to-equal lang)
+        (expect (remove lang translate--langs-target)
+                :to-contain google-translate-default-target-language)
+        (when (member target (remove lang translate--langs-target))
+          (expect google-translate-default-target-language :to-equal target))))))
+
+(describe "translate--next walk"
+  (it "comes back to its start after one step per language, seeing each once"
+    (tc/checking "next" (:num-tests 100 :max-size 10)
+        [langs (gen/not-empty (gen/set gen/string-alphanumeric))
+         at gen/nat]
+      (let* ((start (nth (mod at (length langs)) langs))
+             (walk (seq-reduce (lambda (acc _) (cons (translate--next (car acc) langs) acc))
+                               langs (list start))))
+        (expect (car walk) :to-equal start)
+        (expect (sort (copy-sequence (cdr walk)) #'string<)
+                :to-equal (sort (copy-sequence langs) #'string<))))))
+
+(s/def :translate/input-method (s/nilable symbolp))
+(s/def :translate/language stringp)
+(s/def :translate/method-entry
+       (s/cat :method :translate/input-method :languages (s/+ :translate/language)))
+(s/def :translate/method-alist (s/coll-of :translate/method-entry :kind listp))
+
+(describe "google-translate-preferable-input-methods-alist"
+  (it "is a list of (METHOD LANGUAGE...) entries in the config"
+    (expect google-translate-preferable-input-methods-alist
+            :to-conform-to :translate/method-alist))
+
+  (it "maps a language to a method that maps back to it, for any such list"
+    (tc/checking "method round trip" (:num-tests 100 :max-size 10)
+        [pairs (gen/fmap (lambda (langs)
+                           (seq-map-indexed
+                            (lambda (lang i) (list (intern (format "method-%d" i)) lang))
+                            langs))
+                         (gen/set (gen/not-empty gen/string-alphanumeric)))]
+      (let ((google-translate-preferable-input-methods-alist pairs))
+        (expect pairs :to-conform-to :translate/method-alist)
+        (dolist (pair pairs)
+          (expect (translate--input-method-language
+                   (symbol-name (translate--language-input-method (cadr pair))))
+                  :to-equal (cadr pair)))))))
+
+(describe "translate--refresh-menu"
+  (cl-flet ((refresh (prefix window origin)
+              (let ((transient--prefix prefix)
+                    (transient--window window)
+                    (transient--suffixes '(a b))
+                    (translate-field--origin origin)
+                    inits shown)
+                (cl-letf (((symbol-function 'transient-init-value)
+                           (lambda (obj) (push obj inits)))
+                          ((symbol-function 'transient--show)
+                           (lambda () (push (selected-window) shown))))
+                  (translate--refresh-menu))
+                (list (reverse inits) shown))))
+
+    (it "redraws the open menu with the origin window selected"
+      (let ((dead (split-window)))
+        (delete-window dead)
+        (expect (refresh 'menu (selected-window) (selected-window))
+                :to-equal (list '(a b) (list (selected-window))))
+        (expect (refresh 'menu (selected-window) dead)
+                :to-equal (list '(a b) (list (selected-window))))))
+
+    (it "leaves a closed menu alone"
+      (expect (refresh nil (selected-window) nil) :to-equal '(nil nil))
+      (let ((dead (split-window)))
+        (delete-window dead)
+        (expect (refresh 'menu dead nil) :to-equal '(nil nil))))))
+
+(describe "translate-field window"
+  (it "fits the field window to one to six lines, holding the menu's size"
+    (save-window-excursion
+      (with-temp-buffer
+        (set-window-buffer (selected-window) (current-buffer))
+        (let ((transient--window (selected-window)) fitted held)
+          (cl-letf (((symbol-function 'fit-window-to-buffer)
+                     (lambda (&rest args) (setq fitted (cons window-min-height args))))
+                    ((symbol-function 'window-preserve-size)
+                     (lambda (&rest args) (setq held args))))
+            (translate-field-fit-h)
+            (expect fitted :to-equal (list 1 (selected-window) 6 1))
+            (expect held :to-equal (list (selected-window) nil t)))))))
+
+  (it "does not fit a field buffer no window shows"
+    (with-temp-buffer
+      (let (fitted)
+        (cl-letf (((symbol-function 'fit-window-to-buffer)
+                   (lambda (&rest _) (setq fitted t))))
+          (translate-field-fit-h)
+          (expect fitted :to-be nil)))))
+
+  (it "opens a dedicated two-line window below the origin"
+    (save-window-excursion
+      (delete-other-windows)
+      (let* ((origin (selected-window))
+             (transient--window origin)
+             (real-split (symbol-function 'split-window))
+             split held fitted win)
+        (with-temp-buffer
+          (cl-letf (((symbol-function 'split-window)
+                     (lambda (&rest args)
+                       (setq split (cons window-min-height args))
+                       (apply real-split args)))
+                    ((symbol-function 'window-preserve-size)
+                     (lambda (&rest args) (setq held args)))
+                    ((symbol-function 'fit-window-to-buffer)
+                     (lambda (&rest args) (setq fitted args))))
+            (setq win (translate-field--open origin (current-buffer)))
+            (expect split :to-equal (list 1 origin -2 'below))
+            (expect (window-buffer win) :to-be (current-buffer))
+            (expect (window-dedicated-p win) :to-be t)
+            (expect held :to-equal (list origin nil t))
+            (expect fitted :to-equal (list win 6 1))))))))
+
+(describe "translate-field closing"
+  (it "abandons only the innermost field"
+    (let ((translate-field--text "typed") (exits 0))
+      (cl-letf (((symbol-function 'recursion-depth) (lambda () 2))
+                ((symbol-function 'exit-recursive-edit)
+                 (lambda () (setq exits (1+ exits)))))
+        (translate-field--abandon 1)
+        (expect (list translate-field--text exits) :to-equal '("typed" 0))
+        (translate-field--abandon 2)
+        (expect (list translate-field--text exits) :to-equal '(nil 1)))))
+
+  (it "submits the trimmed text and cancels with none, each leaving the edit"
+    (let ((translate-field--text "old") (exits 0))
+      (cl-letf (((symbol-function 'exit-recursive-edit)
+                 (lambda () (setq exits (1+ exits)))))
+        (with-temp-buffer
+          (insert "  hola \n")
+          (translate-field-submit)
+          (expect (list translate-field--text exits) :to-equal '("hola" 1))
+          (translate-field-cancel)
+          (expect (list translate-field--text exits) :to-equal '(nil 2))))))
+
+  (it "schedules the abandon right away, once"
+    (let (scheduled)
+      (cl-letf (((symbol-function 'run-at-time)
+                 (lambda (&rest args) (setq scheduled args))))
+        (let ((translate-field--buffer nil) (translate-field--depth 3))
+          (translate-field-leave-h nil))
+        (expect scheduled :to-equal '(0 nil translate-field--abandon 3))))))
+
+(describe "translate-field--prepare"
+  (it "sets the field up with no mode line, history first, and its hooks"
+    (google-translate-tests--in-field "ru" "en"
+      (expect mode-line-format :to-be nil)
+      (expect (car completion-at-point-functions) :to-be 'translate-field-history-capf)
+      (expect cape-dabbrev-buffer-function :to-be 'cape-text-buffers)
+      (expect translate-field--method :to-equal "russian-computer")
+      (expect (substring-no-properties line-prefix) :to-equal "ru → en: ")
+      (expect (memq 'translate-field-follow-h post-command-hook) :to-be-truthy)
+      (expect (memq 'translate-field-fit-h post-command-hook) :to-be-truthy)
+      (expect (local-variable-p 'post-command-hook) :to-be t))))
+
+(describe "translate--translate sources"
+  (it "falls back to the word at point and remembers what it sent"
+    (let ((translate--field-text nil) (translate--last-context nil) sent)
+      (cl-letf (((symbol-function 'google-translate-buffer)
+                 (lambda (&rest _) (setq sent (buffer-string)))))
+        (with-temp-buffer
+          (insert "hola mundo")
+          (goto-char 2)
+          (translate--translate)))
+      (expect sent :to-equal "hola")
+      (expect translate--last-context :to-equal "hola"))))
+
+(describe "translation buffer listen commands"
+  (cl-flet ((pushed (command)
+              (let (got)
+                (with-temp-buffer
+                  (insert "Source: ")
+                  (insert-text-button "listen" 'action (lambda (_) (push 'source got)))
+                  (insert "\nTranslation: ")
+                  (insert-text-button "listen" 'action (lambda (_) (push 'translation got)))
+                  (goto-char (1- (point-max)))
+                  (funcall command))
+                got)))
+    (it "plays the source and the translation"
+      (expect (pushed #'google-translate-buffer-listen-source) :to-equal '(source))
+      (expect (pushed #'google-translate-buffer-listen-translation)
+              :to-equal '(translation)))))
+
+(describe "translate-at-point-smart loading"
+  (it "loads the posframe helper first"
+    (let (required)
+      (cl-letf* ((real-require (symbol-function 'require))
+                 ((symbol-function 'require)
+                  (lambda (feature &rest rest)
+                    (push feature required)
+                    (apply real-require feature rest)))
+                 ((symbol-function 'google-translate-posframe--get-text-to-translate)
+                  #'ignore))
+        (translate-at-point-smart)
+        (expect required :to-equal '(google-translate-posframe))))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

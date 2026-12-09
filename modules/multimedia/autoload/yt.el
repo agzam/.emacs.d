@@ -16,7 +16,7 @@ from the Keychain, and its yt-dlp lacks the impersonation extra."
           (if (eq system-type 'gnu/linux)
               "--cookies-from-browser brave+gnomekeyring --impersonate chrome"
             "--cookies-from-browser brave")
-          url))
+          (string-replace "'" "'\\''" url)))
 
 ;;;###autoload
 (defun yt-extract-video-y-entonces (url &optional callback)

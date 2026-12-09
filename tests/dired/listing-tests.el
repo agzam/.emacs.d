@@ -8,6 +8,7 @@
 (require 'buttercup)
 (require 'cl-lib)
 (require 'dired)
+(require 'test-check)
 
 (load-module-file "modules/dired/autoload/listing.el")
 
@@ -86,6 +87,66 @@
                      (listing-tests--entry "." t)
                      (listing-tests--entry ".." t)))
             :to-equal '("." ".." "sub" "inner" "." ".."))))
+
+(defconst listing-tests--name-gen
+  (gen/elements '("." ".." "a" "b c" "v1." ".hidden" "z.txt" "..x"))
+  "Entry names, the dot entries and names that look like them included.")
+
+(defun listing-tests--section (dir names)
+  "Listing text of DIR holding NAMES, in that order."
+  (concat (listing-tests--header dir)
+          (mapconcat (lambda (name) (listing-tests--entry name (member name '("." ".."))))
+                     names "")))
+
+(defun listing-tests--dots (dots names)
+  "NAMES with both dot entries when DOTS, else with neither."
+  (let ((plain (seq-remove (lambda (n) (member n '("." ".."))) names)))
+    (if dots
+        (append names (seq-remove (lambda (n) (member n names)) '("." "..")))
+      plain)))
+
+(describe "dired-dot-entries-first-h on generated listings"
+  (it "puts . then .. right under the first header, the rest untouched"
+    (tc/checking "hoist" (:num-tests 100 :max-size 20)
+        [names (gen/list-distinct listing-tests--name-gen)
+         sub-names (gen/list-distinct listing-tests--name-gen)
+         recursive gen/boolean
+         dots gen/boolean]
+      ;; ls lists both dot entries in every section, or with -A none at all
+      (let* ((names (listing-tests--dots dots names))
+             (sub-names (listing-tests--dots dots sub-names))
+             (rest (if recursive
+                       (concat "\n" (listing-tests--section "/tmp/demo/sub" sub-names))
+                     ""))
+             (expected (concat (listing-tests--section
+                                "/tmp/demo"
+                                (append (seq-filter (lambda (n) (member n names)) '("." ".."))
+                                        (seq-remove (lambda (n) (member n '("." ".."))) names)))
+                               rest)))
+        (with-temp-buffer
+          (insert (listing-tests--section "/tmp/demo" names) rest)
+          (setq buffer-read-only t)
+          (dired-dot-entries-first-h)
+          (expect (buffer-string) :to-equal expected))))))
+
+(describe "dired-take-entry-line"
+  (it "returns nil and keeps the text when no line names NAME"
+    (with-temp-buffer
+      (insert (listing-tests--entry "a") (listing-tests--entry "b"))
+      (expect (dired-take-entry-line ".") :to-be nil)
+      (expect (buffer-string) :to-equal
+              (concat (listing-tests--entry "a") (listing-tests--entry "b")))))
+
+  (it "cuts an entry from the very first line"
+    (with-temp-buffer
+      (insert (listing-tests--entry "." t) (listing-tests--entry "b"))
+      (expect (dired-take-entry-line ".") :to-equal (listing-tests--entry "." t))
+      (expect (buffer-string) :to-equal (listing-tests--entry "b"))))
+
+  (it "matches the whole name, not a prefix of it"
+    (with-temp-buffer
+      (insert (listing-tests--entry "..x") (listing-tests--entry ".." t))
+      (expect (dired-take-entry-line "..") :to-equal (listing-tests--entry ".." t)))))
 
 (describe "the dired module"
   (it "registers the hoist on dired-after-readin-hook"
@@ -185,3 +246,47 @@
                                    (listing-tests--entry "." t)
                                    (listing-tests--entry ".." t))
             :to-equal "")))
+
+(defconst listing-tests--file-gen
+  (gen/tuple (gen/elements '("a" "b c" "v1." ".hidden" "z.txt" "..x" "x y."))
+             gen/boolean)
+  "A (NAME DIRP) pair for a file in a generated directory.")
+
+(defun listing-tests--listed-names (listing)
+  "Names in LISTING, a `dired-subtree-readin-a' result, in order."
+  (with-temp-buffer
+    (insert listing)
+    (goto-char (point-min))
+    (seq-keep (lambda (_)
+                (prog1 (when (dired-move-to-filename)
+                         (buffer-substring-no-properties (point) (line-end-position)))
+                  (forward-line 1)))
+              (split-string listing "\n"))))
+
+(describe "dired-subtree-readin-a on generated directories"
+  (it "lists every entry but the dot entries, indented, with no final newline"
+    (tc/checking "readin" (:num-tests 30 :max-size 10)
+        [files (gen/list-distinct listing-tests--file-gen)]
+      (let ((dir (file-name-as-directory
+                  (file-truename (make-temp-file "listing-readin" t))))
+            (dired-listing-switches "-al")
+            (files (seq-uniq (mapcar (lambda (f) (append f nil)) files)
+                             (lambda (a b) (equal (car a) (car b))))))
+        (unwind-protect
+            (progn
+              (dolist (file files)
+                (if (cadr file)
+                    (make-directory (expand-file-name (car file) dir))
+                  (write-region "x" nil (expand-file-name (car file) dir) nil 'silent)))
+              (let ((listing (dired-subtree-readin-a dir)))
+                (expect (sort (listing-tests--listed-names listing) #'string<)
+                        :to-equal (sort (mapcar #'car files) #'string<))
+                (expect (seq-every-p (lambda (line) (string-prefix-p "  " line))
+                                     (split-string listing "\n" t))
+                        :to-be t)
+                (expect (string-suffix-p "\n" listing) :to-be nil)))
+          (delete-directory dir t))))))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

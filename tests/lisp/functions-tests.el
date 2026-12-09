@@ -13,7 +13,9 @@
 (describe "system-dist-name"
   (it "prefixes the macOS product version"
     (cl-letf (((symbol-function 'shell-command-to-string)
-               (lambda (_) "15.5\n")))
+               (lambda (cmd)
+                 (expect cmd :to-equal "sw_vers -productVersion")
+                 "15.5\n")))
       (let ((system-type 'darwin))
         (expect (system-dist-name) :to-equal "macOS 15.5"))))
   (it "returns the bare distro name on linux"
@@ -33,8 +35,8 @@
            (doom-before-reload-hook (list (lambda () (push '(hook before) calls))))
            (doom-after-reload-hook (list (lambda () (push '(hook after) calls)))))
       (cl-letf (((symbol-function 'load)
-                 (lambda (file &rest _)
-                   (push (list 'load (file-name-nondirectory file)) calls)))
+                 (lambda (file &optional noerror &rest _)
+                   (push (list 'load (file-name-nondirectory file) noerror) calls)))
                 ((symbol-function 'load-module)
                  (lambda (name) (push (list 'module name) calls)))
                 ((symbol-function 'elpaca-process-queues)
@@ -43,9 +45,9 @@
         (reload-config))
       (expect (nreverse calls) :to-equal
               '((hook before)
-                (load "doom-defaults") (load "functions")
+                (load "doom-defaults" nil) (load "functions" nil)
                 (module mod-a) (module mod-b)
-                (load "config") (load "custom.el")
+                (load "config" nil) (load "custom.el" noerror)
                 (elpaca)
                 (hook after)))))
   (it "skips custom-file when unset"
@@ -61,7 +63,21 @@
                 ((symbol-function 'elpaca-process-queues) #'ignore)
                 ((symbol-function 'message) #'ignore))
         (reload-config))
-      (expect (nreverse calls) :to-equal '("doom-defaults" "functions" "config")))))
+      (expect (nreverse calls) :to-equal '("doom-defaults" "functions" "config"))))
+  (it "reports how long the reload took"
+    (let ((active-modules nil)
+          (custom-file nil)
+          (doom-before-reload-hook nil)
+          (doom-after-reload-hook nil)
+          (messages nil))
+      (cl-letf (((symbol-function 'load) #'ignore)
+                ((symbol-function 'load-module) #'ignore)
+                ((symbol-function 'elpaca-process-queues) #'ignore)
+                ((symbol-function 'message)
+                 (lambda (fmt &rest args) (push (apply #'format fmt args) messages))))
+        (reload-config))
+      (expect (length messages) :to-equal 1)
+      (expect (car messages) :to-match "\\`Config reloaded in [0-9]+\\.[0-9][0-9]s\\'"))))
 
 (describe "display-buffer-in-quadrant"
   (it "creates a window for a new buffer and reuses it on redisplay"
@@ -77,6 +93,30 @@
               (let ((count (length (window-list))))
                 (display-buffer-in-quadrant buf '((direction . right)))
                 (expect (length (window-list)) :to-equal count))))
+        (delete-other-windows)
+        (kill-buffer buf))))
+  (it "sizes a new window to init-width of the frame, a quarter by default"
+    (let ((buf (generate-new-buffer "quadrant-probe")))
+      (unwind-protect
+          (progn
+            (delete-other-windows)
+            (expect (window-width (display-buffer-in-quadrant buf '((direction . right))))
+                    :to-equal (round (* 0.25 (frame-width))))
+            (delete-other-windows)
+            (expect (window-width (display-buffer-in-quadrant
+                                   buf '((direction . right) (init-width . 0.375))))
+                    :to-equal (round (* 0.375 (frame-width)))))
+        (delete-other-windows)
+        (kill-buffer buf))))
+  (it "keeps window-min-width rather than shrink below it"
+    (let ((buf (generate-new-buffer "quadrant-probe")))
+      (unwind-protect
+          (progn
+            (delete-other-windows)
+            (expect (display-buffer-in-quadrant
+                     buf `((direction . right)
+                           (init-width . ,(/ (- window-min-width 2.0) (frame-width)))))
+                    :to-throw 'error))
         (delete-other-windows)
         (kill-buffer buf)))))
 
@@ -227,6 +267,16 @@
         (set-file-times elc now)
         (expect (stale-elc-files dir) :to-be nil)))
 
+    (it "ignores files that are not .elc, even older than a sibling source"
+      (let ((el (expand-file-name "pkg.el" dir))
+            (txt (expand-file-name "pkg.txt" dir))
+            (now (current-time)))
+        (with-temp-file txt)
+        (with-temp-file el)
+        (set-file-times txt (time-subtract now 100))
+        (set-file-times el now)
+        (expect (stale-elc-files dir) :to-be nil)))
+
     (it "ignores an elc with no sibling source"
       (with-temp-file (expand-file-name "pkg.elc" dir))
       (expect (stale-elc-files dir) :to-be nil))))
@@ -258,6 +308,15 @@
                         :to-equal `((pkg . (,(expand-file-name "f.elc" pkg-dir))))))))
         (delete-directory builds-root t)
         (delete-directory local-dir t)))))
+
+(describe "stale-elpaca-builds without a builds dir"
+  (it "returns nil when elpaca is loaded but its builds dir is unset"
+    (cl-letf (((symbol-function 'elpaca--queued)
+               (lambda () '((pkg . (:build-dir "/b/pkg")))))
+              ((symbol-function 'elpaca<-build-dir)
+               (lambda (e) (plist-get e :build-dir))))
+      (expect (boundp 'elpaca-builds-directory) :to-be nil)
+      (expect (stale-elpaca-builds) :to-be nil))))
 
 (describe "broken-elpaca-builds"
   (it "merges both scans with their reasons"

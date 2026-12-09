@@ -28,8 +28,10 @@ is dropped: here for the word-constituent case, in
                             (delete-char 1)
                           (forward-char 1))
                         expanded)))))
+    ;; C-x ' sends the apostrophe as its event, but types none
     (when (and sym
                (eq last-command-event ?')
+               (not (eq this-command 'expand-abbrev))
                (string-search "'" (symbol-value sym)))
       (setq abbrev-redundant-apostrophe-position (point)))
     sym))

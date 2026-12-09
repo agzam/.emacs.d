@@ -184,12 +184,63 @@ The code face gets its background back after."
       (expect (html-tests-faces text ">     (body)") :to-equal '(message-cited-text-1))
       (expect (html-tests-faces text "(body))\n" 7) :to-equal '(mail-code-block)))))
 
+(describe "code and lists in render-mail-html"
+  (it "keeps a link's face in front of the code's, in a block and inline"
+    (let ((block (html-tests-render "<pre><code><a href=\"https://x.example\">l</a> m</code></pre>"))
+          (inline (html-tests-render "<p><code><a href=\"https://x.example\">l</a></code></p>")))
+      (expect (html-tests-faces block "l") :to-equal '(shr-link mail-code-block))
+      (expect (html-tests-faces inline "l") :to-equal '(shr-link mail-code))))
+  (it "starts a code block on a line of its own, the newline before it bare"
+    (let ((text (html-tests-render "<div>a<pre><code>b</code></pre></div>")))
+      (expect (substring-no-properties text) :to-equal "a\nb\n\n")
+      (expect (html-tests-faces text "a\n" 1) :to-be nil)))
+  (it "keeps a quoted list's own indentation behind the marker"
+    (expect (substring-no-properties
+             (html-tests-render "<blockquote><ul><li>x</li><li>y<ul><li>z</li></ul></li></ul></blockquote>"))
+            :to-equal "> *   x\n> *   y\n>\n>     *   z\n\n"))
+  (it "leaves the text before the part alone"
+    (let ((part (generate-new-buffer " *html-tests part*")))
+      (unwind-protect
+          (with-temp-buffer
+            (with-current-buffer part (insert "<p>body</p>"))
+            (insert "Header:   \n    \n")
+            (let ((inhibit-read-only t))
+              (render-mail-html (mm-make-handle part '("text/html" (charset . "utf-8")))))
+            (expect (buffer-substring-no-properties (point-min) (point-max))
+                    :to-equal "Header:   \n    \nbody\n\n"))
+        (kill-buffer part)))))
+
+(defun html-tests-draw (&rest lines)
+  "The text `draw-mail-html-quotes' makes of LINES, each (DEPTH TEXT).
+DEPTH nil gives a line no quote depth."
+  (with-temp-buffer
+    (pcase-dolist (`(,depth ,text) lines)
+      (insert (if depth (propertize text 'mail-quote-depth depth) text) "\n"))
+    (draw-mail-html-quotes)
+    (buffer-substring-no-properties (point-min) (point-max))))
+
+(describe "draw-mail-html-quotes"
+  (it "leaves a blank first line and an unquoted blank line as they are"
+    (expect (html-tests-draw '(nil "") '(1 "    a") '(nil "   ") '(nil "b"))
+            :to-equal "\n> a\n   \nb\n")
+    (expect (html-tests-draw '(nil "   ") '(nil "b"))
+            :to-equal "   \nb\n"))
+  (it "replaces the blanks of an empty line inside a quote with the bare marker"
+    (expect (html-tests-draw '(1 "    a") '(nil "    ") '(1 "    b"))
+            :to-equal "> a\n>\n> b\n")))
+
 (describe "mail-shade"
   (it "mixes the share of the text color into the background"
     (html-tests-with-theme "#000000" "#ffffff"
       (expect (mail-shade 0.2) :to-equal "#333333"))
     (html-tests-with-theme "#ffffff" "#000000"
-      (expect (mail-shade 0.2) :to-equal "#cccccc")))
+      (expect (mail-shade 0.2) :to-equal "#cccccc"))
+    ;; batch Emacs reads a color as the terminal's nearest, so read it exactly
+    (cl-letf (((symbol-function 'color-name-to-rgb)
+               (lambda (color &optional _frame)
+                 (mapcar (lambda (value) (/ value 65535.0)) (color-values-from-color-spec color)))))
+      (html-tests-with-theme "#000000" "#808080"
+        (expect (mail-shade 0.5) :to-equal "#404040"))))
   (it "gives nothing where the theme's colors are unknown"
     (html-tests-with-theme "unspecified-bg" "unspecified-fg"
       (expect (mail-shade 0.2) :to-be nil))))
