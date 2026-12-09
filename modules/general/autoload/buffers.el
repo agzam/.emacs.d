@@ -33,7 +33,7 @@ Returns a message with the count of killed buffers."
 ;;;###autoload
 (defun alternate-buffer ()
   (interactive)
-  (when-let ((b (evil-alternate-buffer (get-buffer-window))))
+  (when-let* ((b (evil-alternate-buffer (get-buffer-window))))
     (switch-to-buffer (car b))))
 
 ;;;###autoload

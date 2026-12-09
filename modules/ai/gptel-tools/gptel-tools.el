@@ -9,7 +9,7 @@
 ;; Version: 0.0.1
 ;; Keywords: tools
 ;; Homepage: https://github.com/agzam/.doom.d
-;; Package-Requires: ((emacs "30.1"))
+;; Package-Requires: ((emacs "30.2"))
 ;;
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;
@@ -20,8 +20,7 @@
 ;; Mostly inspired by Karthik's experiments:
 ;; https://github.com/karthink/.emacs.d/blob/master/lisp/llm-tools.el#L1
 ;;
-;; Vendored from doom.d modules/custom/ai/gptel-tools (2026-07); only
-;; deviation: Package-Requires emacs lowered 30.2 -> 30.1, the CI floor.
+;; Vendored from doom.d modules/custom/ai/gptel-tools (2026-07).
 ;;
 ;;; Code:
 

@@ -5,6 +5,7 @@
 ;; and modules/doom/compat/+use-package.el @ doomemacs/doomemacs 8e4fbba.
 ;; Trimmed of Doom's module/profile system; Doom names are kept so config
 ;; ported from ~/.doom.d works with minimal diffs.
+;; Deviation: `doom-lookup-key' skips a keymap that lacks a prefix of KEYS.
 ;;; Code:
 
 (require 'cl-lib)

@@ -40,7 +40,7 @@ does not silently open some shorter prefix)."
         (when (and (<= (match-beginning 0) pt)
                    (>= (match-end 0) pt))
           (setq saw-suffix-match t)
-          (when-let ((resolved (yank-path--resolve-path
+          (when-let* ((resolved (yank-path--resolve-path
                                 (match-string-no-properties 1))))
             (setq result
                   (list resolved
@@ -82,7 +82,7 @@ In Dired, yank the path of the item at point (or directory if none)."
                     (if root (file-relative-name filename root) filename))))
         (kill-new path)
         (message "Copied path: %s" path))
-    (if-let ((filename (or (buffer-file-name (buffer-base-buffer))
+    (if-let* ((filename (or (buffer-file-name (buffer-base-buffer))
                            (bound-and-true-p list-buffers-directory))))
         (let* ((base-path (abbreviate-file-name
                            (if root (file-relative-name filename root) filename)))
@@ -111,7 +111,7 @@ Otherwise: yank current buffer path with a position suffix
     (yank-path--do-yank root))
    ((derived-mode-p 'dired-mode)
     (yank-path--do-yank root))
-   ((when-let ((spec (yank-path--path-at-point)))
+   ((when-let* ((spec (yank-path--path-at-point)))
       (yank-path--open-other-window spec)
       t))
    (t

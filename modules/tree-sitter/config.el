@@ -3,12 +3,10 @@
 ;; Emacs 31: built-in *-ts-modes register their own grammar source and
 ;; install it on first visit.  Explicit list (not t) so we don't clobber
 ;; yaml-mode (yaml-pro, highlight-indent-guides) or lua-mode, which hook
-;; the non-ts major modes.  The whole block is 31-only API - CI's 30.1
-;; skips it (grammar coverage there is thin anyway).
+;; the non-ts major modes.
 (use-package treesit
   :ensure nil
-  :when (and (>= emacs-major-version 31)
-             (fboundp 'treesit-available-p)
+  :when (and (fboundp 'treesit-available-p)
              (treesit-available-p))
   :config
   (setopt treesit-auto-install-grammar 'always

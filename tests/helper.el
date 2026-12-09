@@ -54,8 +54,7 @@ Return PREDICATE's last value.  A fixed short wait misses output under load."
   "Collect suffix command symbols from a parsed transient layout NODE.
 Walks both layout dialects: suffixes as (CLASS :command CMD ...) with a
 flat plist in the cdr (transient >= 0.8, Emacs 31) and as (LEVEL CLASS
-(PLIST)) with a nested plist (0.7.x, Emacs 30's bundled copy - what CI
-runs)."
+(PLIST)) with a nested plist (0.7.x, Emacs 30's bundled copy)."
   (cond
    ((vectorp node)
     (mapcan #'transient-layout-commands (append node nil)))

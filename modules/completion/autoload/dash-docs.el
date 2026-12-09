@@ -8,7 +8,7 @@
   (run-with-timer
    0.2 nil
    (lambda (url)
-     (when-let ((eww-buf
+     (when-let* ((eww-buf
                  (seq-find
                   (lambda (b)
                     (and (eq 'eww-mode

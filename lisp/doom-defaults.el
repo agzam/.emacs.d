@@ -6,7 +6,7 @@
 ;; before modules, so module and user layers override it, as under Doom.
 ;;
 ;; Deviations from upstream:
-;; - dropped: Emacs 29/30 backports (30.1 is the floor here), doom-theme/
+;; - dropped: Emacs 29/30 backports (31.1 is the floor here), doom-theme/
 ;;   doom-font variables + theme/font loaders (fonts/colors ports pending),
 ;;   menu/tool/scroll-bar suppression (early-init.el owns it; the macOS
 ;;   menu-bar fix is kept), winner-mode (windows.el layout engine deliberately
@@ -743,7 +743,6 @@ all hooks after it are ignored.")
 
 
 ;;;###package ffap
-;; Emacs 30.2 made this the default; keep it for the 30.1 floor.
 (setq ffap-machine-p-known 'accept) ; don't ping domains
 
 

@@ -19,7 +19,7 @@ indirectly called by the latter."
         (init-w (alist-get 'init-width alist 0.25)))
     (if existing
         (display-buffer-reuse-window buffer alist)
-      (when-let ((window (display-buffer-in-direction buffer alist)))
+      (when-let* ((window (display-buffer-in-direction buffer alist)))
         (with-selected-window window
           (window-resize window
                          (- (round (* init-w (frame-pixel-width)))
