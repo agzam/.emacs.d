@@ -3,6 +3,10 @@
 ;; (open-gallery-from-attachments, find-file-in-attachments, attach-icon-for).
 ;; org-attach-file-and-insert-link is the org-download consumer.
 
+;; `yank-from-clipboard' binds yank-media's option, which a let binds
+;; lexically until yank-media loads
+(require 'yank-media)
+
 ;;;###autoload
 (defun org-attach-file-and-insert-link (path)
   "Download the file at PATH and insert an org link at point.

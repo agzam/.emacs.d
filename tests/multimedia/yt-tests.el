@@ -72,7 +72,10 @@ Point in that buffer sits at its start, where the sentinel must not search."
            (spy-on 'set-process-sentinel
                    :and-call-fake (lambda (_ fn) (setq sentinel fn)))
            ,@body)
-       (kill-buffer pbuf))))
+       ;; the kill query would take the spy's symbol for a process: native
+       ;; code calls the spy once any cl-letf gave get-buffer-process a trampoline
+       (let ((kill-buffer-query-functions nil))
+         (kill-buffer pbuf)))))
 
 (describe "yt-extract-video-y-entonces"
   :var (dir)

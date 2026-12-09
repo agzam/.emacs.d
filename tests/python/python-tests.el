@@ -18,17 +18,25 @@
 (defvar python-tests-grammar-dir
   (expand-file-name ".local/.cache/tree-sitter" test-config-root))
 
+(defun python-tests-assume-grammar ()
+  "Skip the running spec when no python grammar loads.
+A property calls this before `tc/checking', which counts a skip as a failure."
+  (let ((treesit-extra-load-path (cons python-tests-grammar-dir
+                                       treesit-extra-load-path)))
+    (assume (treesit-language-available-p 'python) "no python grammar")))
+
 (defmacro python-tests-with-ts (text &rest body)
   "Run BODY in a temp buffer holding TEXT with a python treesit parser."
   (declare (indent 1))
-  `(let ((treesit-extra-load-path (cons python-tests-grammar-dir
-                                        treesit-extra-load-path)))
-     (assume (treesit-language-available-p 'python) "no python grammar")
-     (with-temp-buffer
-       (insert ,text)
-       (treesit-parser-create 'python)
-       (goto-char (point-min))
-       ,@body)))
+  `(progn
+     (python-tests-assume-grammar)
+     (let ((treesit-extra-load-path (cons python-tests-grammar-dir
+                                          treesit-extra-load-path)))
+       (with-temp-buffer
+         (insert ,text)
+         (treesit-parser-create 'python)
+         (goto-char (point-min))
+         ,@body))))
 
 (defun python-tests-tree (files)
   "Make a temp dir holding empty FILES (relative paths) and return it."
@@ -517,6 +525,7 @@ Signal unless OUT and REPLACE ask for the output in place of the input."
 
 (describe "python--treesit-enclosing-scope"
   (it "lists the enclosing class and function names, outermost first"
+    (python-tests-assume-grammar)
     (tc/checking "scope chain" (:num-tests 40 :max-size 6)
         [levels (gen/not-empty
                  (gen/list (gen/tuple (gen/elements '("class %s:" "def %s():"))
@@ -546,6 +555,7 @@ Signal unless OUT and REPLACE ask for the output in place of the input."
 
 (describe "python--treesit-resolve-import"
   (it "resolves a name through any form of import"
+    (python-tests-assume-grammar)
     (tc/checking "imports" (:num-tests 60 :max-size 6)
         [mod python-tests-dotted-gen
          name python-tests-ident-gen

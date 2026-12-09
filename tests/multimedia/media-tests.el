@@ -429,14 +429,17 @@ Same dual-dialect traversal as `transient-layout-commands'."
             "Paused the tab; mpv loads it at %s, %sx" "12:34" 1.5))
 
   (it "waits for a browser that answers later"
-    (let (pending)
+    (let ((start (float-time))
+          pending)
       (spy-on 'navegosa-media-pause
               :and-call-fake (lambda (handler) (setq pending handler)))
       (spy-on 'mpv-play-url-at)
       (run-at-time 0.1 nil (lambda ()
                              (funcall pending '(:url "https://youtu.be/x" :time 3 :rate 1))))
       (media-detach-to-mpv)
-      (expect 'mpv-play-url-at :to-have-been-called-with "https://youtu.be/x" 3 1)))
+      (expect 'mpv-play-url-at :to-have-been-called-with "https://youtu.be/x" 3 1)
+      ;; a wait for the answer runs to its timeout, so the poll interval delays mpv
+      (expect (< (- (float-time) start) 0.6) :to-be t)))
 
   (it "starts at 0 at normal speed when the tab reports neither"
     (spy-on 'navegosa-media-pause

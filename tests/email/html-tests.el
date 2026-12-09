@@ -23,6 +23,13 @@ RENDERER defaults to `render-mail-html'."
           (buffer-string))
       (kill-buffer part))))
 
+(defun html-tests-quote (text)
+  "TEXT behind one level of > markers, bar the blank line that ends it."
+  (concat (mapconcat (lambda (line) (if (string-empty-p line) ">" (concat "> " line)))
+                     (split-string (string-remove-suffix "\n\n" text) "\n")
+                     "\n")
+          "\n\n"))
+
 (defun html-tests-line-face (text line)
   "Face on the first character of LINE in TEXT."
   (get-text-property (string-match (concat "^" (regexp-quote line) "$") text) 'face text))
@@ -195,9 +202,11 @@ The code face gets its background back after."
       (expect (substring-no-properties text) :to-equal "a\nb\n\n")
       (expect (html-tests-faces text "a\n" 1) :to-be nil)))
   (it "keeps a quoted list's own indentation behind the marker"
-    (expect (substring-no-properties
-             (html-tests-render "<blockquote><ul><li>x</li><li>y<ul><li>z</li></ul></li></ul></blockquote>"))
-            :to-equal "> *   x\n> *   y\n>\n>     *   z\n\n"))
+    ;; shr pads its bullets wider from Emacs 32 on
+    (let ((list "<ul><li>x</li><li>y<ul><li>z</li></ul></li></ul>"))
+      (expect (substring-no-properties
+               (html-tests-render (concat "<blockquote>" list "</blockquote>")))
+              :to-equal (html-tests-quote (substring-no-properties (html-tests-render list))))))
   (it "leaves the text before the part alone"
     (let ((part (generate-new-buffer " *html-tests part*")))
       (unwind-protect

@@ -8,6 +8,8 @@
 (require 'buttercup)
 (require 'test-check)
 (require 'spec-test)
+;; for `truncate-string-ellipsis', which Emacs 31 does not autoload
+(require 'mule-util)
 
 ;; eca's macro, defined before the module loads so its calls expand to it
 ;; rather than to a call of an unknown function.
@@ -597,13 +599,14 @@ the order given, oldest first, so recency is deterministic."
             (concat (substring "abcdef" 0 (- 6 (string-width (truncate-string-ellipsis))))
                     (truncate-string-ellipsis))))
 
-  ;; truncate-string-to-width signals on width 0 when it has to cut; the
-  ;; callers size every column to fit its texts, so none asks for that
+  ;; truncate-string-to-width cannot cut to a width narrower than its
+  ;; ellipsis, three columns where a batch Emacs lacks …; the callers cap
+  ;; a column at 20 columns and up, so none asks for that
   (it "fills exactly the width, keeping a text that fits"
     (tc/checking "column width" (:num-tests 100 :max-size 15)
         [text (gen/fmap (lambda (parts) (apply #'concat parts))
                         (gen/list (gen/elements '("a" "Z" " " "é" "中" "-"))))
-         width (gen/choose 1 12)]
+         width (gen/choose (string-width (truncate-string-ellipsis)) 12)]
       (let ((cell (eca-archive--column text width)))
         (expect (string-width cell) :to-equal width)
         (if (<= (string-width text) width)
