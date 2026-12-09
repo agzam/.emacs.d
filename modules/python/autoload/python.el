@@ -50,10 +50,6 @@
         (when (looking-at "^\\(import\\|from\\) ")
           (setq end (line-end-position)))
         (forward-line))
-      ;; If no imports found, position at a reasonable place
-      (when (= start end)
-        (goto-char start)
-        (setq end (point)))
       (let ((buf (edit-indirect-region start (min (1+ end) (point-max))
                                        :display-buffer)))
         (with-current-buffer buf

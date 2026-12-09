@@ -95,8 +95,6 @@ Worktree checkouts get named after the worktree container directory."
                          (expand-file-name (project-root proj))))
          (buf-dir-project (when buf-dir (project-current nil buf-dir)))
          (label (cond
-                 ((member major-mode '(gh-notify-mode)) buf-name)
-
                  (worktree?
                   (file-name-nondirectory
                    (expand-file-name ".." project-root)))

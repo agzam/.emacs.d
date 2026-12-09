@@ -104,7 +104,12 @@ Point starts at the position of the ^ marker (removed), else point-min."
 
   (it "reopens a done heading with the first keyword"
     (let ((org-todo-keywords '((sequence "TODO" "DONE"))))
-      (expect (car (org-tests--insert "* DONE x^\n" 'below)) :to-equal "* DONE x\n* TODO \n")))
+      (expect (car (org-tests--insert "* DONE x^\n" 'below)) :to-equal "* DONE x\n* TODO \n"))
+    ;; handed anything but a keyword, org-todo cycles to the first sequence's
+    (let ((org-todo-keywords '((sequence "TODO" "|" "DONE")
+                               (sequence "WAIT" "|" "CANCELLED"))))
+      (expect (car (org-tests--insert "* CANCELLED x^\n" 'below))
+              :to-equal "* CANCELLED x\n* WAIT \n")))
 
   (it "shows a heading inserted under a folded one"
     (with-org-buffer "* one\n** sub^\nbody\n* two\n"

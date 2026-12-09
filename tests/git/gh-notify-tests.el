@@ -169,24 +169,6 @@
                         (if (equal (plist-get subject :type) "Issue") "issues" "pull")
                         (plist-get thread :id)))))))
 
-(describe "gh-notify-notification-read-p"
-  (it "is nil for an unread notification and non-nil for a read one"
-    (let ((unread (gh-notify-notification-create
-                   :forge-obj (gh-notify-tests-forge-obj :unread-p t)))
-          (read (gh-notify-notification-create
-                 :forge-obj (gh-notify-tests-forge-obj :unread-p nil))))
-      (expect (gh-notify-notification-read-p unread) :to-be nil)
-      (expect (gh-notify-notification-read-p read) :to-be t)))
-  (it "reads the notification at point when given none"
-    (cl-letf (((symbol-function 'gh-notify-current-notification)
-               (lambda ()
-                 (gh-notify-notification-create
-                  :forge-obj (gh-notify-tests-forge-obj :unread-p nil)))))
-      (expect (gh-notify-notification-read-p) :to-be t)))
-  (it "is nil when the notification has no forge object"
-    (expect (gh-notify-notification-read-p (gh-notify-notification-create))
-            :to-be nil)))
-
 (defun gh-notify-tests--mark (&optional prev)
   "Mark the middle of three lines read; PREV moves back.
 Return (TEXT LINE READ-ONLY UNREAD STATUS-CALLS)."
@@ -197,10 +179,6 @@ Return (TEXT LINE READ-ONLY UNREAD STATUS-CALLS)."
          (kill-ring-yank-pointer nil)
          (interprogram-cut-function nil))
     (cl-letf (((symbol-function 'gh-notify-current-notification) (lambda () n))
-              ((symbol-function 'forge-get-repository)
-               (lambda (o) (and (eq o obj) 'repo)))
-              ((symbol-function 'forge-get-topic)
-               (lambda (repo topic) (list repo topic)))
               ((symbol-function 'gh-notify-set-notification-status)
                (lambda (notification status)
                  (push (list (eq notification n) status gh-notify-redraw-on-visit)

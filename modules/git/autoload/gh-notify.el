@@ -1,23 +1,12 @@
 ;;; modules/git/autoload/gh-notify.el -*- lexical-binding: t; -*-
 
-(defun gh-notify-notification-read-p (&optional notification)
-  "Non-nil when NOTIFICATION (or the one at point) is read."
-  (when-let* ((obj (gh-notify-notification-forge-obj
-                    (or notification
-                        (gh-notify-current-notification)))))
-    (not (oref obj unread-p))))
-
 ;;;###autoload
 (defun gh-notify-mark-read-and-move-next (&optional arg)
   "Mark notification read and move to the next (or prev if ARG)."
   (interactive)
   (let* ((notification (gh-notify-current-notification))
-         (forge-obj (gh-notify-notification-forge-obj notification))
-         (repo (forge-get-repository forge-obj))
-         (topic (forge-get-topic repo (gh-notify-notification-topic notification)))
          (gh-notify-redraw-on-visit nil)
          (_ (gh-notify-set-notification-status notification 'done)))
-    (ignore repo topic)
     (setf (cl-struct-slot-value
            'gh-notify-notification
            'unread notification) nil)

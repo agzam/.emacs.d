@@ -330,6 +330,23 @@ interns for lambda suffixes."
           (expect (tab-bar-name-fn)
                   :to-equal (concat "wt" (string #xE0020) " ▸ feature"))))))
 
+  (it "loads magit before it asks for the branch"
+    ;; magit-get-current-branch has no autoload
+    (let (loaded)
+      (with-temp-buffer
+        (cl-letf* ((real-require (symbol-function 'require))
+                   ((symbol-function 'require)
+                    (lambda (feature &rest args)
+                      (if (eq feature 'magit)
+                          (setq loaded t)
+                        (apply real-require feature args))))
+                   ((symbol-function 'buffer-file-name)
+                    (lambda (&optional _) "/tmp/notes.txt"))
+                   ((symbol-function 'magit-get-current-branch)
+                    (lambda () (unless loaded (error "Magit is not loaded"))))
+                   ((symbol-function 'project-current) #'ignore))
+          (expect (tab-bar-name-fn) :to-equal "/tmp/")))))
+
   (it "falls back to the file directory outside projects"
     (with-fake-feature 'magit
       (with-temp-buffer

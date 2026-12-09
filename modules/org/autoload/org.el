@@ -79,8 +79,7 @@
             (cond ((eq todo-type 'done)
                    ;; Doesn't make sense to create more "DONE" headings
                    (car (org-get-todo-keywords-for todo-keyword)))
-                  (todo-keyword)
-                  ('todo)))))))
+                  (todo-keyword)))))))
 
     (when (org-invisible-p)
       (org-fold-show-hidden-entry))

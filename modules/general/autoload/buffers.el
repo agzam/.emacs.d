@@ -10,7 +10,7 @@ Returns the count of killed buffers."
   (let* ((buffers (cl-remove-if-not
                    (lambda (buffer)
                      (let ((name (buffer-name buffer)))
-                       (and name (not (string-equal name ""))
+                       (and name
                             (or internal-too (/= (aref name 0) ?\s))
                             (string-match regexp name))))
                    (buffer-list))))

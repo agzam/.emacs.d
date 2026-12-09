@@ -51,13 +51,6 @@ point/player sync."
       (remove-overlays nil nil 'subtitle-metadata t)
     (save-excursion
       (goto-char (point-min))
-      ;; Skip VTT header if present
-      (when (looking-at "WEBVTT")
-        (forward-line 1)
-        (while (looking-at "^\\(NOTE\\|Kind:\\|Language:\\)")
-          (forward-line 1))
-        (when (looking-at "^$")
-          (forward-line 1)))
       ;; Match both SRT and VTT subtitle entries
       ;; SRT: number\ntimestamp --> timestamp\ntext\n\n
       ;; VTT with ID: id\ntimestamp --> timestamp\ntext\n\n
@@ -81,13 +74,6 @@ Works with both .srt and .vtt files."
         (buf (get-buffer-create "*Subtitle Text Only*")))
     (save-excursion
       (goto-char (point-min))
-      ;; Skip VTT header if present
-      (when (looking-at "WEBVTT")
-        (forward-line 1)
-        (while (looking-at "^\\(NOTE\\|Kind:\\|Language:\\)")
-          (forward-line 1))
-        (when (looking-at "^$")
-          (forward-line 1)))
       ;; Match both SRT and VTT subtitle entries
       ;; SRT: number\ntimestamp --> timestamp\ntext\n\n
       ;; VTT with ID: id\ntimestamp --> timestamp\ntext\n\n

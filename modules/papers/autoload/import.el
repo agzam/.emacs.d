@@ -134,7 +134,6 @@ hand-written entries write `doi'."
   (when (and bib (file-exists-p bib))
     (with-temp-buffer
       (insert-file-contents bib)
-      (goto-char (point-min))
       (let (matches)
         (while (re-search-forward regexp nil t)
           (push (string-trim (match-string 1)) matches))
