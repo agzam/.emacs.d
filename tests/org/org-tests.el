@@ -589,6 +589,10 @@ run in the buffer first."
     (expect (org-tests--dwim "- [ ]^ item\n") :to-equal '((org-toggle-checkbox (16))))
     (expect (org-tests--dwim "- [X]^ item\n") :to-equal '((org-toggle-checkbox nil))))
 
+  (it "toggles a checkbox from the item's text, as the docstring says"
+    (expect (org-tests--dwim "- [ ] it^em\n") :to-equal '((org-toggle-checkbox (16))))
+    (expect (org-tests--dwim "- [X] it^em\n") :to-equal '((org-toggle-checkbox nil))))
+
   (it "opens a timestamp or link the parser does not see"
     (expect (org-tests--dwim "* H\n:PROPERTIES:\n:A: <2026-01-0^1 Thu>\n:END:\n")
             :to-equal '((org-open-at-point)))

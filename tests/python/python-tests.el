@@ -657,6 +657,12 @@ Signal unless OUT and REPLACE ask for the output in place of the input."
       (puthash "value" "def run(self: Self@Job)" cnt)
       (expect (python-tests-fqn-via-lsp python-tests-definition-fixture cnt)
               :to-equal "pkg.mod.Job.run")))
+  (it "reads hover contents given as a string, and keeps the rest without a value"
+    (expect (python-tests-fqn-via-lsp python-tests-definition-fixture
+                                      "def run(self: Self@Job)")
+            :to-equal "pkg.mod.Job.run")
+    (expect (python-tests-fqn-via-lsp python-tests-definition-fixture '(:kind "markdown"))
+            :to-equal "pkg.mod.run"))
   (it "leaves out the class when hover names none"
     (expect (python-tests-fqn-via-lsp python-tests-definition-fixture
                                       '(:value "def run() -> None"))

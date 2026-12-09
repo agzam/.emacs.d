@@ -318,6 +318,9 @@ See `jinx-tests--dict-words' for the dictionary of each word."
       (expect (word-log-frequency "the" "en") :to-equal (- (log 1000) (log 1110)))
       (expect (word-log-frequency "The" "en") :to-equal (- (log 1000) (log 1110)))
       (expect (word-log-frequency "zzz" "en") :to-equal (- (log 10) (log 1110) 2))))
+  (it "takes a listed count of 0 as 1"
+    (jinx-tests--with-counts '("the\t1000" "one\t1" "none\t0")
+      (expect (word-log-frequency "none" "en") :to-equal (word-log-frequency "one" "en"))))
   (it "counts a word of several parts as its rarest part, less 2"
     (jinx-tests--with-counts '("the\t1000" "and\t100")
       (expect (word-log-frequency "and the" "en") :to-equal (- (log 100) (log 1100) 2))))

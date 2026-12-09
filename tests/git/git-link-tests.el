@@ -196,10 +196,24 @@
           (expect (plist-get res :kills) :to-equal '("https://h/u/r/pull/1"))
           (expect (plist-get res :messages) :to-equal '("https://h/u/r/pull/1"))))))
   (it "copies through browse-at-remote in magit buffers"
+    ;; like the real one, which returns what kill-new returns
     (let ((major-mode 'magit-status-mode))
-      (cl-letf (((symbol-function 'browse-at-remote-kill) (lambda () "u")))
-        (expect (plist-get (git-link-tests--capture (git-link-kill)) :value)
-                :to-equal "u")))))
+      (cl-letf (((symbol-function 'browse-at-remote-kill) (lambda () (kill-new "u") nil)))
+        (let ((res (git-link-tests--capture (git-link-kill))))
+          (expect (plist-get res :value) :to-equal "u")
+          (expect (plist-get res :kills) :to-equal '("u"))
+          (expect (plist-get res :messages) :to-equal '("u"))))))
+  (it "browses the url with BROWSE? in magit and forge topic buffers"
+    (let (browsed)
+      (cl-letf (((symbol-function 'browse-url) (lambda (u &rest _) (push u browsed)))
+                ((symbol-function 'browse-at-remote-kill) (lambda () (kill-new "u") nil))
+                ((symbol-function 'forge-current-topic) (lambda () 'topic))
+                ((symbol-function 'forge-get-url) (lambda (_) "https://h/u/r/pull/1?q=%20")))
+        (let ((major-mode 'magit-status-mode))
+          (git-link-tests--capture (git-link-kill :browse)))
+        (let ((major-mode 'forge-topic-mode))
+          (git-link-tests--capture (git-link-kill :browse))))
+      (expect browsed :to-equal '("https://h/u/r/pull/1?q=%20" "u")))))
 
 ;; Local Variables:
 ;; read-symbol-shorthands: (("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))

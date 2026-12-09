@@ -66,10 +66,11 @@ Signals an error if there is no current project."
      :pull (when (eq type 'pull)
              (match-string 4 url))
      :path (match-string 5 url)
+     ;; a path without extension stays whole: the caller fetches any file
      :ext (ignore-errors
             (replace-regexp-in-string
              ".*\\.\\([^.#]+\\)$" "\\1"
-             (match-string 5 url)))
+             (replace-regexp-in-string "#.*" "" (match-string 5 url))))
      :line (ignore-errors
              (let* ((fname (match-string 5 url))
                     (re ".*#L\\([0-9]+\\).*"))

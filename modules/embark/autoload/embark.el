@@ -354,7 +354,7 @@ through the minibuffer teardown."
        (exit-minibuffer)))))
 
 ;;;###autoload
-(defun embark-ephemeral-act (text)
+(defun embark-ephemeral-act (&optional text)
   "Act on TEXT using Embark via minibuffer interaction."
   (interactive)
   ;; reachable via browser-tab-act before embark ever loads

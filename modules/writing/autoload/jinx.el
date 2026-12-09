@@ -151,7 +151,7 @@ A word of several parts counts as its rarest part, less 2."
     (`(,table ,log-total . ,floor)
      (let ((logs (mapcar (lambda (part)
                            (if-let* ((count (gethash part table)))
-                               (- (log count) log-total)
+                               (- (log (max count 1)) log-total)
                              floor))
                          (split-string (downcase word) "[ '’-]" t))))
        (cond ((null logs) floor)

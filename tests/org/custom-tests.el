@@ -263,7 +263,7 @@
   (it "builds an org entry whose ID and alias org reads back"
     (require 'org-capture)
     (tc/checking "person entry" (:num-tests 50 :max-size 8)
-        [words (gen/vector (gen/not-empty gen/string-alphanumeric) 2 4)
+        [words (gen/vector (gen/not-empty gen/string-alphanumeric) 1 4)
          sep (gen/elements '(" " "  " "\t"))]
       (let* ((words (append words nil))
              (entry (cl-letf (((symbol-function 'read-from-minibuffer)
@@ -280,8 +280,17 @@
           (expect (split-string-and-unquote (org-entry-get nil "roam_aliases"))
                   :to-equal (list (mapconcat #'capitalize words " ")))
           (expect (org-get-heading t t t t)
-                  :to-equal (format "%s %s" (capitalize (car words))
-                                    (upcase (substring (cadr words) 0 1)))))))))
+                  :to-equal (if (cdr words)
+                                (format "%s %s" (capitalize (car words))
+                                        (upcase (substring (cadr words) 0 1)))
+                              (capitalize (car words))))))))
+
+  (it "refuses an empty name"
+    (require 'org-capture)
+    (cl-letf (((symbol-function 'read-from-minibuffer) (lambda (&rest _) "  "))
+              ((symbol-function 'org-capture-get) #'ignore)
+              ((symbol-function 'gui-get-selection) #'ignore))
+      (expect (person-w-name-based-id) :to-throw 'user-error))))
 
 ;; Local Variables:
 ;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))

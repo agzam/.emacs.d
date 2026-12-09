@@ -211,6 +211,11 @@
         (expreg-transient--insert-browser-url))
       (expect (buffer-string) :to-equal "see [docs](http://ex.com/a) here")))
 
+  (it "replaces the region with the url outside org and markdown"
+    (expreg-tests--with-url "https://ex.com/a" 'text-mode
+      (expreg-transient--insert-browser-url)
+      (expect (buffer-string) :to-equal "see https://ex.com/a here")))
+
   (it "leaves the text alone when the browser has no web URL"
     (expreg-tests--with-url "about:blank" 'org-mode
       (expreg-transient--insert-browser-url)

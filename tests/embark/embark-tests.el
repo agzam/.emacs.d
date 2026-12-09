@@ -859,7 +859,29 @@
           (expect (embark-ephemeral-act "the text") :to-equal "done")))
       (expect timer :to-equal '(0.1 nil embark-act))
       (expect seen :to-equal '(("Act on: " "the text") nil nil nil
-                               ((t embark--ephemeral-cleanup)) ret-action)))))
+                               ((t embark--ephemeral-cleanup)) ret-action))))
+
+  (it "loads embark first, whose options it binds"
+    (let ((embark-post-action-hooks nil) required)
+      (cl-letf* ((real-require (symbol-function 'require))
+                 ((symbol-function 'require)
+                  (lambda (feature &rest args)
+                    (if (eq feature 'embark)
+                        (push feature required)
+                      (apply real-require feature args))))
+                 ((symbol-function 'run-with-timer) #'ignore)
+                 ((symbol-function 'read-string) (lambda (&rest _) "typed")))
+        (embark-ephemeral-act "x"))
+      (expect required :to-equal '(embark))))
+
+  (it "runs as a command, reading the text from an empty minibuffer"
+    (let ((embark-post-action-hooks nil) seen)
+      (with-fake-feature 'embark
+        (cl-letf (((symbol-function 'run-with-timer) #'ignore)
+                  ((symbol-function 'read-string)
+                   (lambda (&rest args) (setq seen args) "typed")))
+          (expect (call-interactively #'embark-ephemeral-act) :to-equal "typed")))
+      (expect seen :to-equal '("Act on: " nil)))))
 
 ;; Local Variables:
 ;; read-symbol-shorthands: (("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))

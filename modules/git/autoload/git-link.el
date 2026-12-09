@@ -28,8 +28,10 @@
                   ((pred (lambda (x) (string-match-p "forge-topic" (symbol-name x))))
                    (git-link-forge-topic))
 
+                  ;; browse-at-remote-kill returns kill-new's nil, not the url
                   ((pred (lambda (x) (string-match-p "magit" (symbol-name x))))
-                   (message (browse-at-remote-kill)))
+                   (browse-at-remote-kill)
+                   (message "%s" (car kill-ring)))
 
                   ;; #'git-link fn detestably has been made to be exclusively called
                   ;; interactively, so I had to temporarily redefine #'git-link--new
@@ -49,8 +51,9 @@
   "Copy the URL of the forge topic at point."
   (interactive)
   (let ((url (forge-get-url (forge-current-topic))))
-    (message url)
-    (kill-new url)))
+    (message "%s" url)
+    (kill-new url)
+    url))
 
 ;;;###autoload
 (defun git-https-url->ssh (url)

@@ -120,7 +120,10 @@ and if it is set to nil, then it would forcefully create the ID."
                        (seq-map #'string-trim)
                        (seq-map #'capitalize)))
          (id (mapconcat #'downcase (reverse name-parts) "-"))
-         (name (format "%s %s" (car name-parts)
-                       (substring (cadr name-parts) 0 1)))
+         (name (if (cdr name-parts)
+                   (format "%s %s" (car name-parts) (substring (cadr name-parts) 0 1))
+                 (car name-parts)))
          (full-name (mapconcat #'identity name-parts " ")))
+    (unless name-parts
+      (user-error "No name given"))
     (format "%s\n:PROPERTIES:\n:ID: %s\n:roam_aliases: \"%s\"\n:END:" name id full-name)))

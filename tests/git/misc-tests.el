@@ -112,9 +112,11 @@
     (let ((parts (bisect-github-url
                   "https://github.com/f/r/blob/main/src/code.py#L42")))
       (expect (plist-get parts :line) :to-equal "42")
-      ;; known quirk (parity with doom.d): the ext regexp can't see past
-      ;; the #L anchor, so :ext degrades to the whole path
-      (expect (plist-get parts :ext) :to-equal "src/code.py#L42")))
+      (expect (plist-get parts :ext) :to-equal "py")))
+  (it "keeps a path without extension as :ext, which marks it a file to fetch"
+    (expect (plist-get (bisect-github-url "https://github.com/f/r/blob/main/Makefile#L3")
+                       :ext)
+            :to-equal "Makefile"))
   (it "errors on non-github urls"
     (expect (bisect-github-url "https://example.com/not/github")
             :to-throw 'error))

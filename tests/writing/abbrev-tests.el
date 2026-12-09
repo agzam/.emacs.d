@@ -55,8 +55,9 @@ THEN, a function, runs after the keys; the text comes back after it."
               (gen/tuple (gen/return word) (gen/choose 1 (1- (length word))))))
   "A lowercase word and a cut inside it, where a contraction puts its apostrophe.")
 
+;; every word longer than the generated ones, so a lead never expands itself
 (defconst abbrev-tests-lead-gen
-  (gen/elements '("" "so " "we said, " "x\n"))
+  (gen/elements '("" "meanwhile " "everyone shouted, " "x\n"))
   "Text typed before the abbrev.")
 
 (describe "late apostrophe in abbrev expansion"

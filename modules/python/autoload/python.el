@@ -235,7 +235,9 @@
                                       (lsp--text-document-position-params)))
                                 (resp (lsp--send-request req))
                                 (cnt (lsp:hover-contents resp)))
-                      (or (plist-get cnt :value) (gethash "value" cnt))))
+                      (cond ((stringp cnt) cnt)
+                            ((hash-table-p cnt) (gethash "value" cnt))
+                            ((plistp cnt) (plist-get cnt :value)))))
              (class-name (when (and hover (string-match
                                            "Self@\\([a-zA-Z_][a-zA-Z0-9_]*\\)" hover))
                            (match-string 1 hover))))

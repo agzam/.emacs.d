@@ -233,12 +233,12 @@ If on a:
                 (org-element-property :end lineage))
              (org-open-at-point arg))))
 
-        (`paragraph
-         (org--toggle-inline-images-in-subtree))
-
         ((guard (org-element-property :checkbox (org-element-lineage context '(item) t)))
          (let ((match (and (org-at-item-checkbox-p) (match-string 1))))
            (org-toggle-checkbox (if (equal match "[ ]") '(16)))))
+
+        (`paragraph
+         (org--toggle-inline-images-in-subtree))
 
         (_
          (if (or (org-in-regexp org-ts-regexp-both nil t)

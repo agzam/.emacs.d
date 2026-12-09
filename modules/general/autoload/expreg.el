@@ -55,7 +55,7 @@ has fontified the current window."
     (pcase major-mode
       ('org-mode (insert (org-link-make-string url txt)))
       ('markdown-mode (markdown-insert-inline-link txt url))
-      (_ url))))
+      (_ (insert url)))))
 
 ;;;###autoload
 (transient-define-prefix expreg-transient ()
