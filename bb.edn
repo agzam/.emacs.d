@@ -20,6 +20,23 @@
                "--eval" (format "(when (and (featurep 'native-compile) (fboundp 'startup-redirect-eln-cache)) (startup-redirect-eln-cache %s))"
                                 (pr-str (str (fs/path root ".local" ".cache" "eln"))))])
 
+            (defn with-sandbox-env
+              "Call F with the environment of a test Emacs, then delete its sandbox.
+HOME and TMPDIR point into a fresh directory under /tmp, so a test or a
+mutant that writes or deletes around its files never reaches the user's
+files, nor the Emacs server socket in the real TMPDIR."
+              [f]
+              (let [dir (fs/create-temp-dir {:dir "/tmp" :prefix "emacsd-test"})
+                    home (str (fs/create-dirs (fs/path dir "home")))
+                    tmp (str (fs/create-dirs (fs/path dir "tmp")))]
+                (try (f {"HOME" home "TMPDIR" (str tmp "/")
+                         "GIT_AUTHOR_NAME" "test" "GIT_AUTHOR_EMAIL" "test@example.com"
+                         "GIT_COMMITTER_NAME" "test" "GIT_COMMITTER_EMAIL" "test@example.com"})
+                     ;; a worker mutante killed may still be writing into it
+                     (finally (try (fs/delete-tree dir)
+                                   (catch Exception _
+                                     (println "note: could not remove" (str dir))))))))
+
             (defn repo-files
               "Files under root that git tracks or would track, matching PATTERNS."
               [& patterns]
@@ -179,8 +196,9 @@ empty stdin makes a package that prompts at load time fail, not wait."
   ;; mpv and subed are test deps because the player-sharing specs drive
   ;; their real IPC clients against a fake mpv socket.  org-mime is one
   ;; because the compose specs run its conversion, visual-fill-column
-  ;; because the thread view turns it on.
-  deps {:doc "Install test deps (buttercup, parseedn, transient, mpv, subed, org-mime, visual-fill-column) into .local/.cache/test-elpa"
+  ;; because the thread view turns it on.  test-check, spec and mutante
+  ;; are on no archive, so package-vc clones them.
+  deps {:doc "Install test deps (buttercup, parseedn, transient, mpv, subed, org-mime, visual-fill-column, test-check, spec, mutante) into .local/.cache/test-elpa"
         :task (apply p/shell
                      (concat emacs-batch
                              ["--eval" (format "(setq package-user-dir %s)" (pr-str test-elpa))
@@ -191,7 +209,10 @@ empty stdin makes a package that prompts at load time fail, not wait."
                               ;; treats the built-in transient as already satisfied.  A
                               ;; missing dep refreshes the archive list first: a cached one
                               ;; names versions the archive no longer serves
-                              "--eval" "(let (fresh) (dolist (p '(buttercup parseedn transient mpv subed org-mime visual-fill-column)) (unless (assq p package-alist) (unless fresh (package-refresh-contents) (setq fresh t)) (package-install (cadr (assq p package-archive-contents))))))"]))}
+                              "--eval" "(let (fresh) (dolist (p '(buttercup parseedn transient mpv subed org-mime visual-fill-column)) (unless (assq p package-alist) (unless fresh (package-refresh-contents) (setq fresh t)) (package-install (cadr (assq p package-archive-contents))))))"
+                              ;; a clone registered as a project writes projects.eld into the config root
+                              "--eval" "(setq package-vc-register-as-project nil)"
+                              "--eval" "(dolist (repo '(\"test-check.el\" \"spec.el\" \"mutante.el\")) (unless (package-installed-p (intern (file-name-sans-extension repo))) (package-vc-install (concat \"https://github.com/agzam/\" repo))))"]))}
 
   lint {:doc "check-parens over every tracked .el file"
         :task (apply p/shell {:dir root}
@@ -224,15 +245,59 @@ empty stdin makes a package that prompts at load time fail, not wait."
                (doseq [[label n] [["source" source] ["tests" tests] ["total" (merge-with + source tests)]]]
                  (row label (map (comp abbreviate n) kinds))))}
 
-  test {:doc "Run the buttercup suites in tests/"
+  test {:doc "Run the buttercup suites in tests/, or in the directories and test files given: `bb test [DIR|FILE...]`"
         :depends [deps]
         ;; :dir matters: buttercup-run-discover finds nothing from foreign cwds
-        :task (apply p/shell {:dir root}
-                     (concat emacs-batch
-                             ["--eval" (format "(setq package-user-dir %s)" (pr-str test-elpa))
-                              "-f" "package-initialize"
-                              "--eval" "(setq buttercup-stack-frame-style 'omit)"
-                              "-f" "buttercup-run-discover" (str (fs/path root "tests"))]))}
+        :task (let [paths (map (fn [path] (str (fs/path root path)))
+                               (or (seq *command-line-args*) ["tests"]))]
+                (with-sandbox-env
+                  (fn [env]
+                    (apply p/shell {:dir root :extra-env env}
+                           (concat emacs-batch
+                                   ["--eval" (format "(setq package-user-dir %s)" (pr-str test-elpa))
+                                    "-f" "package-initialize"
+                                    "--eval" "(setq buttercup-stack-frame-style 'omit)"]
+                                   ;; files load first; discovery then runs their suites too
+                                   (let [{files true dirs false}
+                                         (group-by (fn [path] (str/ends-with? path ".el")) paths)]
+                                     (concat (mapcat (fn [file] ["-l" file]) files)
+                                             (if dirs
+                                               (cons "-f" (cons "buttercup-run-discover" dirs))
+                                               ["-f" "buttercup-run"]))))))))}
+
+  ;; The suite loads before -f, so mutante's workers load it too and set up
+  ;; the stubs a module needs before it loads; the whole suite would cost
+  ;; each worker a minute and more before its first mutant.
+  mutate {:doc "Mutation-test a source file with mutante: `bb mutate FILE [FLAG...]`, with mutante's flags (--defuns REGEXP, --jobs N, 4 by default, --timeout-constant S). The suite is every test file under FILE's tests/ directory or naming FILE or one of its defuns. Exit code 2 means a mutant survived"
+          :depends [deps]
+          :task (let [[file & flags] *command-line-args*
+                      _ (when-not (and file (fs/regular-file? (fs/path root file)))
+                          (println "usage: bb mutate FILE [FLAG...]")
+                          (System/exit 1))
+                      names (keep (fn [line]
+                                    (second (re-find (re-pattern "^\\((?:cl-defun|defun|define-minor-mode)\\s+([^\\s()]+)") line)))
+                                  (str/split-lines (slurp (str (fs/path root file)))))
+                      module (let [[_ dir] (re-find (re-pattern "^(?:modules/)?([^/]+)/") file)]
+                               (when dir (str "tests/" dir "/")))
+                      suite (filter (fn [test]
+                                      (or (and module (str/starts-with? test module))
+                                          (let [text (slurp (str (fs/path root test)))]
+                                            (some (fn [s] (str/includes? text s)) (cons file names)))))
+                                    (repo-files "tests/*-tests.el"))]
+                  (println (format "mutate: %d test files: %s" (count suite) (str/join ", " suite)))
+                  (System/exit
+                   (with-sandbox-env
+                     (fn [env]
+                       (:exit (apply p/shell {:continue true :dir root :extra-env env}
+                                 (concat emacs-batch
+                                         ["--eval" (format "(setq package-user-dir %s)" (pr-str test-elpa))
+                                          "-f" "package-initialize"
+                                          "--eval" "(setq buttercup-stack-frame-style 'omit)"]
+                                         (mapcat (fn [test] ["-l" (str (fs/path root test))]) suite)
+                                         ["-l" "mutante" "-f" "mutante-batch-and-exit"]
+                                         (when-not (some #{"--jobs"} flags) ["--jobs" "4"])
+                                         flags
+                                         [(str (fs/path root file))])))))))}
 
   smoke {:doc "Full Elpaca boot in a pty; verdict comes from the result marker"
          :task (run-pty-probe
