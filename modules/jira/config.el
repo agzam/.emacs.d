@@ -48,12 +48,9 @@
             :nv "E" #'go-jira-edit
             :nv "q" #'kill-buffer-and-window
             :nv "gr" #'go-jira-view-mode-refresh
-            ;; An edit session's minor map inherits org-mode-map, whose
-            ;; localleader "r" (roam) would shadow a reply key on "r" there.
             (:localleader
              (:prefix ("c" . "comment")
-              :desc "new" "c" #'go-jira-comment-add
-              :desc "reply" "r" #'go-jira-comment-reply)
+              :desc "comment or reply" "c" #'go-jira-comment-add)
              (:prefix ("i" . "insert")
               :desc "mention" "m" #'go-jira-insert-mention)))))
 
@@ -65,8 +62,7 @@
             :nv "gr" #'go-jira-board-refresh
             (:localleader
              (:prefix ("c" . "comment")
-              :desc "new" "c" #'go-jira-comment-add
-              :desc "reply" "r" #'go-jira-comment-reply)
+              :desc "comment or reply" "c" #'go-jira-comment-add)
              (:prefix ("i" . "insert")
               :desc "mention" "m" #'go-jira-insert-mention)))))
 
