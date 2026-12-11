@@ -23,3 +23,9 @@ Overlay positions go stale in buffers rewritten under it (eca-chat streaming)."
     (args-out-of-range
      (when (bound-and-true-p completion-preview-active-mode)
        (completion-preview-active-mode -1)))))
+
+;;;###autoload
+(defun after-org-heading-stars-p ()
+  "Non-nil in Org when only a heading's stars and spaces precede point."
+  (and (derived-mode-p 'org-mode)
+       (looking-back "^\\*+ *" (pos-bol))))

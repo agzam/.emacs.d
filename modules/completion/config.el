@@ -48,6 +48,9 @@
   (dolist (cmd '(org-self-insert-command org-delete-backward-char
                  evil-delete-backward-char-and-join))
     (add-to-list 'completion-preview-commands cmd))
+  ;; M-l right after typing a heading's stars means `org-metaright', not
+  ;; accepting the model's guess of the heading text.
+  (add-hook 'completion-preview-inhibit-functions #'after-org-heading-stars-p)
   (map! :map completion-preview-active-mode-map
         ;; Accept the preview even where a major mode grabs <tab> (ECA, Org).
         "<tab>" #'completion-preview-insert

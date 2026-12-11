@@ -145,6 +145,17 @@
                          evil-delete-backward-char-and-join))
         (expect (completion-config-tests--has-form command config) :to-be-truthy))))
 
+  (it "shows no preview right after a heading's stars, where M-l demotes"
+    (let ((config (use-package-body-forms
+                   (cddr (cl-find-if (lambda (f)
+                                       (and (eq (car-safe f) 'use-package)
+                                            (eq (cadr f) 'completion-preview)))
+                                     forms))
+                   :config)))
+      (expect config :to-contain
+              '(add-hook 'completion-preview-inhibit-functions
+                         #'after-org-heading-stars-p))))
+
   (it "ranks the preview's candidates with hintsight-sort"
     (expect (plist-get (completion-config-tests--settings 'completion-preview)
                        'completion-preview-sort-function)
