@@ -38,6 +38,9 @@
               :around #'embark-hide-which-key-indicator)
 
   (advice-add #'embark-keymap-prompter :around #'embark-cycle-backward-a)
+  ;; embark-bindings and prefix help reach the completing-read prompter
+  ;; without this one, so only embark-act's M-h list shows command names
+  (advice-add #'embark-keymap-prompter :around #'embark-command-names-a)
 
   (defadvice! embark-select-next-line-a (orig-fn &rest args)
     "embark-select always moves to the next item upon selection."

@@ -602,6 +602,65 @@
       (embark-cycle-backward-a (lambda (&rest _) 'embark-cycle))
       (expect prefix-arg :to-be 3))))
 
+(defun embark-tests--command-name (def)
+  "Name DEF the way `embark--command-name' does for the shapes keymaps hold."
+  (cond ((stringp (car-safe def)) (car def))
+        ((eq (car-safe def) 'menu-item) (cadr def))
+        ((symbolp def) (symbol-name def))
+        (t "<unnamed>")))
+
+(defun embark-tests--advised-name (def)
+  "Name `embark-command-names-a' gives DEF over the stand-in naming."
+  (cl-letf (((symbol-function 'embark--command-name) #'embark-tests--command-name))
+    (embark-command-names-a #'embark--command-name def)))
+
+(defconst embark-tests--command-gen
+  (gen/fmap (lambda (s) (intern (concat "cmd-" s))) gen/string-alphanumeric)
+  "Command symbols, never nil.")
+
+(describe "embark-command-names-a"
+  (it "names a command wrapped in a which-key description by the command"
+    (tc/checking "described command" 100
+        [desc gen/string-alphanumeric
+         cmd embark-tests--command-gen
+         menu-item gen/boolean]
+      (expect (embark-tests--advised-name
+               (if menu-item (list 'menu-item desc cmd) (cons desc cmd)))
+              :to-equal (symbol-name cmd))))
+
+  ;; a cmd! lambda has no name to show
+  (it "keeps the description of a command that has no name"
+    (tc/checking "described lambda" 100
+        [desc gen/string-alphanumeric
+         menu-item gen/boolean]
+      (let ((cmd (lambda () (interactive))))
+        (expect (embark-tests--advised-name
+                 (if menu-item (list 'menu-item desc cmd) (cons desc cmd)))
+                :to-equal desc))))
+
+  (it "names a binding without a description the way embark does"
+    (tc/checking "bare binding" 100
+        [def (gen/one-of [embark-tests--command-gen
+                          (gen/return (lambda () (interactive)))
+                          gen/string-alphanumeric])]
+      (expect (embark-tests--advised-name def)
+              :to-equal (embark-tests--command-name def))))
+
+  (it "hands FN its arguments and returns its value"
+    (expect (embark-command-names-a #'list 1 2) :to-equal '(1 2)))
+
+  ;; the prompter it wraps exits with a quit on C-g
+  (it "restores embark's naming after FN returns or quits"
+    (cl-letf (((symbol-function 'embark--command-name) #'embark-tests--command-name))
+      (embark-command-names-a #'ignore)
+      (expect (symbol-function 'embark--command-name)
+              :to-be 'embark-tests--command-name)
+      (condition-case nil
+          (embark-command-names-a (lambda () (signal 'quit nil)))
+        (quit nil))
+      (expect (symbol-function 'embark--command-name)
+              :to-be 'embark-tests--command-name))))
+
 ;; with-fake-feature keeps embark-preview's (require 'embark) inert; every
 ;; internal it touches is stubbed per spec
 (describe "embark-preview"

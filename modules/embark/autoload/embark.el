@@ -149,6 +149,17 @@ targets."
       cmd)))
 
 ;;;###autoload
+(defun embark-command-names-a (fn &rest args)
+  "Call FN with ARGS, showing command names instead of which-key descriptions."
+  (letf! ((defun embark--command-name (def)
+            (funcall embark--command-name
+                     (if-let* ((cmd (keymap--menu-item-binding def))
+                               ((symbolp cmd)))
+                         cmd
+                       def))))
+    (apply fn args)))
+
+;;;###autoload
 (defun embark-preview ()
   "Preview the target: forge for GitHub topics/files, eww for urls, else dwim."
   (interactive)
