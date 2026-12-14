@@ -3,8 +3,9 @@
 ;;; Items related to a Jira ticket, a pull request or a Slack thread
 
 ;; `find-related-items' runs `autopilot.bb related' and streams what it finds
-;; into a buffer.  The links show their labels but keep their URLs as text,
-;; so embark offers the same actions on them as anywhere else.
+;; into a buffer.  The links show their labels but keep their URLs, and a
+;; note its file, as text, so embark offers the same actions on them as
+;; anywhere else.
 
 (require 'seq)
 (require 'subr-x)
@@ -21,7 +22,8 @@
           "\\|[^/]+\\.slack\\.com/archives/\\)")
   "Match the URLs a walk can start from.")
 
-(defconst related-items--sources '(("slack" . "Slack") ("github" . "GitHub") ("jira" . "Jira"))
+(defconst related-items--sources
+  '(("slack" . "Slack") ("github" . "GitHub") ("jira" . "Jira") ("notes" . "Notes"))
   "Sources in the order the buffer shows them, with their titles.")
 
 ;;; Seeds
@@ -44,6 +46,17 @@
       ;; read as text: org parses #+SOURCE as a name for the next element
       (when (re-search-forward "^#\\+SOURCE: *\\(https://[^ \t\n]+\\)" nil t)
         (match-string-no-properties 1)))))
+
+(defun related-items--seed (seed)
+  "SEED as a walk starts from it: a Jira browse URL becomes its key.
+A URL that no walk reads signals a `user-error'."
+  (let ((case-fold-search nil))
+    (cond ((string-match "\\`https?://[^/]+/browse/\\([A-Z][A-Z0-9_]+-[0-9]+\\)" seed)
+           (match-string 1 seed))
+          ((and (string-match-p "\\`[a-z][a-z0-9+.-]*://" seed)
+                (not (string-match-p related-items--url-regexp seed)))
+           (user-error "No walk starts from %s" seed))
+          (t seed))))
 
 (defun related-items--read-seed ()
   "Read a seed, the one at point or this thread's by default.
@@ -100,15 +113,20 @@ the last newline."
 ;;; Rendering
 
 (defun related-items--target (item)
-  "The text embark acts on for ITEM: a Jira key, or a URL shown as its label.
-The label of a weak find is dimmed."
+  "The text embark acts on for ITEM, a Jira key, a note's file or a URL.
+A file or a URL shows as the item's label, dimmed for a weak find."
   (let ((face (if (plist-get item :weak) '(shadow link) 'link)))
-    (if (equal (plist-get item :source) "jira")
-        (propertize (plist-get item :label) 'face face 'related-items-target t)
-      (propertize (plist-get item :url)
-                  'display (propertize (plist-get item :label) 'face face)
-                  'help-echo (plist-get item :url)
-                  'related-items-target t))))
+    (pcase (plist-get item :source)
+      ("jira" (propertize (plist-get item :label) 'face face 'related-items-target t))
+      ("notes" (let ((file (abbreviate-file-name (plist-get item :path))))
+                 (propertize file
+                             'display (propertize (plist-get item :label) 'face face)
+                             'help-echo (format "%s:%d" file (plist-get item :line))
+                             'related-items-target t)))
+      (_ (propertize (plist-get item :url)
+                     'display (propertize (plist-get item :label) 'face face)
+                     'help-echo (plist-get item :url)
+                     'related-items-target t)))))
 
 (defun related-items--how (item)
   "How ITEM was found, from its parent's side."
@@ -274,13 +292,25 @@ The label of a weak find is dimmed."
           (end (next-single-property-change (point) 'related-items-item nil (point-max))))
       (text-property-any start end 'related-items-target t))))
 
+(defun related-items--visit-note (item)
+  "Show the note of ITEM at its heading."
+  (pop-to-buffer (find-file-noselect (plist-get item :path)))
+  (goto-char (point-min))
+  (forward-line (1- (plist-get item :line)))
+  (when (derived-mode-p 'org-mode)
+    (org-fold-show-context)))
+
 (defun related-items-visit ()
-  "Act on the item at point the way RET acts on its link or key elsewhere."
+  "Act on the item at point the way RET acts on its link or key elsewhere.
+A note opens at its heading."
   (interactive)
   (if-let* ((position (related-items--target-position)))
-      (save-excursion
-        (goto-char position)
-        (embark-dwim))
+      (let ((item (get-text-property position 'related-items-item)))
+        (if (equal (plist-get item :source) "notes")
+            (related-items--visit-note item)
+          (save-excursion
+            (goto-char position)
+            (embark-dwim))))
     (user-error "No related item on this line")))
 
 (defun related-items-rerun ()
@@ -313,11 +343,12 @@ The label of a weak find is dimmed."
 
 ;;;###autoload
 (defun find-related-items (seed)
-  "Find what is related to SEED in Slack, Jira and GitHub.
-SEED is a Jira key, a GitHub pull request or issue URL, or a Slack
-permalink.  The finds stream into a buffer of their own."
+  "Find what is related to SEED in Slack, Jira, GitHub and the notes.
+SEED is a Jira key or browse URL, a GitHub pull request or issue URL or
+ORG/REPO#N, or a Slack permalink.  The finds stream into a buffer of their own."
   (interactive (list (related-items--read-seed)))
-  (let ((buffer (get-buffer-create (related-items--buffer-name seed))))
+  (let* ((seed (related-items--seed seed))
+         (buffer (get-buffer-create (related-items--buffer-name seed))))
     (with-current-buffer buffer
       (unless (derived-mode-p 'related-items-mode)
         (related-items-mode))

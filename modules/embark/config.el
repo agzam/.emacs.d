@@ -260,7 +260,11 @@
       ("c" . "convert")
       :desc "markdown link" "m" #'link-plain->link-markdown
       :desc "org-mode link" "o" #'link-plain->link-org-mode
-      :desc "bug-reference" "b" #'link-plain->link-bug-reference))
+      :desc "bug-reference" "b" #'link-plain->link-bug-reference)
+    ;; org links reach this map too, as embark-org composes it into
+    ;; org-url-link's; a URL no walk reads is refused right away
+    ( :prefix ("f" . "find")
+      :desc "related" "r" #'find-related-items))
 
    (:map embark-markdown-link-map
          ( :prefix
@@ -268,6 +272,8 @@
            :desc "default" "b" (cmd! (process-external-url (markdown-link-url-at-point)))
            :desc "browser" "o" (cmd! (browse-url-externally (markdown-link-url-at-point)))
            :desc "eww" "e" (cmd! (eww-open-in-other-window (markdown-link-url-at-point))))
+         ( :prefix ("f" . "find")
+           :desc "related" "r" (cmd! (find-related-items (markdown-link-url-at-point))))
          "v" #'forge-visit-topic-via-url
          ( :prefix
            ("c" . "convert")

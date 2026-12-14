@@ -300,15 +300,17 @@
 (describe "related-items--entry"
   (it "shows the target, the title cut to 100 and how it was found, dimmed exactly when weak"
     (tc/checking "entry" (:num-tests 100 :max-size 30)
-        [source (gen/elements '("jira" "github" "slack"))
+        [source (gen/elements '("jira" "github" "slack" "notes"))
          weak gen/boolean
          title (gen/fmap (lambda (parts) (apply #'concat parts))
                          (gen/list (gen/elements '("fix" " " "\n" "a b" "\t" "longword-0123456789"))))
          status (gen/elements '(nil "Open" "merged"))]
       (let* ((jira (equal source "jira"))
+             (note (equal source "notes"))
              (item (list :source source :label (if jira "SAC-7" "o/r#7")
                          :url (if jira "https://qlik-dev.atlassian.net/browse/SAC-7"
                                 "https://github.com/o/r/pull/7")
+                         :path "/n/daily/2026-12.org" :line 12
                          :title title :status status :weak weak :via '("SAC-1") :how "link"))
              (entry (related-items--entry item))
              (lines (split-string entry "\n"))
@@ -321,7 +323,13 @@
         (expect (list (length lines) (car (last lines))) :to-equal '(3 ""))
         (expect (substring-no-properties entry 0 2) :to-equal "  ")
         (expect (substring-no-properties entry 2 target-end)
-                :to-equal (if jira "SAC-7" "https://github.com/o/r/pull/7"))
+                :to-equal (cond (jira "SAC-7")
+                                (note "/n/daily/2026-12.org")
+                                (t "https://github.com/o/r/pull/7")))
+        (expect (get-text-property 2 'help-echo entry)
+                :to-equal (cond (jira nil)
+                                (note "/n/daily/2026-12.org:12")
+                                (t "https://github.com/o/r/pull/7")))
         (expect (substring-no-properties entry target-end (length (car lines)))
                 :to-equal (concat "  " want-title))
         (expect label-face :to-equal (if weak '(shadow link) 'link))
@@ -355,13 +363,13 @@
   (it "finds an entry's own key or link from every position of its two lines"
     (tc/checking "target" (:num-tests 40 :max-size 8)
         [specs (gen/not-empty
-                (gen/list (gen/tuple (gen/elements '("jira" "github" "slack"))
+                (gen/list (gen/tuple (gen/elements '("jira" "github" "slack" "notes"))
                                      (gen/choose 0 9)
                                      (gen/elements '("fix" "two\nlines" "" "a b")))))]
       (let ((items (seq-map-indexed
                     (pcase-lambda (`[,source ,score ,title] i)
                       (list :source source :score (/ score 10.0) :title title
-                            :via '("SAC-1") :how "link"
+                            :via '("SAC-1") :how "link" :path (format "/n/%d.org" i) :line 1
                             :label (pcase source
                                      ("jira" (format "SAC-%d" (+ 100 i)))
                                      ("github" (format "o/r#%d" i))
@@ -383,9 +391,10 @@
                                               target 'related-items-target nil (point-max)))))
                        (and target
                             (equal (buffer-substring-no-properties target end)
-                                   (if (equal "jira" (plist-get item :source))
-                                       (plist-get item :label)
-                                     (plist-get item :url))))))
+                                   (pcase (plist-get item :source)
+                                     ("jira" (plist-get item :label))
+                                     ("notes" (plist-get item :path))
+                                     (_ (plist-get item :url)))))))
                    (seq-filter (lambda (position) (get-text-property position 'related-items-item))
                                (number-sequence (point-min) (1- (point-max)))))
                   :to-equal nil))))))
@@ -500,7 +509,28 @@
 
   (it "has no thread to walk from outside a Slack thread"
     (with-temp-buffer
-      (expect (find-related-items-for-thread) :to-throw 'user-error))))
+      (expect (find-related-items-for-thread) :to-throw 'user-error)))
+
+  (it "takes a Jira browse URL as its key, and a GitHub or Slack URL or no URL as it is"
+    (tc/checking "seed" (:num-tests 100 :max-size 10)
+        [project (gen/fmap (lambda (chars) (concat "S" chars))
+                           (gen/vector (gen/elements '(?A ?Q ?C ?1 ?_)) 1 4))
+         number (gen/choose 1 99999)
+         host (gen/elements '("qlik-dev.atlassian.net" "jira.example.com"))
+         scheme (gen/elements '("https://" "http://"))
+         tail (gen/elements '("" "?focusedCommentId=9" "#comment" "/"))]
+      (let ((key (format "%s-%d" project number)))
+        (expect (related-items--seed (concat scheme host "/browse/" key tail)) :to-equal key)
+        (dolist (seed (list key
+                            (format "o/r#%d" number)
+                            (format "https://github.com/o/r/pull/%d" number)
+                            (format "https://x.slack.com/archives/C1/p17%d" number)))
+          (expect (related-items--seed seed) :to-equal seed)))))
+
+  (it "refuses a URL that no walk reads"
+    (dolist (url '("https://example.com/a" "https://www.youtube.com/watch?v=1" "file:///n/x.org"
+                   "https://github.com/o/r" "https://qlik-dev.atlassian.net/browse/sac-1"))
+      (expect (related-items--seed url) :to-throw 'user-error))))
 
 (describe "related-items--render"
   (it "shows the state once, however often it renders, and keeps point's line and column"
@@ -561,6 +591,79 @@
         (let ((before (point)))
           (related-items-visit)
           (expect (point) :to-be before))))))
+
+(describe "notes in the results"
+  :var (note)
+  (before-each
+    (setq note (list :id "note:daily/2026-12.org:2" :source "notes" :kind "note" :label "2026-12"
+                     :title "Lewis asking about the driver" :url "file:///n/daily/2026-12.org"
+                     :path "/n/daily/2026-12.org" :line 2 :status "2026-12-14 Monday" :score 0.9
+                     :depth 1 :via '("SAC-1") :how "mention")))
+
+  (it "come last, a note's file as text shown as its label, under the headings above it"
+    (let ((text (related-items--text (list :seed-arg "SAC-1" :phase 'done
+                                           :items (list note (car related-tests--items))))))
+      (expect (substring-no-properties text)
+              :to-equal (concat "Related to SAC-1\n\n"
+                                "Jira (1)\n"
+                                "  SAC-2  Tap fails again\n"
+                                "    Open, linked from SAC-1 (relates to)\n"
+                                "\n"
+                                "Notes (1)\n"
+                                "  /n/daily/2026-12.org  Lewis asking about the driver\n"
+                                "    2026-12-14 Monday, mentions SAC-1\n"))
+      (expect (related-tests--target-at text "2026-12") :to-equal '("/n/daily/2026-12.org" "2026-12"))))
+
+  (it "show a file under the home directory from ~"
+    (expect (substring-no-properties
+             (related-items--target (plist-put (copy-sequence note) :path (expand-file-name "~/org/x.org"))))
+            :to-equal "~/org/x.org"))
+
+  (it "open at their heading on RET, without embark"
+    (let* ((file (make-temp-file "related-note" nil ".org" "* 2026-12-14 Monday\n** Lewis\nSAC-1\n* Later\n"))
+           (item (plist-put (copy-sequence note) :path file))
+           visited)
+      (unwind-protect
+          (cl-letf (((symbol-function 'embark-dwim) (lambda () (error "Embark acted on a note"))))
+            (with-temp-buffer
+              (related-items-mode)
+              (setq related-items--state (list :seed-arg "SAC-1" :phase 'done :items (list item)))
+              (related-items--render)
+              (goto-char (point-min))
+              (search-forward "mentions SAC-1")
+              (save-window-excursion
+                (related-items-visit)
+                ;; /tmp is a symlink on macOS, and a test may visit truenames
+                (setq visited (list (file-truename (buffer-file-name)) (line-number-at-pos)
+                                    (buffer-substring-no-properties (line-beginning-position)
+                                                                    (line-end-position)))))))
+        (when-let* ((buffer (find-buffer-visiting file))) (kill-buffer buffer))
+        (delete-file file))
+      (expect visited :to-equal (list (file-truename file) 2 "** Lewis"))))
+
+  (it "open a note that is already visited and folded at its heading, unfolded"
+    (let* ((file (make-temp-file "related-note" nil ".org" "* 2026-12-14 Monday\n** Lewis\nSAC-1\n* Later\nmore\n"))
+           (item (plist-put (copy-sequence note) :path file))
+           (visiting (find-file-noselect file))
+           seen)
+      (unwind-protect
+          (progn
+            (with-current-buffer visiting
+              (org-overview)
+              (goto-char (point-max)))
+            (with-temp-buffer
+              (related-items-mode)
+              (setq related-items--state (list :seed-arg "SAC-1" :phase 'done :items (list item)))
+              (related-items--render)
+              (goto-char (point-min))
+              (search-forward "mentions SAC-1")
+              (save-window-excursion
+                (related-items-visit)
+                (setq seen (list (eq (current-buffer) visiting) (line-number-at-pos)
+                                 (invisible-p (point)))))))
+        (kill-buffer visiting)
+        (delete-file file))
+      (expect seen :to-equal '(t 2 nil)))))
 
 (describe "the walk process"
   (after-all
@@ -649,6 +752,21 @@
         (expect (related-items--buffer-name short) :to-equal (concat "*related: " short "*"))
         (expect (related-items--buffer-name (concat scheme path tail))
                 :to-equal (concat "*related: " path "*")))))
+
+  (it "starts no walk from a URL that no walk reads"
+    (expect (find-related-items "https://example.com/a") :to-throw 'user-error)
+    (expect (get-buffer "*related: example.com/a*") :to-be nil))
+
+  (it "walks from the key of a Jira browse URL, in the key's buffer"
+    (let (seeds)
+      (cl-letf (((symbol-function 'related-items--start) (lambda (seed) (push seed seeds))))
+        (unwind-protect
+            (progn
+              (find-related-items "https://qlik-dev.atlassian.net/browse/SAC-5?x=1")
+              (expect seeds :to-equal '("SAC-5"))
+              (expect (get-buffer "*related: SAC-5*") :to-be-truthy))
+          (when-let* ((buffer (get-buffer "*related: SAC-5*")))
+            (kill-buffer buffer))))))
 
   (it "shows the walk in its own buffer, and walks there again when asked again"
     (let ((related-items-program "sh")

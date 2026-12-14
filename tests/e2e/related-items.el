@@ -93,12 +93,13 @@
 
 ;;; Cases
 
-(defun related-items-e2e--walk-from (label text search type seed)
-  "Press f r on the TYPE target after SEARCH in a text file holding TEXT.
-LABEL names the target in the transcript; the walk must start from SEED."
+(defun related-items-e2e--walk-from (label text search type seed &optional ext)
+  "Press f r on the TYPE target after SEARCH in a file holding TEXT.
+LABEL names the target in the transcript; the walk must start from SEED.
+EXT picks the file's mode, txt by default."
   (related-items-e2e--forget-seed)
   (let* ((act (e2e-act-case (list :label (format "related items: embark f r on a %s" label)
-                                  :ext "txt" :text text :search search :type type
+                                  :ext (or ext "txt") :text text :search search :type type
                                   :keys "f r" :want text)))
          (buffer (get-buffer (related-items--buffer-name seed))))
     (when buffer (related-items-e2e--wait buffer))
@@ -162,6 +163,55 @@ LABEL names the target in the transcript; the walk must start from SEED."
       (related-items-e2e--walk-from "bug reference" "see singer-io/tap-workday-raas#40 now" "#40"
                                     'bug-reference-link "singer-io/tap-workday-raas#40"))))
 
+(defun related-items-e2e--refused ()
+  "Press f r on a URL that no walk reads."
+  (related-items-e2e--forget-seed)
+  (let* ((text "see https://example.com/page now")
+         (act (e2e-act-case (list :label "related items: f r on a URL that no walk reads"
+                                  :ext "txt" :text text :search "example" :type 'url
+                                  :keys "f r" :want text))))
+    (related-items-e2e--result "f r on a URL that no walk reads refuses it and starts no walk"
+                               (list (plist-get act :type) (car (plist-get act :err))
+                                     (related-items-e2e--seed)
+                                     (get-buffer "*related: example.com/page*"))
+                               (list 'url 'user-error nil nil))))
+
+(defun related-items-e2e--note-file ()
+  "Write the note the stand-in walk finds, its heading on line 2."
+  (let ((file (expand-file-name "notes.org" e2e-work-dir)))
+    (with-temp-file file
+      (insert "* 2026-12-14 Monday\n** Lewis asking about the driver\nSAC-1\n* Later\n"))
+    file))
+
+(defun related-items-e2e--note-line (file)
+  "The JSON line of a find in the note FILE, at its heading on line 2."
+  (json-serialize
+   (list :event "item"
+         :item (list :id "note:notes.org:2" :source "notes" :kind "note" :label "notes"
+                     :title "Lewis asking about the driver" :url (concat "file://" file)
+                     :path file :line 2 :status "2026-12-14 Monday" :score 0.9 :depth 1
+                     :via ["SAC-1"] :how "mention"))))
+
+(defun related-items-e2e--note (buffer file)
+  "Check the find in the note FILE in the results BUFFER."
+  (pop-to-buffer buffer)
+  (delete-other-windows)
+  (let ((type (related-items-e2e--target-type buffer (abbreviate-file-name file))))
+    (with-current-buffer buffer
+      (goto-char (point-min))
+      (search-forward "Lewis asking about the driver"))
+    (let* ((err (related-items-e2e--keys (kbd "RET")))
+           (note (find-buffer-visiting file))
+           (got (list type err
+                      (and note (eq note (window-buffer (selected-window))))
+                      (and note (with-current-buffer note
+                                  (list (line-number-at-pos)
+                                        (buffer-substring-no-properties (line-beginning-position)
+                                                                        (line-end-position))))))))
+      (when note (kill-buffer note))
+      (related-items-e2e--result "a note is a file target, and RET opens it at its heading"
+                                 got (list 'file nil t '(2 "** Lewis asking about the driver"))))))
+
 (defun related-items-e2e--quit ()
   "Press q in the buffer of a walk that still runs."
   (let ((related-items-script
@@ -214,21 +264,33 @@ LABEL names the target in the transcript; the walk must start from SEED."
   (require 'embark)
   (let* ((jira (and (memq 'jira active-modules) (require 'go-jira nil t) t))
          (pr "https://github.com/o/r/pull/3")
+         (note (related-items-e2e--note-file))
+         (lines (append (butlast related-items-e2e--lines 2)
+                        (list (related-items-e2e--note-line note))
+                        (last related-items-e2e--lines 2)))
          (related-items-program "sh")
          (related-items-script
           (related-items-e2e--script
-           "walk.sh" (concat "cat <<'EOF'\n" (string-join related-items-e2e--lines "\n") "\nEOF"))))
+           "walk.sh" (concat "cat <<'EOF'\n" (string-join lines "\n") "\nEOF"))))
     (unwind-protect
         (append
          (related-items-e2e--walk-from "pull request URL" (concat "see " pr " now") "github.com/o"
                                        'github-pr pr)
          (related-items-e2e--results (get-buffer (related-items--buffer-name pr)) jira)
+         (list (related-items-e2e--note (get-buffer (related-items--buffer-name pr)) note))
          (if jira
              (related-items-e2e--walk-from "Jira ticket" "see SAC-1 soon" "SAC-" 'jira-ticket "SAC-1")
            (list (list :label "related items: embark f r on a Jira ticket SKIPPED, no jira module here"
                        :ok t :got "skip" :want "skip")))
          (related-items-e2e--walk-from "Slack permalink" (concat "see " related-items-e2e--slack-url " now")
                                        "qlikdev" 'slack-message related-items-e2e--slack-url)
+         (related-items-e2e--walk-from "Slack link in an org file"
+                                       (concat "* x\nsee [[" related-items-e2e--slack-url "][the thread]] now\n")
+                                       "qlikdev" 'org-url-link related-items-e2e--slack-url "org")
+         (related-items-e2e--walk-from "Slack link in markdown"
+                                       (concat "see [the thread](" related-items-e2e--slack-url ") now\n")
+                                       "qlikdev" 'markdown-link related-items-e2e--slack-url "md")
+         (list (related-items-e2e--refused))
          (related-items-e2e--bug-reference)
          (list (related-items-e2e--quit))
          (related-items-e2e--thread))
