@@ -80,12 +80,14 @@
        :actions (("b b" . forge-visit-topic-via-url)
                  ("RET" . forge-visit-topic-via-url)
                  ("c b" . link->link-bug-reference)
+                 ("f r" . find-related-items)
                  ("g c" . magit-clone-simple)))
       (github-issue
        :pattern "github\\.com/[^/]+/[^/]+/issues/[0-9]+"
        :actions (("b b" . forge-visit-topic-via-url)
                  ("RET" . forge-visit-topic-via-url)
                  ("c b" . link->link-bug-reference)
+                 ("f r" . find-related-items)
                  ("g c" . magit-clone-simple)))
       (github-file
        :pattern "github\\.com/[^/]+/[^/]+/blob/[^/]+/.+"
@@ -112,7 +114,8 @@
       (slack-message
        :pattern "\\`https://[^/]+\\.slack\\.com/archives/[^/]+/p[0-9]+"
        :actions (("b b" . slacko-thread-capture)
-                 ("RET" . slacko-thread-capture))))
+                 ("RET" . slacko-thread-capture)
+                 ("f r" . find-related-items))))
     "Complete url configuration with patterns and actions."
     :type '(alist :key-type (choice (const nil) symbol)
             :value-type plist)
@@ -297,6 +300,8 @@
          ( :prefix ("b" . "browse")
            "b" #'bug-reference-visit-topic
            "o" #'bug-reference-browse)
+         ( :prefix ("f" . "find")
+           :desc "related" "r" #'find-related-items)
          ( :prefix
            ("c" . "convert")
            :desc "markdown link" "m" #'link-bug-reference->link-markdown

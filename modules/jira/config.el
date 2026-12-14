@@ -72,6 +72,8 @@
     (setf (alist-get 'go-jira-autopilot-submit embark-target-injection-hooks)
           '(embark--ignore-target))
     (map! :map go-jira-embark-jira-ticket-map
+          ;; what embark-dwim runs on a ticket
+          "RET" #'go-jira-view-ticket
           (:prefix ("j" . "jira")
            :desc "change status" "s" #'go-jira-change-status
            :desc "assign"        "a" #'go-jira-assign
@@ -85,7 +87,8 @@
            :desc "in browser" "o" #'go-jira-browse-ticket-url)
           (:prefix ("f" . "find")
            :desc "GH PRs"        "g" #'go-jira-find-pull-requests-on-github
-           :desc "Slack Threads" "s" #'go-jira-search-slack-threads)
+           :desc "Slack Threads" "s" #'go-jira-search-slack-threads
+           :desc "related"       "r" #'find-related-items)
           (:prefix ("c" . "convert")
            :desc "link" "l" #'go-jira-ticket->link
            :desc "link+desc" "d" #'go-jira-ticket->num+description

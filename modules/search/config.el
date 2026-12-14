@@ -92,8 +92,20 @@
 (use-package slacko
   :ensure (slacko :host github :repo "agzam/slacko.el")
   :defer t
+  :init
+  ;; thread buffers come from slacko-thread, which loads without slacko
+  (after! slacko-thread
+    (map! :map slacko-thread-mode-map
+          :localleader
+          :desc "related items" "R" #'find-related-items-for-thread))
   :config
   (setopt slacko-default-host "qlikdev.slack.com"))
+
+;; The map comes from autoload/related.el; general holds this until it loads.
+(map! :map related-items-mode-map
+      :n "RET" #'related-items-visit
+      :n "gr"  #'related-items-rerun
+      :n "q"   #'related-items-quit)
 
 ;; extracted from this module's autoload/search.el (was zoxide-find +
 ;; add-to-zoxide-cache); the dired module turns tracking on, eshell/z reads
