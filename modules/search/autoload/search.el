@@ -60,11 +60,9 @@ targets - and the URL's buffer position in `consult--candidate'."
 
 ;;;###autoload
 (defun consult-line-collect-urls (&optional ignore-regexp)
-  "Like `consult-line', but over the buffer's URL-bearing lines.
-Lines matching IGNORE-REGEXP are skipped.  Selecting jumps to the URL;
-preview only on `consult-preview-key'.  Embark sees the bare URL - the
-`multi-category' candidates refine to `url' targets - so all url
-actions apply."
+  "Jump to a URL in the buffer, previewing where each one sits.
+Lines matching IGNORE-REGEXP are skipped.  Candidates are embark `url'
+targets, so all url actions apply."
   (interactive)
   ;; consult--read is only bound once consult loads
   (require 'consult)
@@ -78,7 +76,10 @@ actions apply."
      :sort nil
      :require-match t
      :lookup #'consult--lookup-candidate
-     :state (consult--jump-state))))
+     :state (consult--jump-state)
+     :preview-key 'any
+     ;; vertico's C-SPC runs `embark-preview', which opens url targets in eww
+     :keymap (define-keymap "<remap> <embark-preview>" #'ignore))))
 
 ;;;###autoload
 (defun search-in-project ()

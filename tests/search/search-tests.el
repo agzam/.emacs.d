@@ -202,7 +202,36 @@
         (expect (plist-get captured-opts :sort) :to-be nil)
         ;; point landed on the second url, not at bol
         (expect (line-number-at-pos) :to-equal 2)
-        (expect (looking-at "https://two\\.example/y") :to-be-truthy)))))
+        (expect (looking-at "https://two\\.example/y") :to-be-truthy))))
+
+  (it "previews on every move, with embark-preview kept out of the read"
+    (with-temp-buffer
+      (insert "see https://one.example/x now\n")
+      (let (captured-opts)
+        (cl-letf (((symbol-function 'consult--jump-state) (lambda () #'ignore))
+                  ((symbol-function 'consult--read)
+                   (lambda (_cands &rest opts) (setq captured-opts opts) nil)))
+          (consult-line-collect-urls))
+        (expect (plist-get captured-opts :preview-key) :to-be 'any)
+        (expect (lookup-key (plist-get captured-opts :keymap) [remap embark-preview])
+                :to-be #'ignore))))
+
+  (it "loads consult before reading, when nothing loaded it yet"
+    ;; `features' is not special, so a plain let would hide the suite's
+    ;; (provide 'consult) from this file only, never from `require'
+    (let ((dir (make-temp-file "consult-stand-in" t)))
+      (unwind-protect
+          (dlet ((load-path (cons dir load-path))
+                 (features (remq 'consult features)))
+            (with-temp-file (expand-file-name "consult.el" dir)
+              (insert ";;; -*- lexical-binding: t; -*-\n(provide 'consult)\n"))
+            (with-temp-buffer
+              (insert "see https://one.example/x now\n")
+              (cl-letf (((symbol-function 'consult--jump-state) (lambda () #'ignore))
+                        ((symbol-function 'consult--read) #'ignore))
+                (consult-line-collect-urls)))
+            (expect (featurep 'consult) :to-be t))
+        (delete-directory dir t)))))
 
 ;; Local Variables:
 ;; read-symbol-shorthands: (("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
