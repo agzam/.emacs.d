@@ -124,10 +124,14 @@
    #'org-indent-mode
    #'yas-minor-mode-on
    #'backlink-count-mode
+   #'link-suggestions-in-notes-h
    ;; fboundp: flycheck waits on :checkers - unguarded, the void call
    ;; aborted the rest of org-mode-hook (live probe caught it)
    (defun flycheck-disable-h ()
      (when (fboundp 'flycheck-mode) (flycheck-mode -1))))
+
+  ;; on a link suggestion, `vulpea-find' starts from its text
+  (advice-add 'vulpea-find :around #'link-suggestions-prefill-a)
 
   (add-hook! 'org-capture-mode-hook #'recenter)
 
