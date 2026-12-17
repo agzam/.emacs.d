@@ -11,7 +11,7 @@
 
 (defconst note-search-e2e--files
   '(("car.org" . "#+title: Car\n* Tires\n** Discount Tire\n:PROPERTIES:\n:ID: tire\n:END:\nQuote for new tires.\n")
-    ("work.org" . "#+title: Work\n* Mutation testing\n:PROPERTIES:\n:ID: work\n:END:\nThe tests caught two bugs.\n"))
+    ("work.org" . "#+title: Work\n* Mutation testing\n:PROPERTIES:\n:ID: work\n:END:\nThe tests caught two bugs.\n** Replied to Shai, their repro attempt missed things\n"))
   "Files of the scenario and their text.")
 
 (defun note-search-e2e--case (label got want)
@@ -21,24 +21,28 @@
 
 (defun note-search-e2e--index (dir)
   "Write the scenario's files into DIR and index them; return the index file.
-The tire note points along the first axis, the work note along the second."
+The tire note points along the first axis, the work note along the second;
+the sections come from the files, as the index worker takes them."
   (let* ((file (expand-file-name "index.db" dir))
-         (db (note-embeddings--open file)))
+         (db (note-embeddings--open file))
+         (notes (mapcar (pcase-lambda (`(,name ,id ,level ,title ,file-title ,outline ,vector))
+                          (let ((path (expand-file-name name dir)))
+                            (with-temp-file path
+                              (insert (alist-get name note-search-e2e--files nil nil #'equal)))
+                            (list (list id path level
+                                        (with-temp-buffer
+                                          (insert-file-contents path)
+                                          (search-forward (concat "* " title))
+                                          (pos-bol))
+                                        title file-title outline)
+                                  vector)))
+                        '(("car.org" "tire" 2 "Discount Tire" "Car" ("Tires") [1.0 0.0 0.0])
+                          ("work.org" "work" 1 "Mutation testing" "Work" nil [0.0 1.0 0.0])))))
     (unwind-protect
-        (pcase-dolist (`(,name ,id ,level ,title ,file-title ,outline ,vector)
-                       '(("car.org" "tire" 2 "Discount Tire" "Car" ("Tires") [1.0 0.0 0.0])
-                         ("work.org" "work" 1 "Mutation testing" "Work" nil [0.0 1.0 0.0])))
-          (let ((path (expand-file-name name dir)))
-            (with-temp-file path (insert (alist-get name note-search-e2e--files nil nil #'equal)))
-            (note-embeddings--store
-             db (list (list id path level
-                            (with-temp-buffer
-                              (insert-file-contents path)
-                              (search-forward (concat "* " title))
-                              (pos-bol))
-                            title file-title outline)
-                      "" "hash")
-             vector)))
+        (progn
+          (pcase-dolist (`(,note ,vector) notes)
+            (note-embeddings--store db (list note "" "hash") vector))
+          (note-embeddings--write-sections db nil (note-embeddings--all-sections (mapcar #'car notes))))
       (sqlite-close db))
     file))
 
@@ -90,8 +94,11 @@ Return what FINISH saw, or why the search did not end."
           (note-embeddings--db nil)
           (note-embeddings--synced t))
       (cl-letf (((symbol-function 'note-embeddings--embed)
-                 (lambda (_inputs callback)
-                   (run-at-time 0.05 nil callback [[0.9 0.1 0.0]])))
+                 (lambda (inputs callback)
+                   ;; a query about the repro means the work note, any other the tire note
+                   (run-at-time 0.05 nil callback (if (string-search "repro" (car inputs))
+                                                      [[0.1 0.9 0.0]]
+                                                    [[0.9 0.1 0.0]]))))
                 ((symbol-function 'note-embeddings--queue)
                  (lambda (files) (push files queued))))
         (unwind-protect
@@ -119,6 +126,16 @@ Return what FINISH saw, or why the search did not end."
                             (car-safe seen))))
                 (error err))
               '("car.org" "** Discount Tire" nil "Discount Tire  Car > Tires"))
+             (note-search-e2e--case
+              "a note found by its words names their heading, and RET opens it there"
+              (condition-case err
+                  (let ((seen (note-search-e2e--run "repro attempt" (lambda (_) (kbd "RET")))))
+                    (list (file-name-nondirectory (or buffer-file-name (buffer-name)))
+                          (buffer-substring-no-properties (pos-bol) (pos-eol))
+                          (car-safe seen)))
+                (error err))
+              '("work.org" "** Replied to Shai, their repro attempt missed things"
+                "Mutation testing > Replied to Shai, their repro attempt missed things  Work"))
              (note-search-e2e--case
               "a search from a region leaves out the note that holds it"
               (condition-case err

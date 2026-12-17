@@ -203,6 +203,48 @@ holds.  The text of a note is its subtree without the notes inside it."
     (insert-file-contents file)
     (note-embeddings--texts notes)))
 
+(defun note-embeddings--section-starts ()
+  "Return where each section of the current buffer starts: its top, then each heading."
+  (thread-last
+    (seq-reduce (pcase-lambda (`(,pos . ,starts) line)
+                  (cons (+ pos (length line) 1)
+                        (if (string-match-p "\\`\\*+ " line) (cons pos starts) starts)))
+                (split-string (buffer-substring-no-properties (point-min) (point-max)) "\n")
+                (list (point-min) (point-min)))
+    (cdr)
+    (reverse)
+    (delete-dups)))
+
+(defun note-embeddings--sections (notes)
+  "Return (ID POS HEADING TEXT) for each section of the current buffer.
+A section is the top of the file or a heading's own text, up to the next
+heading; it belongs to the note of NOTES whose text holds it.  A section
+no note holds is left out, and a file note's top starts with its title."
+  (let* ((spans (reverse (note-embeddings--spans notes)))
+         (starts (note-embeddings--section-starts)))
+    (seq-keep
+     (pcase-lambda (`(,beg . ,end))
+       (when-let* ((owner (car (seq-find (pcase-lambda (`(,_ ,from ,to)) (and (<= from beg) (< beg to)))
+                                         spans)))
+                   (heading (save-excursion
+                              (goto-char beg)
+                              (if (looking-at note-embeddings--heading-re)
+                                  (note-embeddings--plain-links (match-string-no-properties 1))
+                                "")))
+                   (text (string-trim
+                          (concat (if (and (= beg (point-min)) (zerop (nth 2 owner))) (nth 4 owner) "")
+                                  "\n"
+                                  (note-embeddings--clean (buffer-substring-no-properties beg end)))))
+                   ((not (string-empty-p text))))
+         (list (car owner) beg heading text)))
+     (cl-mapcar #'cons starts (append (cdr starts) (list (point-max)))))))
+
+(defun note-embeddings--file-sections (file notes)
+  "Return the sections of NOTES, the rows of FILE, as `note-embeddings--sections'."
+  (with-temp-buffer
+    (insert-file-contents file)
+    (note-embeddings--sections notes)))
+
 (defun note-embeddings--json-list (json)
   "Return the list JSON holds, nil for an absent or null one."
   (unless (member json '(nil "null"))
@@ -363,6 +405,9 @@ length, from another model, is left out."
     (unless (sqlite-select db "SELECT 1 FROM pragma_table_info('notes') WHERE name = 'tags'")
       (sqlite-execute db "ALTER TABLE notes ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'"))
     (sqlite-execute db "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value NOT NULL)")
+    (sqlite-execute db (concat "CREATE VIRTUAL TABLE IF NOT EXISTS sections USING fts5("
+                               "text, id UNINDEXED, path UNINDEXED, pos UNINDEXED, heading UNINDEXED,"
+                               " tokenize = 'porter unicode61 remove_diacritics 2')"))
     db))
 
 (defun note-embeddings--tags (note)
@@ -419,6 +464,27 @@ Notes in a file that cannot be read are left out."
      (list id path pos title (note-embeddings--context (car document))
            (note-embeddings--tags (car document)) hash scale bytes))))
 
+(defun note-embeddings--all-sections (notes)
+  "Return (PATH . SECTIONS) for each readable file that NOTES name."
+  (seq-keep (pcase-lambda (`(,file . ,group))
+              (when (file-readable-p file)
+                (cons file (note-embeddings--file-sections file group))))
+            (seq-group-by #'cadr notes)))
+
+(defun note-embeddings--write-sections (db files sections)
+  "Replace in DB the sections of FILES, or of every file when FILES is nil.
+SECTIONS holds (PATH . SECTIONS) per file, as `note-embeddings--all-sections'
+gives them."
+  (if files
+      (dolist (file files)
+        (sqlite-execute db "DELETE FROM sections WHERE path = ?" (list file)))
+    (sqlite-execute db "DELETE FROM sections"))
+  (pcase-dolist (`(,path . ,file-sections) sections)
+    (pcase-dolist (`(,id ,pos ,heading ,text) file-sections)
+      (sqlite-execute db (concat "INSERT INTO sections (text, id, path, pos, heading)"
+                                 " VALUES (?, ?, ?, ?, ?)")
+                      (list text id path pos heading)))))
+
 (defun note-embeddings--sync (db notes files embed)
   "Bring the index DB up to date with NOTES, the rows of Vulpea's database.
 FILES limits the work to the notes in them; nil means all notes.  EMBED
@@ -432,10 +498,11 @@ of notes embedded."
                                 (not (gethash id alive))
                                 id))
                          stored))
-         (documents (note-embeddings--documents
-                     (if files
-                         (seq-filter (lambda (note) (member (nth 1 note) files)) notes)
-                       notes)))
+         (scope (if files
+                    (seq-filter (lambda (note) (member (nth 1 note) files)) notes)
+                  notes))
+         (documents (note-embeddings--documents scope))
+         (sections (note-embeddings--all-sections scope))
          (fresh (seq-remove (pcase-lambda (`(,note ,_ ,hash))
                               (equal hash (gethash (car note) hashes)))
                             documents)))
@@ -449,6 +516,7 @@ of notes embedded."
                                    " context = ?, tags = ? WHERE id = ?")
                         (list path pos title (note-embeddings--context (car document))
                               (note-embeddings--tags (car document)) id))))
+    (note-embeddings--write-sections db files sections)
     (sqlite-commit db)
     (seq-do-indexed
      (lambda (batch i)
@@ -622,57 +690,131 @@ them all in a step of its own once the last slice is in."
             (run-at-time 0 nil #'note-embeddings--scan
                          query (car (car (last rows))) all done)))))
 
-(defun note-embeddings--top (scored excluded)
-  "Return (SCORE ID PATH POS TITLE CONTEXT) for the best of SCORED.
-SCORED holds (SCORE . ROWID) pairs; the note with the id EXCLUDED is
-left out."
-  (let* ((best (seq-take (sort scored :key #'car :reverse t)
-                         (1+ note-embeddings-results)))
-         (rows (and best
-                    (sqlite-select (note-embeddings--db)
-                                   (format (concat "SELECT rowid, id, path, pos, title, context"
-                                                   " FROM notes WHERE rowid IN (%s)")
-                                           (mapconcat (lambda (pair) (number-to-string (cdr pair)))
-                                                      best ","))))))
-    (seq-take (seq-keep (pcase-lambda (`(,score . ,rowid))
-                          (when-let* ((row (assq rowid rows))
-                                      ((not (equal (nth 1 row) excluded))))
-                            (cons score (cdr row))))
-                        best)
-              note-embeddings-results)))
+(defvar note-embeddings-words 8
+  "Words of a query the word index ranks by, the longest first.")
+
+(defconst note-embeddings--stop-words
+  '("a" "an" "and" "are" "as" "at" "be" "been" "but" "by" "can" "did" "do" "does" "for"
+    "from" "had" "has" "have" "he" "her" "his" "i" "if" "in" "into" "is" "it" "its" "me"
+    "my" "no" "not" "of" "on" "or" "our" "she" "so" "than" "that" "the" "their" "them"
+    "then" "there" "these" "they" "this" "to" "too" "us" "was" "we" "were" "what" "when"
+    "which" "who" "will" "with" "would" "you" "your")
+  "Words too common to rank notes by.")
+
+(defvar note-embeddings-word-weight 0.3
+  "Share of the word match in a note's rank; its meaning has the rest.")
+
+(defun note-embeddings--match (text)
+  "Return the FTS5 query for the words of TEXT, or nil when it has none.
+Common words go and only the longest few stay, which keeps it fast."
+  (when-let* ((words (thread-last
+                       (split-string (downcase text) "[^[:alnum:]]+" t)
+                       (seq-remove (lambda (word) (member word note-embeddings--stop-words)))
+                       (seq-uniq)
+                       (seq-sort-by #'length #'>)
+                       (take note-embeddings-words))))
+    (mapconcat (lambda (word) (format "\"%s\"" word)) words " OR ")))
+
+(defun note-embeddings--word-hits (text excluded)
+  "Return (ID POS HEADING BM25) of the notes whose sections match the words of TEXT.
+The 200 best sections count; the best note comes first, each note once
+with its best section, and the note with the id EXCLUDED is left out.
+An index without sections gives none."
+  (when-let* ((match (note-embeddings--match text)))
+    (condition-case nil
+        (sqlite-select (note-embeddings--db)
+                       ;; SQLite takes the bare columns from the row that holds the min
+                       (concat "SELECT id, pos, heading, min(score) FROM"
+                               " (SELECT id, pos, heading, rank AS score FROM sections"
+                               " WHERE sections MATCH ? AND id IS NOT ? ORDER BY rank LIMIT 200)"
+                               " GROUP BY id ORDER BY min(score)")
+                       (list match excluded))
+      (sqlite-error nil))))
+
+(defun note-embeddings--fused (score low high strength)
+  "Return the rank of a note whose meaning gives SCORE and whose words STRENGTH.
+SCORE counts between LOW and HIGH, the worst and best of the search, and
+STRENGTH is its word match against the best one, from 0 to 1; either may
+be nil for none."
+  (+ (* (- 1 note-embeddings-word-weight)
+        (if (and score (< low high)) (/ (- score low) (- high low)) 0.0))
+     (* note-embeddings-word-weight (or strength 0.0))))
+
+(defun note-embeddings--top (scored excluded words)
+  "Return (SCORE ID PATH POS TITLE CONTEXT HEADING) for the best notes.
+SCORED holds the (SCORE . ROWID) of the notes by meaning, WORDS the
+`note-embeddings--word-hits'; `note-embeddings--fused' weighs the two.
+The note with the id EXCLUDED is left out; one found by words opens at
+its section."
+  (let* ((ranked (sort scored :key #'car :reverse t))
+         (high (car (car ranked)))
+         (low (car (car (last ranked))))
+         (scores (note-embeddings--table (mapcar (pcase-lambda (`(,score . ,rowid)) (list rowid score))
+                                                 ranked)))
+         (hits (note-embeddings--table (mapcar (lambda (hit) (list (car hit) hit)) words)))
+         (best (nth 3 (car words)))
+         (rows (sqlite-select (note-embeddings--db)
+                              (format (concat "SELECT rowid, id, path, pos, title, context"
+                                              " FROM notes WHERE rowid IN (%s) OR id IN (%s)")
+                                      (mapconcat (lambda (pair) (number-to-string (cdr pair)))
+                                                 (take (1+ note-embeddings-results) ranked) ",")
+                                      (mapconcat (lambda (_) "?") words ","))
+                              (mapcar #'car words)))
+         (best-first (sort (seq-remove (lambda (row) (equal (nth 1 row) excluded)) rows)
+                           :key (pcase-lambda (`(,rowid ,id . ,_))
+                                  (note-embeddings--fused
+                                   (gethash rowid scores) low high
+                                   (when-let* ((hit (gethash id hits)))
+                                     (if (< best 0) (/ (nth 3 hit) best) 1.0))))
+                           :reverse t)))
+    (mapcar (pcase-lambda (`(,rowid ,id ,path ,pos ,title ,context))
+              (let ((hit (gethash id hits)))
+                (list (gethash rowid scores) id path (if hit (nth 1 hit) pos)
+                      title context (nth 2 hit))))
+            (take note-embeddings-results best-first))))
 
 (defun note-embeddings--search (query excluded callback)
-  "Rank the notes against QUERY in the background.
+  "Rank the notes against QUERY in the background, by words and by meaning.
 CALLBACK gets the best as `note-embeddings--top' returns them, leaving out
-the note with the id EXCLUDED, or nil and the error.  A newer search
-drops this one."
+the note with the id EXCLUDED; when the meaning fails, the words alone
+rank and the error comes second.  A newer search drops this one."
   (let ((generation (cl-incf note-embeddings--generation)))
     (note-embeddings--cancel)
-    (note-embeddings--embed
-     (list (note-embeddings--query note-embeddings-model query))
-     (lambda (vectors &optional err)
-       (when (= generation note-embeddings--generation)
-         (if err
-             (funcall callback nil err)
-           (setq note-embeddings--search
-                 (run-at-time 0 nil #'note-embeddings--scan
-                              (note-embeddings--query-vector (aref vectors 0)) 0 nil
-                              (lambda (scored)
-                                (funcall callback
-                                         (note-embeddings--top scored excluded)))))))))))
+    (setq note-embeddings--search
+          (run-at-time
+           0 nil
+           (lambda ()
+             (setq note-embeddings--search nil)
+             (let ((words (note-embeddings--word-hits query excluded)))
+               (note-embeddings--embed
+                (list (note-embeddings--query note-embeddings-model query))
+                (lambda (vectors &optional err)
+                  (when (= generation note-embeddings--generation)
+                    (if err
+                        (funcall callback (note-embeddings--top nil excluded words) err)
+                      (setq note-embeddings--search
+                            (run-at-time 0 nil #'note-embeddings--scan
+                                         (note-embeddings--query-vector (aref vectors 0)) 0 nil
+                                         (lambda (scored)
+                                           (funcall callback
+                                                    (note-embeddings--top
+                                                     scored excluded words)))))))))))))))
 
 (defun note-embeddings--candidate (result)
   "Return the completion candidate for RESULT, a `note-embeddings--top' entry."
-  (pcase-let ((`(,score ,_id ,path ,pos ,title ,context) result))
+  (pcase-let ((`(,score ,_id ,path ,pos ,title ,context ,heading) result))
     (propertize (concat title
+                        (unless (member heading (list nil "" title)) (concat " > " heading))
                         (unless (string-empty-p context)
                           (propertize (concat "  " context) 'face 'shadow)))
                 'consult--candidate (cons path pos)
                 'note-embeddings-score score)))
 
 (defun note-embeddings--annotate (candidate)
-  "Return the score of CANDIDATE for display."
-  (format "  %.2f" (get-text-property 0 'note-embeddings-score candidate)))
+  "Return the score of CANDIDATE for display, nothing for a note found by words alone."
+  (if-let* ((score (get-text-property 0 'note-embeddings-score candidate)))
+      (format "  %.2f" score)
+    ""))
 
 (defun note-embeddings--async (excluded)
   "Return a consult async step that searches the notes for the input.
@@ -771,9 +913,9 @@ query, and then the note that holds the region is left out."
        :annotate #'note-embeddings--annotate
        :state (note-embeddings--state)))))
 
-;; Autoload files load as source.  These run for every byte of a search
-;; and every note the worker reads, and interpreted they run several times
-;; slower.
+;; Autoload files load as source.  These run for every note and byte of a
+;; search and every note the worker reads, and interpreted they run several
+;; times slower.
 (require 'bytecomp)
 (let ((byte-compile-warnings nil))
   (mapc #'byte-compile
@@ -781,4 +923,5 @@ query, and then the note that holds the region is left out."
           note-embeddings--scale note-embeddings--clean note-embeddings--own-text
           note-embeddings--outside note-embeddings--texts note-embeddings--spans
           note-embeddings--subtree-end note-embeddings--plain-links
-          note-embeddings--link-text)))
+          note-embeddings--link-text note-embeddings--sections
+          note-embeddings--section-starts note-embeddings--top note-embeddings--fused)))
