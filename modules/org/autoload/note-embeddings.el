@@ -29,6 +29,9 @@
 (defvar note-embeddings-max-chars 8000
   "Characters of a note's text the model gets, about 2000 tokens.")
 
+(defvar note-embeddings-num-ctx 8192
+  "Tokens of context Ollama loads the model with; the longest document must fit.")
+
 (defvar note-embeddings-models
   '(("embeddinggemma"
      :query "task: search result | query: %s"
@@ -253,7 +256,8 @@ The aliases and tags of NOTE go before BODY."
 (defun note-embeddings--request (inputs)
   "Return the JSON body of a request that embeds INPUTS, a list of strings."
   (json-serialize (list :model note-embeddings-model :input (vconcat inputs)
-                        :dimensions note-embeddings-dimensions :keep_alive "5m")))
+                        :dimensions note-embeddings-dimensions :keep_alive "5m"
+                        :options (list :num_ctx note-embeddings-num-ctx))))
 
 (defun note-embeddings--response ()
   "Return the vectors in the Ollama response in the current buffer.
@@ -367,11 +371,13 @@ length, from another model, is left out."
 
 (defun note-embeddings--write-meta (db)
   "Record in DB the model, dimensions, query format and Ollama of its vectors.
-Readers outside Emacs embed their queries the same way."
+Readers outside Emacs embed their queries the same way, and load the model
+with the same num_ctx, so Ollama keeps it loaded between their calls."
   (dolist (pair `(("model" . ,note-embeddings-model)
                   ("dimensions" . ,note-embeddings-dimensions)
                   ("query" . ,(plist-get (cdr (assoc note-embeddings-model note-embeddings-models))
                                          :query))
+                  ("num_ctx" . ,note-embeddings-num-ctx)
                   ("url" . ,note-embeddings-ollama-url)))
     (sqlite-execute db (concat "INSERT INTO meta (key, value) VALUES (?, ?)"
                                " ON CONFLICT (key) DO UPDATE SET value = excluded.value")
@@ -463,6 +469,7 @@ A batch Emacs runs this; `note-embeddings--command' builds its job."
   (let* ((job (read (pop command-line-args-left)))
          (note-embeddings-model (plist-get job :model))
          (note-embeddings-dimensions (plist-get job :dimensions))
+         (note-embeddings-num-ctx (plist-get job :num-ctx))
          (note-embeddings-ollama-url (plist-get job :url))
          (db (note-embeddings--open (plist-get job :database))))
     (unwind-protect
@@ -503,6 +510,7 @@ A batch Emacs runs this; `note-embeddings--command' builds its job."
                                  :files (unless (eq files t) files)
                                  :model note-embeddings-model
                                  :dimensions note-embeddings-dimensions
+                                 :num-ctx note-embeddings-num-ctx
                                  :url note-embeddings-ollama-url)))))
 
 (defun note-embeddings--queue (files)

@@ -22,6 +22,12 @@
                        (gen/list (gen/tuple (gen/choose 1 4) gen/boolean))))
   "Generator of outlines: whether the file is a note, then (LEVEL ID-P) per heading.")
 
+(defconst note-embeddings-tests--text-gen
+  (gen/fmap (lambda (parts) (apply #'concat parts))
+            (gen/list (gen/one-of (list gen/string
+                                        (gen/elements '("\"" "\\" "\n" "é" "ж" "日本" "🙂" " "))))))
+  "Generator of text with quotes, backslashes, newlines and characters past ASCII.")
+
 (defun note-embeddings-tests--org (outline)
   "Return (TEXT . NOTES) for OUTLINE, a value of the outline generator.
 Heading K has the title titleK and the body bodyK; a heading with an id
@@ -249,9 +255,10 @@ file when it is a note.  Body 0 is the preamble."
     buffer))
 
 (describe "note-embeddings--embed"
-  (it "posts the model, the inputs, the dimensions and a keep-alive to Ollama"
+  (it "posts the model, the inputs, the dimensions, a keep-alive and num_ctx to Ollama"
     (let ((note-embeddings-model "m")
           (note-embeddings-dimensions 4)
+          (note-embeddings-num-ctx 64)
           seen)
       (cl-letf (((symbol-function 'url-retrieve)
                  (lambda (url callback cbargs &rest flags)
@@ -262,7 +269,22 @@ file when it is a note.  Body 0 is the preamble."
       (expect seen :to-equal
               (list "http://localhost:11434/api/embed" #'note-embeddings--embedded
                     (list #'ignore) '(t t) "POST"
-                    '(:model "m" :input ("a" "b") :dimensions 4 :keep_alive "5m"))))))
+                    '(:model "m" :input ("a" "b") :dimensions 4 :keep_alive "5m"
+                      :options (:num_ctx 64))))))
+
+  (it "sends any inputs, dimensions and num_ctx as they are"
+    (tc/checking "request round trip" 100
+        [inputs (gen/list note-embeddings-tests--text-gen)
+         dimensions (gen/choose 1 4096)
+         num-ctx (gen/choose 1 131072)]
+      (let* ((note-embeddings-model "m")
+             (note-embeddings-dimensions dimensions)
+             (note-embeddings-num-ctx num-ctx)
+             (sent (json-parse-string (note-embeddings--request inputs)
+                                      :object-type 'plist :array-type 'list)))
+        (expect (plist-get sent :input) :to-equal inputs)
+        (expect (plist-get sent :dimensions) :to-equal dimensions)
+        (expect (plist-get (plist-get sent :options) :num_ctx) :to-equal num-ctx)))))
 
 (defun note-embeddings-tests--respond (status body)
   "Run `note-embeddings--embedded' on a response holding BODY, with STATUS.
@@ -506,6 +528,23 @@ committed."
                                    :array-type 'list)
                 :to-equal tags))))
 
+  (describe "note-embeddings--write-meta"
+    (it "records any model, dimensions, num_ctx and url, each with its type"
+      (tc/checking "meta round trip" 100
+          [model (gen/one-of (list gen/string-alphanumeric (gen/fmap #'number-to-string gen/nat)))
+           dimensions (gen/choose 1 4096)
+           num-ctx (gen/choose 1 131072)
+           url (gen/fmap (lambda (host) (concat "http://" host ":11434")) gen/string-alphanumeric)]
+        (let ((note-embeddings-model model)
+              (note-embeddings-dimensions dimensions)
+              (note-embeddings-num-ctx num-ctx)
+              (note-embeddings-ollama-url url)
+              (note-embeddings-models (list (list model :query "q:%s" :document "%s\n%s"))))
+          (note-embeddings--write-meta db)
+          (expect (sqlite-select db "SELECT key, value FROM meta ORDER BY key")
+                  :to-equal `(("dimensions" ,dimensions) ("model" ,model) ("num_ctx" ,num-ctx)
+                              ("query" "q:%s") ("url" ,url)))))))
+
   (describe "note-embeddings--store"
     (it "keeps the note's tags as a JSON array"
       (let ((note-embeddings-dimensions 2))
@@ -644,16 +683,17 @@ committed."
       (let ((note-embeddings-models '(("m" :query "q:%s" :document "%s\n%s")
                                       ("n" :query "r:%s" :document "%s\n%s")))
             (note-embeddings-dimensions 2)
+            (note-embeddings-num-ctx 64)
             (note-embeddings-ollama-url "http://ollama.test"))
         (let ((note-embeddings-model "m"))
           (note-embeddings--sync db notes nil (note-embeddings-tests--fake-embed calls)))
         (expect (note-embeddings-tests--meta)
-                :to-equal '(("dimensions" 2) ("model" "m") ("query" "q:%s")
+                :to-equal '(("dimensions" 2) ("model" "m") ("num_ctx" 64) ("query" "q:%s")
                             ("url" "http://ollama.test")))
-        (let ((note-embeddings-model "n") (note-embeddings-dimensions 3))
+        (let ((note-embeddings-model "n") (note-embeddings-dimensions 3) (note-embeddings-num-ctx 128))
           (note-embeddings--sync db notes nil (note-embeddings-tests--fake-embed calls)))
         (expect (note-embeddings-tests--meta)
-                :to-equal '(("dimensions" 3) ("model" "n") ("query" "r:%s")
+                :to-equal '(("dimensions" 3) ("model" "n") ("num_ctx" 128) ("query" "r:%s")
                             ("url" "http://ollama.test")))))
 
     (it "fails without a record for a model that has no query format"
@@ -736,21 +776,22 @@ committed."
              (command-line-args-left
               (list (prin1-to-string (list :database index :vulpea vulpea :files nil
                                            :model "qwen3-embedding:0.6b" :dimensions 2
-                                           :url "http://ollama.test"))))
+                                           :num-ctx 64 :url "http://ollama.test"))))
              (seen nil))
         (cl-letf (((symbol-function 'note-embeddings--embed-now)
                    (lambda (documents)
-                     (setq seen (list note-embeddings-ollama-url note-embeddings-dimensions documents))
+                     (setq seen (list note-embeddings-ollama-url note-embeddings-dimensions
+                                      note-embeddings-num-ctx documents))
                      (vconcat (mapcar (lambda (_) [1.0 0.0]) documents)))))
           (expect (with-output-to-string (note-embeddings-worker)) :to-equal "embedded 1 notes\n"))
-        (expect seen :to-equal '("http://ollama.test" 2 ("W\nwords")))
+        (expect seen :to-equal '("http://ollama.test" 2 64 ("W\nwords")))
         (expect command-line-args-left :to-equal nil)
         (let ((index-db (sqlite-open index)))
           (unwind-protect
               (progn
                 (expect (sqlite-select index-db "SELECT id, title FROM notes") :to-equal '(("w" "W")))
                 (expect (sqlite-select index-db "SELECT key, value FROM meta ORDER BY key")
-                        :to-equal `(("dimensions" 2) ("model" "qwen3-embedding:0.6b")
+                        :to-equal `(("dimensions" 2) ("model" "qwen3-embedding:0.6b") ("num_ctx" 64)
                                     ("query" ,(plist-get (cdr (assoc "qwen3-embedding:0.6b"
                                                                      note-embeddings-models))
                                                          :query))
@@ -800,6 +841,7 @@ committed."
     (let ((note-embeddings-database "/cache/note-embeddings.db")
           (note-embeddings-model "m")
           (note-embeddings-dimensions 8)
+          (note-embeddings-num-ctx 16)
           (note-embeddings-ollama-url "http://o"))
       (cl-letf (((symbol-function 'note-embeddings--vulpea-db) (lambda () "/v.db")))
         (let ((command (note-embeddings--command '("/a.org"))))
@@ -808,9 +850,21 @@ committed."
                                   "-l" note-embeddings--file "-f" "note-embeddings-worker"))
           (expect (read (car (last command)))
                   :to-equal '(:database "/cache/note-embeddings.db" :vulpea "/v.db"
-                              :files ("/a.org") :model "m" :dimensions 8 :url "http://o"))
+                              :files ("/a.org") :model "m" :dimensions 8 :num-ctx 16
+                              :url "http://o"))
           (expect (plist-get (read (car (last (note-embeddings--command t)))) :files)
                   :to-equal nil)))))
+
+  (it "prints a job the worker reads back as it was, whatever the file names"
+    (tc/checking "job round trip" 100
+        [files (gen/list note-embeddings-tests--text-gen)
+         num-ctx (gen/choose 1 131072)]
+      (let ((note-embeddings-database "/cache/note-embeddings.db")
+            (note-embeddings-num-ctx num-ctx))
+        (cl-letf (((symbol-function 'note-embeddings--vulpea-db) (lambda () "/v.db")))
+          (let ((job (read (car (last (note-embeddings--command files))))))
+            (expect (plist-get job :files) :to-equal files)
+            (expect (plist-get job :num-ctx) :to-equal num-ctx))))))
 
   (it "prints the whole job whatever the print limits are"
     (let ((note-embeddings-database "/cache/note-embeddings.db")
