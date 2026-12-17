@@ -345,7 +345,7 @@ length, from another model, is left out."
 ;;; Database
 
 (defun note-embeddings--open (file)
-  "Open the index database FILE, making its table when it has none."
+  "Open the index database FILE, making the tables and columns it lacks."
   (make-directory (file-name-directory file) t)
   (let ((db (sqlite-open file)))
     (sqlite-pragma db "journal_mode = WAL")
@@ -354,8 +354,28 @@ length, from another model, is left out."
                                "id TEXT PRIMARY KEY, path TEXT NOT NULL,"
                                " pos INTEGER NOT NULL, title TEXT NOT NULL,"
                                " context TEXT NOT NULL, hash TEXT NOT NULL,"
-                               " scale REAL NOT NULL, vec BLOB NOT NULL)"))
+                               " scale REAL NOT NULL, vec BLOB NOT NULL,"
+                               " tags TEXT NOT NULL DEFAULT '[]')"))
+    (unless (sqlite-select db "SELECT 1 FROM pragma_table_info('notes') WHERE name = 'tags'")
+      (sqlite-execute db "ALTER TABLE notes ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'"))
+    (sqlite-execute db "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value NOT NULL)")
     db))
+
+(defun note-embeddings--tags (note)
+  "Return the tags of NOTE, a row of Vulpea's database, as a JSON array."
+  (json-serialize (vconcat (nth 7 note))))
+
+(defun note-embeddings--write-meta (db)
+  "Record in DB the model, dimensions, query format and Ollama of its vectors.
+Readers outside Emacs embed their queries the same way."
+  (dolist (pair `(("model" . ,note-embeddings-model)
+                  ("dimensions" . ,note-embeddings-dimensions)
+                  ("query" . ,(plist-get (cdr (assoc note-embeddings-model note-embeddings-models))
+                                         :query))
+                  ("url" . ,note-embeddings-ollama-url)))
+    (sqlite-execute db (concat "INSERT INTO meta (key, value) VALUES (?, ?)"
+                               " ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+                    (list (car pair) (cdr pair)))))
 
 (defun note-embeddings--hash (document)
   "Return what tells DOCUMENT, and the model that embeds it, from others."
@@ -385,12 +405,13 @@ Notes in a file that cannot be read are left out."
   (pcase-let ((`((,id ,path ,_level ,pos ,title . ,_) ,_ ,hash) document)
               (`(,bytes . ,scale) (note-embeddings--quantize vector)))
     (sqlite-execute
-     db (concat "INSERT INTO notes (id, path, pos, title, context, hash, scale, vec)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET"
+     db (concat "INSERT INTO notes (id, path, pos, title, context, tags, hash, scale, vec)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET"
                 " path = excluded.path, pos = excluded.pos, title = excluded.title,"
-                " context = excluded.context, hash = excluded.hash,"
+                " context = excluded.context, tags = excluded.tags, hash = excluded.hash,"
                 " scale = excluded.scale, vec = excluded.vec")
-     (list id path pos title (note-embeddings--context (car document)) hash scale bytes))))
+     (list id path pos title (note-embeddings--context (car document))
+           (note-embeddings--tags (car document)) hash scale bytes))))
 
 (defun note-embeddings--sync (db notes files embed)
   "Bring the index DB up to date with NOTES, the rows of Vulpea's database.
@@ -413,13 +434,15 @@ of notes embedded."
                               (equal hash (gethash (car note) hashes)))
                             documents)))
     (sqlite-transaction db)
+    (note-embeddings--write-meta db)
     (dolist (id gone)
       (sqlite-execute db "DELETE FROM notes WHERE id = ?" (list id)))
     (dolist (document documents)
       (pcase-let ((`((,id ,path ,_level ,pos ,title . ,_) ,_ ,_) document))
         (sqlite-execute db (concat "UPDATE notes SET path = ?, pos = ?, title = ?,"
-                                   " context = ? WHERE id = ?")
-                        (list path pos title (note-embeddings--context (car document)) id))))
+                                   " context = ?, tags = ? WHERE id = ?")
+                        (list path pos title (note-embeddings--context (car document))
+                              (note-embeddings--tags (car document)) id))))
     (sqlite-commit db)
     (seq-do-indexed
      (lambda (batch i)

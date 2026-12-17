@@ -426,15 +426,24 @@ A document's vector is its length and its count of the letter e."
                                (float (cl-count ?e document))))
                      documents))))
 
-(defun note-embeddings-tests--rows (_db)
-  "Return (ID PATH POS TITLE CONTEXT BYTES) of each note in the spec's index.
-The rows are read through a connection of their own, which sees only what
-was committed."
+(defun note-embeddings-tests--select (query)
+  "Return the rows QUERY selects from the spec's index.
+They are read through a connection of their own, which sees only what was
+committed."
   (let ((db (sqlite-open (expand-file-name "index.db" note-embeddings-tests--dir))))
     (unwind-protect
-        (mapcar (lambda (row) (append (butlast row) (list (length (car (last row))))))
-                (sqlite-select db "SELECT id, path, pos, title, context, vec FROM notes ORDER BY id"))
+        (sqlite-select db query)
       (sqlite-close db))))
+
+(defun note-embeddings-tests--rows (_db)
+  "Return (ID PATH POS TITLE CONTEXT BYTES) of each committed note in the index."
+  (mapcar (lambda (row) (append (butlast row) (list (length (car (last row))))))
+          (note-embeddings-tests--select
+           "SELECT id, path, pos, title, context, vec FROM notes ORDER BY id")))
+
+(defun note-embeddings-tests--meta ()
+  "Return the committed (KEY VALUE) rows of the index's meta table, by key."
+  (note-embeddings-tests--select "SELECT key, value FROM meta ORDER BY key"))
 
 (defun note-embeddings-tests--headings (name count)
   "Write a file NAME of COUNT heading notes; return their Vulpea rows."
@@ -465,9 +474,46 @@ was committed."
             (expect (list (sqlite-select nested "PRAGMA journal_mode")
                           (sqlite-select nested "PRAGMA busy_timeout"))
                     :to-equal '((("wal")) ((10000))))
-          (sqlite-close nested)))))
+          (sqlite-close nested))))
+
+    (it "adds the meta table and the tags column to an index that lacks them"
+      (let* ((file (expand-file-name "old.db" note-embeddings-tests--dir))
+             (old (sqlite-open file)))
+        (sqlite-execute old (concat "CREATE TABLE notes (id TEXT PRIMARY KEY, path TEXT NOT NULL,"
+                                    " pos INTEGER NOT NULL, title TEXT NOT NULL,"
+                                    " context TEXT NOT NULL, hash TEXT NOT NULL,"
+                                    " scale REAL NOT NULL, vec BLOB NOT NULL)"))
+        (sqlite-execute old "INSERT INTO notes VALUES ('a', '/n/a.org', 1, 'A', '', 'h', 1.0, x'80')")
+        (sqlite-close old)
+        (dolist (_ '(1 2))
+          (let ((reopened (note-embeddings--open file)))
+            (unwind-protect
+                (expect (list (sqlite-select reopened "SELECT id, tags FROM notes")
+                              (sqlite-select reopened "SELECT count(*) FROM meta"))
+                        :to-equal '((("a" "[]")) ((0))))
+              (sqlite-close reopened)))))))
+
+  (describe "note-embeddings--tags"
+    (it "writes the tags of a note as a JSON array, none as an empty one"
+      (expect (note-embeddings--tags '("a" "/n/a.org" 0 1 "A" "A" nil ("work" "q_a") nil))
+              :to-equal "[\"work\",\"q_a\"]")
+      (expect (note-embeddings--tags '("a" "/n/a.org" 0 1 "A" "A" nil nil nil)) :to-equal "[]"))
+
+    (it "keeps any tags through JSON"
+      (tc/checking "tags round trip" 100
+          [tags (gen/list gen/string)]
+        (expect (json-parse-string (note-embeddings--tags (list "a" "/n/a.org" 0 1 "A" "A" nil tags))
+                                   :array-type 'list)
+                :to-equal tags))))
 
   (describe "note-embeddings--store"
+    (it "keeps the note's tags as a JSON array"
+      (let ((note-embeddings-dimensions 2))
+        (note-embeddings--store db (list (list "s" "/n/a.org" 1 10 "S" "A" nil '("work")) "" "h") [1.0 0.0])
+        (note-embeddings--store db (list (list "t" "/n/a.org" 1 20 "T" "A" nil nil) "" "h") [1.0 0.0])
+        (expect (sqlite-select db "SELECT id, tags FROM notes ORDER BY id")
+                :to-equal '(("s" "[\"work\"]") ("t" "[]")))))
+
     (it "replaces what it holds for a note"
       (let ((note-embeddings-dimensions 2))
         (note-embeddings--store db (list (list "s" "/n/a.org" 1 10 "Old" "A" nil) "" "h1") [1.0 0.0])
@@ -531,7 +577,7 @@ was committed."
 
     (it "embeds every note, then only the notes whose text changed"
       (let ((note-embeddings-model "m") (note-embeddings-dimensions 2)
-            (note-embeddings-models '(("m" :document "%s\n%s"))))
+            (note-embeddings-models '(("m" :query "q:%s" :document "%s\n%s"))))
         (expect (note-embeddings--sync db notes nil (note-embeddings-tests--fake-embed calls))
                 :to-equal 2)
         (expect (note-embeddings-tests--rows db)
@@ -550,7 +596,7 @@ was committed."
 
     (it "embeds only the changed notes of the files it is given"
       (let ((note-embeddings-model "m") (note-embeddings-dimensions 2)
-            (note-embeddings-models '(("m" :document "%s\n%s")))
+            (note-embeddings-models '(("m" :query "q:%s" :document "%s\n%s")))
             (other (note-embeddings-tests--write "y.org" ":PROPERTIES:\n:ID: c\n:END:\n#+title: Y\nsea\n")))
         (note-embeddings--sync db (append notes (list (list "c" other 0 1 "Y" "Y" nil nil nil)))
                                nil (note-embeddings-tests--fake-embed calls))
@@ -565,7 +611,7 @@ was committed."
 
     (it "embeds sixteen notes a call and reports each call's progress"
       (let ((note-embeddings-model "m") (note-embeddings-dimensions 2)
-            (note-embeddings-models '(("m" :document "%s\n%s")))
+            (note-embeddings-models '(("m" :query "q:%s" :document "%s\n%s")))
             (sizes nil)
             (progress nil))
         (spy-on 'message :and-call-fake (lambda (format &rest args)
@@ -582,25 +628,65 @@ was committed."
 
     (it "leaves the index as it was when an update fails midway"
       (let ((note-embeddings-model "m") (note-embeddings-dimensions 2)
-            (note-embeddings-models '(("m" :document "%s\n%s"))))
+            (note-embeddings-models '(("m" :query "q:%s" :document "%s\n%s")
+                                      ("n" :query "r:%s" :document "%s\n%s"))))
         (note-embeddings--sync db notes nil (note-embeddings-tests--fake-embed calls))
-        ;; b with no title breaks its update, after a's removal
-        (expect (note-embeddings--sync db (list (append (seq-take (cadr notes) 4) '(nil)
-                                                        (nthcdr 5 (cadr notes))))
-                                       nil (note-embeddings-tests--fake-embed calls))
+        ;; b with no title breaks its update, after the new model's record and a's removal
+        (let ((note-embeddings-model "n"))
+          (expect (note-embeddings--sync db (list (append (seq-take (cadr notes) 4) '(nil)
+                                                          (nthcdr 5 (cadr notes))))
+                                         nil (note-embeddings-tests--fake-embed calls))
+                  :to-throw 'sqlite-error))
+        (expect (mapcar #'car (note-embeddings-tests--rows db)) :to-equal '("a" "b"))
+        (expect (assoc "model" (note-embeddings-tests--meta)) :to-equal '("model" "m"))))
+
+    (it "records how its vectors are made, and records it again for another model"
+      (let ((note-embeddings-models '(("m" :query "q:%s" :document "%s\n%s")
+                                      ("n" :query "r:%s" :document "%s\n%s")))
+            (note-embeddings-dimensions 2)
+            (note-embeddings-ollama-url "http://ollama.test"))
+        (let ((note-embeddings-model "m"))
+          (note-embeddings--sync db notes nil (note-embeddings-tests--fake-embed calls)))
+        (expect (note-embeddings-tests--meta)
+                :to-equal '(("dimensions" 2) ("model" "m") ("query" "q:%s")
+                            ("url" "http://ollama.test")))
+        (let ((note-embeddings-model "n") (note-embeddings-dimensions 3))
+          (note-embeddings--sync db notes nil (note-embeddings-tests--fake-embed calls)))
+        (expect (note-embeddings-tests--meta)
+                :to-equal '(("dimensions" 3) ("model" "n") ("query" "r:%s")
+                            ("url" "http://ollama.test")))))
+
+    (it "fails without a record for a model that has no query format"
+      (let ((note-embeddings-model "m") (note-embeddings-dimensions 2)
+            (note-embeddings-models '(("m" :document "%s\n%s"))))
+        (expect (note-embeddings--sync db notes nil (note-embeddings-tests--fake-embed calls))
                 :to-throw 'sqlite-error)
-        (expect (mapcar #'car (note-embeddings-tests--rows db)) :to-equal '("a" "b"))))
+        (expect (note-embeddings-tests--select "SELECT count(*) FROM meta") :to-equal '((0)))))
+
+    (it "keeps the tags of each note, and fills missing ones without embedding"
+      (let ((note-embeddings-model "m") (note-embeddings-dimensions 2)
+            (note-embeddings-models '(("m" :query "q:%s" :document "%s\n%s"))))
+        (note-embeddings--sync db notes nil (note-embeddings-tests--fake-embed calls))
+        (expect (note-embeddings-tests--select "SELECT id, tags FROM notes ORDER BY id")
+                :to-equal '(("a" "[]") ("b" "[\"work\"]")))
+        (sqlite-execute db "UPDATE notes SET tags = '[]'")
+        (set calls nil)
+        (expect (note-embeddings--sync db notes nil (note-embeddings-tests--fake-embed calls))
+                :to-equal 0)
+        (expect (symbol-value calls) :to-equal nil)
+        (expect (note-embeddings-tests--select "SELECT id, tags FROM notes ORDER BY id")
+                :to-equal '(("a" "[]") ("b" "[\"work\"]")))))
 
     (it "keeps a batch whole or not at all"
       (let ((note-embeddings-model "m") (note-embeddings-dimensions 2)
-            (note-embeddings-models '(("m" :document "%s\n%s"))))
+            (note-embeddings-models '(("m" :query "q:%s" :document "%s\n%s"))))
         (expect (note-embeddings--sync db notes nil (lambda (_) [[1.0 0.0] ["bad" 0.0]]))
                 :to-throw 'wrong-type-argument)
         (expect (note-embeddings-tests--rows db) :to-equal nil)))
 
     (it "moves a note whose position changed without embedding it again"
       (let ((note-embeddings-model "m") (note-embeddings-dimensions 2)
-            (note-embeddings-models '(("m" :document "%s\n%s"))))
+            (note-embeddings-models '(("m" :query "q:%s" :document "%s\n%s"))))
         (note-embeddings--sync db notes nil (note-embeddings-tests--fake-embed calls))
         (set calls nil)
         (note-embeddings-tests--write
@@ -615,7 +701,7 @@ was committed."
                 :to-equal (+ 12 (nth 3 (cadr notes))))))
 
     (it "embeds everything again for another model"
-      (let ((note-embeddings-models '(("m" :document "%s\n%s") ("n" :document "%s\n%s")))
+      (let ((note-embeddings-models '(("m" :query "q:%s" :document "%s\n%s") ("n" :query "r:%s" :document "%s\n%s")))
             (note-embeddings-dimensions 2))
         (let ((note-embeddings-model "m"))
           (note-embeddings--sync db notes nil (note-embeddings-tests--fake-embed calls)))
@@ -625,7 +711,7 @@ was committed."
 
     (it "drops notes gone from Vulpea, within the files it is given"
       (let ((note-embeddings-model "m") (note-embeddings-dimensions 2)
-            (note-embeddings-models '(("m" :document "%s\n%s")))
+            (note-embeddings-models '(("m" :query "q:%s" :document "%s\n%s")))
             (other (note-embeddings-tests--write "y.org" ":PROPERTIES:\n:ID: c\n:END:\n#+title: Y\n")))
         (note-embeddings--sync db (append notes (list (list "c" other 0 1 "Y" "Y" nil nil nil)))
                                nil (note-embeddings-tests--fake-embed calls))
@@ -637,7 +723,7 @@ was committed."
 
     (it "leaves out the notes of a file it cannot read"
       (let ((note-embeddings-model "m") (note-embeddings-dimensions 2)
-            (note-embeddings-models '(("m" :document "%s\n%s"))))
+            (note-embeddings-models '(("m" :query "q:%s" :document "%s\n%s"))))
         (expect (note-embeddings--sync db (list (list "z" "/no/such.org" 0 1 "Z" "Z" nil nil nil))
                                        nil (note-embeddings-tests--fake-embed calls))
                 :to-equal 0))))
@@ -661,7 +747,14 @@ was committed."
         (expect command-line-args-left :to-equal nil)
         (let ((index-db (sqlite-open index)))
           (unwind-protect
-              (expect (sqlite-select index-db "SELECT id, title FROM notes") :to-equal '(("w" "W")))
+              (progn
+                (expect (sqlite-select index-db "SELECT id, title FROM notes") :to-equal '(("w" "W")))
+                (expect (sqlite-select index-db "SELECT key, value FROM meta ORDER BY key")
+                        :to-equal `(("dimensions" 2) ("model" "qwen3-embedding:0.6b")
+                                    ("query" ,(plist-get (cdr (assoc "qwen3-embedding:0.6b"
+                                                                     note-embeddings-models))
+                                                         :query))
+                                    ("url" "http://ollama.test"))))
             (sqlite-close index-db)))))))
 
 ;;; Index upkeep
