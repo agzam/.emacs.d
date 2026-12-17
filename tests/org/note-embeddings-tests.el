@@ -1115,36 +1115,35 @@ committed."
       (expect (memq timer timer-list) :to-be nil)
       (expect note-embeddings--search :to-be nil))))
 
-(describe "note-embeddings--match"
-  (it "keeps the longest words that are not common, each once, quoted and ORed"
-    (expect (note-embeddings--match "repro attempt has missed things")
-            :to-equal "\"attempt\" OR \"missed\" OR \"things\" OR \"repro\"")
-    (expect (note-embeddings--match "Tire tire TIRE") :to-equal "\"tire\""))
+(describe "note-embeddings--terms"
+  (it "quotes the longest words that are not common, each once"
+    (expect (note-embeddings--terms "repro attempt has missed things")
+            :to-equal '("\"attempt\"" "\"missed\"" "\"things\"" "\"repro\""))
+    (expect (note-embeddings--terms "Tire tire TIRE") :to-equal '("\"tire\"")))
 
   (it "gives nothing for text without a word worth ranking by"
-    (expect (note-embeddings--match "the and of a") :to-be nil)
-    (expect (note-embeddings--match "?! --") :to-be nil)
-    (expect (note-embeddings--match "") :to-be nil))
+    (expect (note-embeddings--terms "the and of a") :to-be nil)
+    (expect (note-embeddings--terms "?! --") :to-be nil)
+    (expect (note-embeddings--terms "") :to-be nil))
 
   (it "keeps at most so many words, the longest"
     (let ((note-embeddings-words 2))
-      (expect (note-embeddings--match "bb ccc dddd e") :to-equal "\"dddd\" OR \"ccc\"")))
+      (expect (note-embeddings--terms "bb ccc dddd e") :to-equal '("\"dddd\"" "\"ccc\""))))
 
   (it "quotes only words of the text, none common, each once and at most so many"
-    (tc/checking "match words" 200
+    (tc/checking "terms" 200
         [text note-embeddings-tests--text-gen]
-      (when-let* ((match (note-embeddings--match text)))
-        (let ((words (split-string (downcase text) "[^[:alnum:]]+" t))
-              (quoted (mapcar (lambda (part) (string-trim part "\"" "\""))
-                              (split-string match " OR "))))
-          (expect (seq-remove (lambda (word) (and (member word words)
-                                                  (not (member word note-embeddings--stop-words))))
-                              quoted)
-                  :to-equal nil)
-          (expect (seq-uniq quoted) :to-equal quoted)
-          (expect (<= (length quoted) note-embeddings-words) :to-be t)))))
+      (let ((words (split-string (downcase text) "[^[:alnum:]]+" t))
+            (quoted (mapcar (lambda (term) (string-trim term "\"" "\""))
+                            (note-embeddings--terms text))))
+        (expect (seq-remove (lambda (word) (and (member word words)
+                                                (not (member word note-embeddings--stop-words))))
+                            quoted)
+                :to-equal nil)
+        (expect (seq-uniq quoted) :to-equal quoted)
+        (expect (<= (length quoted) note-embeddings-words) :to-be t))))
 
-  (it "gives FTS5 a query it accepts, whatever the text"
+  (it "gives FTS5 a query it accepts for each word, whatever the text"
     (let ((db (sqlite-open)))
       (unwind-protect
           (progn
@@ -1153,11 +1152,17 @@ committed."
             (sqlite-execute db "INSERT INTO t (text) VALUES ('some words')")
             (tc/checking "fts5 accepts" 200
                 [text note-embeddings-tests--text-gen]
-              (when-let* ((match (note-embeddings--match text)))
+              (dolist (term (note-embeddings--terms text))
                 (expect (length (sqlite-select db "SELECT count(*) FROM t WHERE t MATCH ?"
-                                               (list match)))
+                                               (list term)))
                         :to-equal 1))))
         (sqlite-close db)))))
+
+(defun note-embeddings-tests--word-hits (text excluded)
+  "Run the word steps of TEXT at once; return `note-embeddings--word-hits' of EXCLUDED."
+  (note-embeddings--clear-words)
+  (mapc #'note-embeddings--add-scores (note-embeddings--terms text))
+  (note-embeddings--word-hits excluded))
 
 (describe "note-embeddings--word-hits"
   (it "ranks the notes by their best section, each once, and leaves out the excluded one"
@@ -1167,10 +1172,11 @@ committed."
          ("dog" "/n/dog.org" 40 "Vet" "Vet\nthe dog limps, a vet visit for the limping dog")
          ("car" "/n/car.org" 2 "" "Car\nthe dog rides in the car")
          ("work" "/n/work.org" 3 "" "Work\nnothing")))
-      (let ((hits (note-embeddings--word-hits "dog vet limping" nil)))
+      (let ((hits (note-embeddings-tests--word-hits "dog vet limping" nil)))
         (expect (mapcar (lambda (hit) (take 3 hit)) hits) :to-equal '(("dog" 40 "Vet") ("car" 2 "")))
         (expect (< (nth 3 (car hits)) (nth 3 (cadr hits)) 0) :to-be t))
-      (expect (mapcar (lambda (hit) (take 3 hit)) (note-embeddings--word-hits "dog vet limping" "dog"))
+      (expect (mapcar (lambda (hit) (take 3 hit))
+                      (note-embeddings-tests--word-hits "dog vet limping" "dog"))
               :to-equal '(("car" 2 "")))))
 
   (it "hands every matching note over, more than the results show"
@@ -1178,15 +1184,15 @@ committed."
       (note-embeddings-tests--add-sections
        '(("dog" "/n/dog.org" 4 "" "dog") ("car" "/n/car.org" 2 "" "dog dog")))
       (let ((note-embeddings-results 1))
-        (expect (mapcar #'car (note-embeddings--word-hits "dog" nil)) :to-equal '("car" "dog")))))
+        (expect (mapcar #'car (note-embeddings-tests--word-hits "dog" nil)) :to-equal '("car" "dog")))))
 
   (it "counts the 200 best sections only"
     (note-embeddings-tests--with-index note-embeddings-tests--notes
       (note-embeddings-tests--add-sections
        (mapcar (lambda (i) (list (format "n%d" i) "/n/n.org" i "" "dog")) (number-sequence 1 201)))
-      (expect (length (note-embeddings--word-hits "dog" nil)) :to-equal 200)))
+      (expect (length (note-embeddings-tests--word-hits "dog" nil)) :to-equal 200)))
 
-  (it "holds each matching note once, at its best section, best first, and never the excluded one"
+  (it "agrees with one query of all the words: each note once, at its best section, best first"
     (tc/checking "word hits" 60
         [sections (gen/list (gen/tuple (gen/elements '("tire" "car" "work" "dog"))
                                        note-embeddings-tests--words-gen))
@@ -1200,26 +1206,116 @@ committed."
                                  (sqlite-select (note-embeddings--db)
                                                 (concat "SELECT id, pos, heading, bm25(sections)"
                                                         " FROM sections WHERE sections MATCH ?")
-                                                (list (note-embeddings--match query)))))
+                                                (list (string-join (note-embeddings--terms query)
+                                                                   " OR ")))))
+               ;; a sum of the words' ranks may differ from the query's in the last bits
+               (near (lambda (a b) (< (abs (- a b)) 1e-9)))
                (best (lambda (id)
                        (apply #'min (mapcar #'cadddr (seq-filter (lambda (row) (equal (car row) id))
                                                                  rows)))))
-               (hits (note-embeddings--word-hits query excluded)))
+               (hits (note-embeddings-tests--word-hits query excluded))
+               (scores (mapcar #'cadddr hits)))
           (expect (sort (mapcar #'car hits)) :to-equal (sort (seq-uniq (mapcar #'car rows))))
-          (expect (seq-remove (lambda (hit) (and (member hit rows)
-                                                 (= (cadddr hit) (funcall best (car hit)))))
+          (expect (seq-remove (pcase-lambda (`(,id ,pos ,heading ,score))
+                                (and (funcall near score (funcall best id))
+                                     (seq-find (pcase-lambda (`(,row-id ,row-pos ,row-heading ,row-score))
+                                                 (and (equal (list row-id row-pos row-heading)
+                                                             (list id pos heading))
+                                                      (funcall near row-score score)))
+                                               rows)))
                               hits)
                   :to-equal nil)
-          (expect (mapcar #'cadddr hits) :to-equal (sort (mapcar #'cadddr hits)))))))
+          (expect (seq-every-p #'identity (cl-mapcar (lambda (a b) (<= a (+ b 1e-9)))
+                                                     scores (cdr scores)))
+                  :to-be t)))))
+
+  (it "counts only the words of the search since the scores were last cleared"
+    (note-embeddings-tests--with-index note-embeddings-tests--notes
+      (note-embeddings-tests--add-sections '(("dog" "/n/dog.org" 4 "" "dog")
+                                             ("car" "/n/car.org" 2 "" "car")))
+      (expect (mapcar #'car (note-embeddings-tests--word-hits "dog" nil)) :to-equal '("dog"))
+      (expect (mapcar #'car (note-embeddings-tests--word-hits "car" nil)) :to-equal '("car"))))
 
   (it "gives none without words worth ranking by, and none from an index without sections"
     (note-embeddings-tests--with-index note-embeddings-tests--notes
       (note-embeddings-tests--add-sections '(("dog" "/n/dog.org" 4 "" "the dog")))
-      (expect (note-embeddings--word-hits "the and" nil) :to-be nil)
+      (expect (note-embeddings-tests--word-hits "the and" nil) :to-be nil)
       (let ((db (sqlite-open note-embeddings-database)))
         (sqlite-execute db "DROP TABLE sections")
         (sqlite-close db))
-      (expect (note-embeddings--word-hits "dog" nil) :to-be nil))))
+      (expect (note-embeddings-tests--word-hits "dog" nil) :to-be nil))))
+
+(describe "note-embeddings--words-in"
+  (it "adds the scores of a term per step, then calls DONE in a step of its own"
+    (note-embeddings-tests--with-index note-embeddings-tests--notes
+      (note-embeddings-tests--add-sections
+       '(("dog" "/n/dog.org" 4 "" "dog") ("car" "/n/car.org" 2 "" "car dog")))
+      (let ((step nil)
+            (done 0)
+            (count (lambda () (caar (sqlite-select (note-embeddings--db)
+                                                   "SELECT count(*) FROM temp.word_scores")))))
+        (note-embeddings--clear-words)
+        ;; each scheduled step: the call, then the timer and what was in when it was set
+        (cl-letf (((symbol-function 'run-at-time)
+                   (lambda (time repeat fn &rest args)
+                     (setq step (list (cons fn args) (list time repeat (funcall count) done)))
+                     nil)))
+          (note-embeddings--words-in '("\"dog\"" "\"car\"") 0 (lambda () (cl-incf done)))
+          (expect (cadr step) :to-equal '(0 nil 2 0))
+          (let ((next (car step)))
+            (setq step nil)
+            (apply next))
+          (expect (cadr step) :to-equal '(0 nil 3 0))
+          (let ((next (car step)))
+            (setq step nil)
+            (apply next))
+          (expect step :to-be nil)
+          (expect done :to-equal 1)))))
+
+  (it "adds each term's matches once, a step per term, and calls DONE once after the last"
+    (tc/checking "word steps" 60
+        [texts (gen/list note-embeddings-tests--words-gen)
+         terms (gen/list (gen/elements '("\"alpha\"" "\"beta\"" "\"gamma\"" "\"omega\"" "\"none\"")))]
+      (note-embeddings-tests--with-index note-embeddings-tests--notes
+        (note-embeddings-tests--add-sections
+         (seq-map-indexed (lambda (text i) (list "dog" "/n/dog.org" i "" text)) texts))
+        (let ((steps 0)
+              (done 0)
+              (matches (lambda (term)
+                         (caar (sqlite-select (note-embeddings--db)
+                                              "SELECT count(*) FROM sections WHERE sections MATCH ?"
+                                              (list term))))))
+          (note-embeddings--clear-words)
+          (cl-letf (((symbol-function 'run-at-time)
+                     (lambda (_time _repeat fn &rest args)
+                       (cl-incf steps)
+                       (expect done :to-equal 0)
+                       (apply fn args))))
+            (note-embeddings--words-in terms 0 (lambda () (cl-incf done))))
+          (expect (list done steps) :to-equal (list 1 (length terms)))
+          (expect (caar (sqlite-select (note-embeddings--db) "SELECT count(*) FROM temp.word_scores"))
+                  :to-equal (apply #'+ (mapcar matches terms)))))))
+
+  (it "stops once a newer search started"
+    (note-embeddings-tests--with-index note-embeddings-tests--notes
+      (note-embeddings-tests--add-sections '(("dog" "/n/dog.org" 4 "" "dog")))
+      (let ((done nil))
+        (note-embeddings--clear-words)
+        (note-embeddings--words-in '("\"dog\"") 1 (lambda () (setq done t)))
+        (expect done :to-be nil)
+        (expect (sqlite-select (note-embeddings--db) "SELECT count(*) FROM temp.word_scores")
+                :to-equal '((0))))))
+
+  (it "ends at once when the index has no sections"
+    (note-embeddings-tests--with-index note-embeddings-tests--notes
+      (let ((db (sqlite-open note-embeddings-database))
+            (done 0))
+        (sqlite-execute db "DROP TABLE sections")
+        (sqlite-close db)
+        (note-embeddings--clear-words)
+        (cl-letf (((symbol-function 'run-at-time) (lambda (&rest _) (error "No step"))))
+          (note-embeddings--words-in '("\"dog\"" "\"car\"") 0 (lambda () (cl-incf done))))
+        (expect done :to-equal 1)))))
 
 (describe "note-embeddings--fused"
   (it "weighs the meaning against the words, each scaled to its best"
@@ -1348,29 +1444,87 @@ committed."
         (expect (seq-take (cdar got) 5) :to-equal '("tire" "/n/tire.org" 1 "Discount Tire" ""))
         (expect (car (car got)) :to-be-close-to 0.9 2))))
 
-  (it "ranks the words in a first step, which asks for the embedding; the url callback scores nothing"
+  (it "asks for the embedding at once, leaves the words to a step, and scores nothing in the url callback"
     (note-embeddings-tests--with-index note-embeddings-tests--notes
-      (let ((pending nil)
+      (let ((steps nil)
             (scored nil)
             (embedded nil))
         (cl-letf (((symbol-function 'run-at-time)
                    (lambda (time repeat fn &rest args)
-                     (setq pending (cons (list time repeat) (cons fn args)))
+                     (setq steps (append steps (list (append (list time repeat fn) args))))
                      'step))
                   ((symbol-function 'note-embeddings--score)
                    (lambda (_query rows) (push rows scored) nil))
                   ((symbol-function 'note-embeddings--embed)
                    (lambda (_inputs callback) (setq embedded callback))))
           (note-embeddings--search "tires" nil #'ignore)
-          (expect embedded :to-be nil)
-          (expect note-embeddings--search :to-be 'step)
-          (expect (car pending) :to-equal '(0 nil))
-          (apply (cadr pending) (cddr pending))
-          (expect note-embeddings--search :to-be nil)
+          (expect (functionp embedded) :to-be t)
+          (expect (mapcar (lambda (step) (seq-take step 3)) steps)
+                  :to-equal '((0 nil note-embeddings--words-in)))
           (funcall embedded [[1.0 0.0 0.0]])
           (expect scored :to-be nil)
-          (expect note-embeddings--search :to-be 'step)
-          (expect (seq-take pending 2) :to-equal '((0 nil) note-embeddings--scan))))))
+          (expect (length steps) :to-equal 1)))))
+
+  (it "starts the scan once both the meaning and the words are in, whichever comes last"
+    (dolist (meaning-first '(t nil))
+      (note-embeddings-tests--with-index note-embeddings-tests--notes
+        (let ((steps nil)
+              (embedded nil))
+          (cl-letf (((symbol-function 'run-at-time)
+                     (lambda (time _repeat fn &rest args)
+                       (setq steps (append steps (list (cons time (cons fn args)))))
+                       'step))
+                    ((symbol-function 'note-embeddings--embed)
+                     (lambda (_inputs callback) (setq embedded callback))))
+            (note-embeddings--search "tires" nil #'ignore)
+            (when meaning-first
+              (funcall embedded [[1.0 0.0 0.0]]))
+            ;; the word steps: one for "tires", then the one that ends them
+            (dotimes (_ 2)
+              (let ((next (cdr (car steps))))
+                (setq steps (cdr steps))
+                (apply next)))
+            (expect (mapcar (lambda (step) (seq-take step 2)) steps)
+                    :to-equal (and meaning-first '((0 note-embeddings--scan))))
+            (unless meaning-first
+              (funcall embedded [[1.0 0.0 0.0]])
+              (expect (mapcar (lambda (step) (seq-take step 2)) steps)
+                      :to-equal '((0 note-embeddings--scan)))))))))
+
+  (it "goes on once, after both the meaning and the words, wherever the url callback falls"
+    (tc/checking "join" 60
+        [query note-embeddings-tests--words-gen
+         at gen/nat
+         fails gen/boolean]
+      (note-embeddings-tests--with-index note-embeddings-tests--notes
+        (let* ((total (1+ (length (note-embeddings--terms query))))
+               (at (min at total))
+               (steps nil)
+               (embedded nil)
+               (calls nil)
+               (reply (lambda ()
+                        (if fails
+                            (funcall embedded nil '(error "Down"))
+                          (funcall embedded [[1.0 0.0 0.0]])))))
+          (cl-letf (((symbol-function 'run-at-time)
+                     (lambda (_time _repeat fn &rest args)
+                       (setq steps (append steps (list (cons fn args))))
+                       'step))
+                    ((symbol-function 'note-embeddings--embed)
+                     (lambda (_inputs callback) (setq embedded callback))))
+            (note-embeddings--search query nil (lambda (&rest args) (push args calls)))
+            ;; the word steps, with the url callback before step AT, or after the last
+            (dotimes (i total)
+              (when (= i at)
+                (funcall reply))
+              (expect (list (car (car steps)) calls) :to-equal '(note-embeddings--words-in nil))
+              (let ((next (car steps)))
+                (setq steps (cdr steps))
+                (apply next)))
+            (when (= at total)
+              (funcall reply))
+            (expect (mapcar #'car steps) :to-equal (and (not fails) '(note-embeddings--scan)))
+            (expect (mapcar #'cadr calls) :to-equal (and fails '((error "Down")))))))))
 
   (it "lifts a note whose words match over one that means a little more, and opens it at its section"
     (note-embeddings-tests--with-index note-embeddings-tests--notes
@@ -1391,7 +1545,7 @@ committed."
          ("car" "/n/car.org" 50 "Wheels" "Wheels\nlimping wheel tires")))
       (let ((note-embeddings-results 1)
             (got nil))
-        (expect (caar (note-embeddings--word-hits "limping" nil)) :to-equal "dog")
+        (expect (caar (note-embeddings-tests--word-hits "limping" nil)) :to-equal "dog")
         (cl-letf (((symbol-function 'note-embeddings--embed)
                    (lambda (_inputs callback) (funcall callback [[1.0 0.0 0.0]]))))
           (note-embeddings--search "limping" nil (lambda (results &rest _) (setq got results))))
@@ -1497,9 +1651,9 @@ committed."
                        (setq asked t)
                        (funcall callback [[1.0 0.0 0.0]]))))
             (note-embeddings--search "old" nil (lambda (&rest _) (push 'old got)))
-            ;; the old search's word step asks for the embedding, which schedules its slices
-            (accept-process-output-until (lambda () asked) 2)
-            (expect (timerp note-embeddings--search) :to-be t)
+            ;; the old search's slices start once its word steps are in
+            (accept-process-output-until (lambda () (timerp note-embeddings--search)) 2)
+            (expect asked :to-be t)
             (note-embeddings--search "new" nil (lambda (&rest _) (push 'new got)))
             (accept-process-output-until (lambda () got) 2)
             (accept-process-output nil 0.1)

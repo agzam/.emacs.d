@@ -704,32 +704,57 @@ them all in a step of its own once the last slice is in."
 (defvar note-embeddings-word-weight 0.3
   "Share of the word match in a note's rank; its meaning has the rest.")
 
-(defun note-embeddings--match (text)
-  "Return the FTS5 query for the words of TEXT, or nil when it has none.
-Common words go and only the longest few stay, which keeps it fast."
-  (when-let* ((words (thread-last
-                       (split-string (downcase text) "[^[:alnum:]]+" t)
-                       (seq-remove (lambda (word) (member word note-embeddings--stop-words)))
-                       (seq-uniq)
-                       (seq-sort-by #'length #'>)
-                       (take note-embeddings-words))))
-    (mapconcat (lambda (word) (format "\"%s\"" word)) words " OR ")))
+(defun note-embeddings--terms (text)
+  "Return an FTS5 query for each word of TEXT worth ranking by, the longest first.
+Common words go and only the longest few stay, which keeps a search fast."
+  (thread-last
+    (split-string (downcase text) "[^[:alnum:]]+" t)
+    (seq-remove (lambda (word) (member word note-embeddings--stop-words)))
+    (seq-uniq)
+    (seq-sort-by #'length #'>)
+    (take note-embeddings-words)
+    (mapcar (lambda (word) (format "\"%s\"" word)))))
 
-(defun note-embeddings--word-hits (text excluded)
-  "Return (ID POS HEADING BM25) of the notes whose sections match the words of TEXT.
-The 200 best sections count; the best note comes first, each note once
-with its best section, and the note with the id EXCLUDED is left out.
-An index without sections gives none."
-  (when-let* ((match (note-embeddings--match text)))
-    (condition-case nil
-        (sqlite-select (note-embeddings--db)
-                       ;; SQLite takes the bare columns from the row that holds the min
-                       (concat "SELECT id, pos, heading, min(score) FROM"
-                               " (SELECT id, pos, heading, rank AS score FROM sections"
-                               " WHERE sections MATCH ? AND id IS NOT ? ORDER BY rank LIMIT 200)"
-                               " GROUP BY id ORDER BY min(score)")
-                       (list match excluded))
-      (sqlite-error nil))))
+(defun note-embeddings--clear-words ()
+  "Empty word_scores, the temp table the word steps of a search fill."
+  (let ((db (note-embeddings--db)))
+    (sqlite-execute db "CREATE TEMP TABLE IF NOT EXISTS word_scores (sid INTEGER, score REAL)")
+    (sqlite-execute db "DELETE FROM temp.word_scores")))
+
+(defun note-embeddings--add-scores (term)
+  "Add the bm25 of each section that matches TERM to word_scores.
+Return nil when the index has no sections."
+  (condition-case nil
+      (sqlite-execute (note-embeddings--db)
+                      (concat "INSERT INTO temp.word_scores"
+                              " SELECT rowid, rank FROM sections WHERE sections MATCH ?")
+                      (list term))
+    (sqlite-error nil)))
+
+(defun note-embeddings--words-in (terms generation done)
+  "Add the scores of TERMS, a term per timer step, then call DONE in a step.
+A search newer than GENERATION stops the steps; an index without
+sections ends them early."
+  (when (= generation note-embeddings--generation)
+    (if (and terms (note-embeddings--add-scores (car terms)))
+        (run-at-time 0 nil #'note-embeddings--words-in (cdr terms) generation done)
+      (funcall done))))
+
+(defun note-embeddings--word-hits (excluded)
+  "Return (ID POS HEADING BM25) of the notes whose sections the word steps found.
+A section scores the sum of its words, as one query of them all would,
+and the 200 best count; the best note comes first, each note once with
+its best section, and the note with the id EXCLUDED is left out."
+  (condition-case nil
+      (sqlite-select (note-embeddings--db)
+                     ;; SQLite takes the bare columns from the row that holds the min
+                     (concat "SELECT s.id, s.pos, s.heading, min(t.score) FROM"
+                             " (SELECT sid, sum(score) AS score FROM temp.word_scores"
+                             " GROUP BY sid ORDER BY score LIMIT 200) AS t"
+                             " JOIN sections AS s ON s.rowid = t.sid WHERE s.id IS NOT ?"
+                             " GROUP BY s.id ORDER BY min(t.score)")
+                     (list excluded))
+    (sqlite-error nil)))
 
 (defun note-embeddings--fused (score low high strength)
   "Return the rank of a note whose meaning gives SCORE and whose words STRENGTH.
@@ -778,27 +803,35 @@ its section."
 CALLBACK gets the best as `note-embeddings--top' returns them, leaving out
 the note with the id EXCLUDED; when the meaning fails, the words alone
 rank and the error comes second.  A newer search drops this one."
-  (let ((generation (cl-incf note-embeddings--generation)))
+  (let* ((generation (cl-incf note-embeddings--generation))
+         ;; the url callback and the last word step set these, in either order
+         (vector nil)
+         (failure nil)
+         (words 'pending)
+         (finish
+          (lambda ()
+            (unless (eq words 'pending)
+              (cond (failure (funcall callback (note-embeddings--top nil excluded words) failure))
+                    (vector
+                     (setq note-embeddings--search
+                           (run-at-time 0 nil #'note-embeddings--scan vector 0 nil
+                                        (lambda (scored)
+                                          (funcall callback
+                                                   (note-embeddings--top scored excluded words)))))))))))
     (note-embeddings--cancel)
-    (setq note-embeddings--search
-          (run-at-time
-           0 nil
-           (lambda ()
-             (setq note-embeddings--search nil)
-             (let ((words (note-embeddings--word-hits query excluded)))
-               (note-embeddings--embed
-                (list (note-embeddings--query note-embeddings-model query))
-                (lambda (vectors &optional err)
-                  (when (= generation note-embeddings--generation)
-                    (if err
-                        (funcall callback (note-embeddings--top nil excluded words) err)
-                      (setq note-embeddings--search
-                            (run-at-time 0 nil #'note-embeddings--scan
-                                         (note-embeddings--query-vector (aref vectors 0)) 0 nil
-                                         (lambda (scored)
-                                           (funcall callback
-                                                    (note-embeddings--top
-                                                     scored excluded words)))))))))))))))
+    (note-embeddings--clear-words)
+    (note-embeddings--embed
+     (list (note-embeddings--query note-embeddings-model query))
+     (lambda (vectors &optional err)
+       (when (= generation note-embeddings--generation)
+         (if err
+             (setq failure err)
+           (setq vector (note-embeddings--query-vector (aref vectors 0))))
+         (funcall finish))))
+    (run-at-time 0 nil #'note-embeddings--words-in (note-embeddings--terms query) generation
+                 (lambda ()
+                   (setq words (note-embeddings--word-hits excluded))
+                   (funcall finish)))))
 
 (defun note-embeddings--candidate (result)
   "Return the completion candidate for RESULT, a `note-embeddings--top' entry."
