@@ -274,6 +274,22 @@ file when it is a note.  Body 0 is the preamble."
         (expect (note-embeddings--own-text 1 (point-max) '((21 . 31)))
                 :to-equal (make-string 20 ?a))))))
 
+(describe "note-embeddings--lead"
+  (it "takes the first lines that hold text, at most so many"
+    (let ((note-embeddings-lines 2))
+      (expect (note-embeddings--lead "\none\n  \ntwo\nthree") :to-equal "one\ntwo")
+      (expect (note-embeddings--lead "") :to-equal "")))
+
+  (it "keeps the first lines with text, in their order and trimmed, and no other"
+    (tc/checking "lead" 100
+        [lines (gen/list (gen/elements '("" " " "\t" "a" "b c" " d " "é\t")))
+         count (gen/choose 0 4)]
+      (let ((note-embeddings-lines count))
+        (expect (note-embeddings--lead (string-join lines "\n"))
+                :to-equal (string-join (take count (seq-remove #'string-empty-p
+                                                               (mapcar #'string-trim lines)))
+                                       "\n"))))))
+
 (describe "note-embeddings--title"
   (it "puts the file title and the headings above a heading note first"
     (expect (note-embeddings--title '("i" "/n/car.org" 2 9 "Discount Tire" "Car" ("tire")))
@@ -557,7 +573,7 @@ committed."
                     :to-equal '((("wal")) ((10000))))
           (sqlite-close nested))))
 
-    (it "adds the meta table, the sections table and the tags column to an index that lacks them"
+    (it "adds the meta table, the sections table, and the tags and lead columns to an index that lacks them"
       (let* ((file (expand-file-name "old.db" note-embeddings-tests--dir))
              (old (sqlite-open file)))
         (sqlite-execute old (concat "CREATE TABLE notes (id TEXT PRIMARY KEY, path TEXT NOT NULL,"
@@ -569,11 +585,27 @@ committed."
         (dolist (_ '(1 2))
           (let ((reopened (note-embeddings--open file)))
             (unwind-protect
-                (expect (list (sqlite-select reopened "SELECT id, tags FROM notes")
+                (expect (list (sqlite-select reopened "SELECT id, tags, lead FROM notes")
                               (sqlite-select reopened "SELECT count(*) FROM meta")
                               (sqlite-select reopened "SELECT count(*) FROM sections"))
-                        :to-equal '((("a" "[]")) ((0)) ((0))))
-              (sqlite-close reopened)))))))
+                        :to-equal '((("a" "[]" "")) ((0)) ((0))))
+              (sqlite-close reopened))))))
+
+    (it "adds the lead column to an index that has tags already"
+      (let* ((file (expand-file-name "tagged.db" note-embeddings-tests--dir))
+             (old (sqlite-open file)))
+        (sqlite-execute old (concat "CREATE TABLE notes (id TEXT PRIMARY KEY, path TEXT NOT NULL,"
+                                    " pos INTEGER NOT NULL, title TEXT NOT NULL,"
+                                    " context TEXT NOT NULL, hash TEXT NOT NULL,"
+                                    " scale REAL NOT NULL, vec BLOB NOT NULL,"
+                                    " tags TEXT NOT NULL DEFAULT '[]')"))
+        (sqlite-execute old "INSERT INTO notes VALUES ('a', '/n/a.org', 1, 'A', '', 'h', 1.0, x'80', '[\"x\"]')")
+        (sqlite-close old)
+        (let ((reopened (note-embeddings--open file)))
+          (unwind-protect
+              (expect (sqlite-select reopened "SELECT id, tags, lead FROM notes")
+                      :to-equal '(("a" "[\"x\"]" "")))
+            (sqlite-close reopened))))))
 
   (describe "note-embeddings--tags"
     (it "writes the tags of a note as a JSON array, none as an empty one"
@@ -606,19 +638,21 @@ committed."
                               ("query" "q:%s") ("url" ,url)))))))
 
   (describe "note-embeddings--store"
-    (it "keeps the note's tags as a JSON array"
+    (it "keeps the note's tags as a JSON array, and its first lines"
       (let ((note-embeddings-dimensions 2))
-        (note-embeddings--store db (list (list "s" "/n/a.org" 1 10 "S" "A" nil '("work")) "" "h") [1.0 0.0])
-        (note-embeddings--store db (list (list "t" "/n/a.org" 1 20 "T" "A" nil nil) "" "h") [1.0 0.0])
-        (expect (sqlite-select db "SELECT id, tags FROM notes ORDER BY id")
-                :to-equal '(("s" "[\"work\"]") ("t" "[]")))))
+        (note-embeddings--store db (list (list "s" "/n/a.org" 1 10 "S" "A" nil '("work")) "" "h" "one\ntwo")
+                                [1.0 0.0])
+        (note-embeddings--store db (list (list "t" "/n/a.org" 1 20 "T" "A" nil nil) "" "h" "") [1.0 0.0])
+        (expect (sqlite-select db "SELECT id, tags, lead FROM notes ORDER BY id")
+                :to-equal '(("s" "[\"work\"]" "one\ntwo") ("t" "[]" "")))))
 
     (it "replaces what it holds for a note"
       (let ((note-embeddings-dimensions 2))
-        (note-embeddings--store db (list (list "s" "/n/a.org" 1 10 "Old" "A" nil) "" "h1") [1.0 0.0])
-        (note-embeddings--store db (list (list "s" "/n/b.org" 2 20 "New" "B" '("Top")) "" "h2") [0.0 1.0])
-        (expect (sqlite-select db "SELECT id, path, pos, title, context, hash, scale FROM notes")
-                :to-equal `(("s" "/n/b.org" 20 "New" "B > Top" "h2" ,(/ 1.0 127))))
+        (note-embeddings--store db (list (list "s" "/n/a.org" 1 10 "Old" "A" nil) "" "h1" "old") [1.0 0.0])
+        (note-embeddings--store db (list (list "s" "/n/b.org" 2 20 "New" "B" '("Top")) "" "h2" "new")
+                                [0.0 1.0])
+        (expect (sqlite-select db "SELECT id, path, pos, title, context, lead, hash, scale FROM notes")
+                :to-equal `(("s" "/n/b.org" 20 "New" "B > Top" "new" "h2" ,(/ 1.0 127))))
         (expect (append (caar (sqlite-select db "SELECT vec FROM notes")) nil)
                 :to-equal '(128 255)))))
 
@@ -794,19 +828,19 @@ committed."
                 :to-throw 'sqlite-error)
         (expect (note-embeddings-tests--select "SELECT count(*) FROM meta") :to-equal '((0)))))
 
-    (it "keeps the tags of each note, and fills missing ones without embedding"
+    (it "keeps the tags and the first lines of each note, and fills missing ones without embedding"
       (let ((note-embeddings-model "m") (note-embeddings-dimensions 2)
             (note-embeddings-models '(("m" :query "q:%s" :document "%s\n%s"))))
         (note-embeddings--sync db notes nil (note-embeddings-tests--fake-embed calls))
-        (expect (note-embeddings-tests--select "SELECT id, tags FROM notes ORDER BY id")
-                :to-equal '(("a" "[]") ("b" "[\"work\"]")))
-        (sqlite-execute db "UPDATE notes SET tags = '[]'")
+        (expect (note-embeddings-tests--select "SELECT id, tags, lead FROM notes ORDER BY id")
+                :to-equal '(("a" "[]" "intro") ("b" "[\"work\"]" "bee text")))
+        (sqlite-execute db "UPDATE notes SET tags = '[]', lead = ''")
         (set calls nil)
         (expect (note-embeddings--sync db notes nil (note-embeddings-tests--fake-embed calls))
                 :to-equal 0)
         (expect (symbol-value calls) :to-equal nil)
-        (expect (note-embeddings-tests--select "SELECT id, tags FROM notes ORDER BY id")
-                :to-equal '(("a" "[]") ("b" "[\"work\"]")))))
+        (expect (note-embeddings-tests--select "SELECT id, tags, lead FROM notes ORDER BY id")
+                :to-equal '(("a" "[]" "intro") ("b" "[\"work\"]" "bee text")))))
 
     (it "keeps a batch whole or not at all"
       (let ((note-embeddings-model "m") (note-embeddings-dimensions 2)
@@ -1044,7 +1078,7 @@ committed."
           (seq-do-indexed (pcase-lambda (`(,id ,title ,vector) i)
                             (note-embeddings--store
                              db (list (list id (format "/n/%s.org" id) 0 (1+ i) title title nil)
-                                      "" "hash")
+                                      "" "hash" (format "%s lead" title))
                              vector))
                           notes)
           file)
@@ -1393,6 +1427,249 @@ committed."
                 (expect (and (funcall place a) (< (funcall place a) (funcall place b)))
                         :to-be t)))))))))
 
+(defconst note-embeddings-tests--prose-gen
+  (gen/fmap (lambda (pairs) (mapconcat (lambda (pair) (concat (aref pair 0) (aref pair 1))) pairs ""))
+            (gen/not-empty
+             (gen/list (gen/tuple (gen/elements '("dog" "Dogs" "DOG" "limping" "limps" "limp" "walked"
+                                                  "Walk" "cat" "the" "é" "x1"))
+                                  (gen/elements '(" " ", " "\n" ". " "-"))))))
+  "Generator of prose whose words often share a stem and differ in case.")
+
+(defun note-embeddings-tests--brackets (line)
+  "Return LINE with each span shown as a match put in brackets."
+  (let ((marked-p (lambda (i) (and (< -1 i (length line))
+                                   (eq (get-text-property i 'face line) 'consult-highlight-match)))))
+    (mapconcat (lambda (i)
+                 (concat (and (funcall marked-p i) (not (funcall marked-p (1- i))) "[")
+                         (string (aref line i))
+                         (and (funcall marked-p i) (not (funcall marked-p (1+ i))) "]")))
+               (number-sequence 0 (1- (length line)))
+               "")))
+
+(defun note-embeddings-tests--marks (line)
+  "Return (MARKED . WORDS): the spans of LINE shown as matches, and its other words.
+LINE holds no brackets of its own."
+  (let ((parts (seq-map-indexed #'cons (split-string (note-embeddings-tests--brackets line) "[][]"))))
+    (cons (seq-keep (pcase-lambda (`(,part . ,i)) (and (cl-oddp i) part)) parts)
+          (mapcan (pcase-lambda (`(,part . ,i)) (and (cl-evenp i) (split-string part "[^[:alnum:]]+" t)))
+                  parts))))
+
+(defun note-embeddings-tests--matching (words terms)
+  "Return the WORDS that match one of TERMS, as the sections' tokenizer reads them."
+  (let ((db (sqlite-open)))
+    (unwind-protect
+        (progn
+          (sqlite-execute db (concat "CREATE VIRTUAL TABLE w USING fts5(word,"
+                                     " tokenize = 'porter unicode61 remove_diacritics 2')"))
+          (seq-do-indexed (lambda (word i)
+                            (sqlite-execute db "INSERT INTO w (rowid, word) VALUES (?, ?)" (list (1+ i) word)))
+                          words)
+          (and words terms
+               (mapcar (lambda (row) (nth (1- (car row)) words))
+                       (sqlite-select db "SELECT rowid FROM w WHERE w MATCH ? ORDER BY rowid"
+                                      (list (string-join terms " OR "))))))
+      (sqlite-close db))))
+
+(defun note-embeddings-tests--rowids ()
+  "Return the rowid of every section of the spec's index."
+  (mapcar #'car (sqlite-select (note-embeddings--db) "SELECT rowid FROM sections ORDER BY rowid")))
+
+(describe "note-embeddings--unmark"
+  (it "shows each span FTS5 marked as a match, and drops the marks"
+    (let ((line (note-embeddings--unmark "\001Dogs\002 and a \001dog\002, limping")))
+      (expect line :to-equal "Dogs and a dog, limping")
+      (expect (note-embeddings-tests--brackets line) :to-equal "[Dogs] and a [dog], limping")))
+
+  (it "leaves a line without marks as it is"
+    (expect (note-embeddings-tests--brackets (note-embeddings--unmark "plain")) :to-equal "plain")
+    (expect (note-embeddings--unmark "") :to-equal "")))
+
+(describe "note-embeddings--marked-lines"
+  (it "keeps the lines that hold a mark, in their order"
+    (expect (mapcar #'note-embeddings-tests--brackets
+                    (note-embeddings--marked-lines "Vet\nthe \001dog\002 limps\n\nno\n\001dogs\002"))
+            :to-equal '("the [dog] limps" "[dogs]"))))
+
+(describe "note-embeddings--marked"
+  (it "gives each section its lines that hold a term, the words marked"
+    (note-embeddings-tests--with-index note-embeddings-tests--notes
+      (note-embeddings-tests--add-sections '(("dog" "/n/dog.org" 4 "" "Vet\nthe dog limps\nnothing")
+                                             ("car" "/n/car.org" 2 "" "Limping cars, a dog")
+                                             ("work" "/n/work.org" 3 "" "no match")))
+      (expect (mapcar (lambda (pair) (cons (car pair) (mapcar #'note-embeddings-tests--brackets (cdr pair))))
+                      (sort (note-embeddings--marked "\"limping\" OR \"dog\"" '(1 2 3)) :key #'car))
+              :to-equal '((1 "the [dog] [limps]") (2 "[Limping] cars, a [dog]")))))
+
+  (it "gives none for no sections, and none from an index without sections"
+    (note-embeddings-tests--with-index note-embeddings-tests--notes
+      (expect (note-embeddings--marked "\"dog\"" nil) :to-be nil)
+      (let ((db (sqlite-open note-embeddings-database)))
+        (sqlite-execute db "DROP TABLE sections")
+        (sqlite-close db))
+      (expect (note-embeddings--marked "\"dog\"" '(1)) :to-be nil)))
+
+  (it "marks each word that matches a term, and no other"
+    (tc/checking "marks" 60
+        [texts (gen/list note-embeddings-tests--prose-gen)
+         query note-embeddings-tests--prose-gen]
+      (note-embeddings-tests--with-index note-embeddings-tests--notes
+        (note-embeddings-tests--add-sections
+         (seq-map-indexed (lambda (text i) (list "dog" "/n/dog.org" i "" text)) texts))
+        (let* ((terms (note-embeddings--terms query))
+               (lines (mapcan #'cdr (note-embeddings--marked (string-join terms " OR ")
+                                                             (note-embeddings-tests--rowids)))))
+          (dolist (line lines)
+            (pcase-let ((`(,marked . ,words) (note-embeddings-tests--marks line)))
+              (expect marked :not :to-be nil)
+              (expect (note-embeddings-tests--matching marked terms) :to-equal marked)
+              (expect (note-embeddings-tests--matching words terms) :to-be nil))))))))
+
+(describe "note-embeddings--mark"
+  (it "marks a slice of the sections per step, then hands them all to DONE in a step of its own"
+    (note-embeddings-tests--with-index note-embeddings-tests--notes
+      (note-embeddings-tests--add-sections '(("dog" "/n/dog.org" 1 "" "dog") ("dog" "/n/dog.org" 2 "" "dog")
+                                             ("dog" "/n/dog.org" 3 "" "dog")))
+      (let ((note-embeddings-mark-slice 2)
+            (pending nil)
+            (marked nil)
+            (got nil))
+        (cl-letf (((symbol-function 'run-at-time)
+                   (lambda (time repeat fn &rest args)
+                     (expect (list time repeat) :to-equal '(0 nil))
+                     (setq pending (cons fn args))
+                     'timer))
+                  ((symbol-function 'note-embeddings--marked)
+                   (lambda (_match sids) (push sids marked) (mapcar #'list sids))))
+          (note-embeddings--mark "\"dog\"" '(1 2 3) nil (lambda (all) (setq got all)))
+          ;; fires the timers one at a time: no sequence to map over
+          (while pending
+            (expect note-embeddings--search :to-be 'timer)
+            (expect got :to-be nil)
+            (let ((next pending))
+              (setq pending nil)
+              (apply next))))
+        (expect (reverse marked) :to-equal '((1 2) (3)))
+        (expect (sort (mapcar #'car got)) :to-equal '(1 2 3))
+        (expect note-embeddings--search :to-be nil))))
+
+  (it "marks in slices what one pass marks, and calls DONE once"
+    (tc/checking "mark slices" 60
+        [texts (gen/list note-embeddings-tests--prose-gen)
+         query note-embeddings-tests--prose-gen
+         slice (gen/choose 1 4)]
+      (note-embeddings-tests--with-index note-embeddings-tests--notes
+        (note-embeddings-tests--add-sections
+         (seq-map-indexed (lambda (text i) (list "dog" "/n/dog.org" i "" text)) texts))
+        (let* ((match (string-join (note-embeddings--terms query) " OR "))
+               (shown (lambda (marked)
+                        (mapcar (lambda (pair) (cons (car pair) (mapcar #'note-embeddings-tests--brackets (cdr pair))))
+                                (sort marked :key #'car))))
+               (note-embeddings-mark-slice slice)
+               (calls nil))
+          (note-embeddings--mark match (note-embeddings-tests--rowids) nil (lambda (all) (push all calls)))
+          (expect (length calls) :to-equal 1)
+          (expect (funcall shown (car calls))
+                  :to-equal (funcall shown (note-embeddings--marked match (note-embeddings-tests--rowids)))))))))
+
+(describe "note-embeddings--line-sections"
+  (it "keeps the best sections of the notes asked for, at most so many each, best first"
+    (note-embeddings-tests--with-index note-embeddings-tests--notes
+      ;; four words each, so more of "dog" ranks better
+      (note-embeddings-tests--add-sections '(("dog" "/n/dog.org" 10 "" "dog cat cat cat")
+                                             ("dog" "/n/dog.org" 20 "" "dog dog cat cat")
+                                             ("dog" "/n/dog.org" 30 "" "dog dog dog cat")
+                                             ("car" "/n/car.org" 40 "" "dog dog cat cat")
+                                             ("work" "/n/work.org" 50 "" "dog cat cat cat")))
+      (note-embeddings-tests--word-hits "dog" nil)
+      (let ((note-embeddings-lines 2))
+        (expect (note-embeddings--line-sections '("dog" "car"))
+                :to-equal '((3 "dog" 30) (2 "dog" 20) (4 "car" 40))))
+      (let ((note-embeddings-lines 1))
+        (expect (note-embeddings--line-sections '("work" "dog"))
+                :to-equal '((3 "dog" 30) (5 "work" 50))))))
+
+  (it "gives none for no notes, and none from an index without sections"
+    (note-embeddings-tests--with-index note-embeddings-tests--notes
+      (expect (note-embeddings--line-sections nil) :to-be nil)
+      (let ((db (sqlite-open note-embeddings-database)))
+        (sqlite-execute db "DROP TABLE sections")
+        (sqlite-close db))
+      (expect (note-embeddings--line-sections '("dog")) :to-be nil))))
+
+(describe "note-embeddings--leads"
+  (it "reads the first lines of the notes asked for"
+    (note-embeddings-tests--with-index note-embeddings-tests--notes
+      (expect (sort (note-embeddings--leads '("tire" "dog")) :key #'car)
+              :to-equal '(("dog" "Dog lead") ("tire" "Discount Tire lead")))
+      (expect (note-embeddings--leads nil) :to-be nil)))
+
+  (it "gives none from an index without them"
+    ;; dropped before the first read: a connection that read before keeps
+    ;; the old columns, and its select of a dropped one returns nil unasked
+    (note-embeddings-tests--with-index note-embeddings-tests--notes
+      (let ((db (sqlite-open note-embeddings-database)))
+        (sqlite-execute db "ALTER TABLE notes DROP COLUMN lead")
+        (sqlite-close db))
+      (expect (note-embeddings--leads '("dog")) :to-be nil))))
+
+(describe "note-embeddings--with-lines"
+  (it "gives a note its marked lines by section rank, else its lead, else its title"
+    (let ((note-embeddings-lines 3))
+      (expect (note-embeddings--with-lines
+               '((0.5 "a" "/n/a.org" 10 "A" "" "H") (0.4 "b" "/n/b.org" 20 "B" "" nil)
+                 (0.3 "c" "/n/c.org" 30 "C" "" nil) (0.2 "d" "/n/d.org" 40 "D" "" "x"))
+               '((7 "a" 50) (3 "a" 10) (9 "d" 60))
+               '((3 "one" "two") (7 "first" "second") (9))
+               '(("a" "lead a") ("b" "lead b\nmore b") ("c" "")))
+              :to-equal '((0.5 "a" "/n/a.org" 10 "A" "" "H" ((50 . "first") (50 . "second") (10 . "one")))
+                          (0.4 "b" "/n/b.org" 20 "B" "" nil ((20 . "lead b") (20 . "more b")))
+                          (0.3 "c" "/n/c.org" 30 "C" "" nil ((30 . "C")))
+                          (0.2 "d" "/n/d.org" 40 "D" "" "x" ((40 . "D")))))))
+
+  (it "keeps to the line count for the lead too"
+    (let ((note-embeddings-lines 1))
+      (expect (note-embeddings--with-lines '((0.4 "b" "/n/b.org" 20 "B" "" nil)) nil nil
+                                           '(("b" "lead b\nmore b")))
+              :to-equal '((0.4 "b" "/n/b.org" 20 "B" "" nil ((20 . "lead b"))))))))
+
+(describe "note-embeddings--lines"
+  (it "finds the sections in a step, marks them in steps of their own, then hands the lines over"
+    (note-embeddings-tests--with-index note-embeddings-tests--notes
+      (note-embeddings-tests--add-sections '(("dog" "/n/dog.org" 40 "Vet" "Vet\nthe limping dog")))
+      (note-embeddings-tests--word-hits "limping" nil)
+      (let ((steps nil)
+            (times nil)
+            (got nil))
+        (cl-letf (((symbol-function 'run-at-time)
+                   (lambda (time repeat fn &rest args)
+                     (push (list time repeat) times)
+                     (setq steps (append steps (list (cons fn args))))
+                     'step)))
+          (note-embeddings--lines '((nil "dog" "/n/dog.org" 40 "Dog" "" "Vet") (0.5 "tire" "/n/tire.org" 1 "Discount Tire" "" nil))
+                                  '("\"limping\"")
+                                  (lambda (results) (setq got results)))
+          (expect (mapcar #'car steps) :to-equal '(note-embeddings--mark))
+          (expect note-embeddings--search :to-be 'step)
+          ;; fires the steps one at a time: no sequence to map over
+          (while steps
+            (let ((next (car steps)))
+              (setq steps (cdr steps))
+              (apply next))))
+        (expect (seq-uniq times) :to-equal '((0 nil)))
+        (expect got :to-equal '((nil "dog" "/n/dog.org" 40 "Dog" "" "Vet" ((40 . "the limping dog")))
+                                (0.5 "tire" "/n/tire.org" 1 "Discount Tire" "" nil ((1 . "Discount Tire lead")))))
+        (expect note-embeddings--search :to-be nil))))
+
+  (it "shows the lead of a note whose sections no longer hold the words"
+    (note-embeddings-tests--with-index note-embeddings-tests--notes
+      (note-embeddings-tests--add-sections '(("dog" "/n/dog.org" 40 "Vet" "Vet\nthe limping dog")))
+      (note-embeddings-tests--word-hits "limping" nil)
+      (let ((got nil))
+        ;; as when the worker rewrites the section between the word steps and the marks
+        (note-embeddings--lines '((nil "dog" "/n/dog.org" 40 "Dog" "" "Vet")) '("\"cat\"")
+                                (lambda (results) (setq got results)))
+        (expect got :to-equal '((nil "dog" "/n/dog.org" 40 "Dog" "" "Vet" ((40 . "Dog lead")))))))))
+
 (describe "note-embeddings--scan"
   (it "hands each next slice, then the scored notes, to a timer that fires at once"
     (note-embeddings-tests--with-index note-embeddings-tests--notes
@@ -1500,6 +1777,7 @@ committed."
         (let* ((total (1+ (length (note-embeddings--terms query))))
                (at (min at total))
                (steps nil)
+               (times nil)
                (embedded nil)
                (calls nil)
                (reply (lambda ()
@@ -1507,7 +1785,8 @@ committed."
                             (funcall embedded nil '(error "Down"))
                           (funcall embedded [[1.0 0.0 0.0]])))))
           (cl-letf (((symbol-function 'run-at-time)
-                     (lambda (_time _repeat fn &rest args)
+                     (lambda (time repeat fn &rest args)
+                       (push (list time repeat) times)
                        (setq steps (append steps (list (cons fn args))))
                        'step))
                     ((symbol-function 'note-embeddings--embed)
@@ -1523,8 +1802,16 @@ committed."
                 (apply next)))
             (when (= at total)
               (funcall reply))
-            (expect (mapcar #'car steps) :to-equal (and (not fails) '(note-embeddings--scan)))
-            (expect (mapcar #'cadr calls) :to-equal (and fails '((error "Down")))))))))
+            (expect (mapcar #'car steps)
+                    :to-equal (if fails '(note-embeddings--lines) '(note-embeddings--scan)))
+            (expect calls :to-equal nil)
+            ;; the rest: the slices or the lines, to the callback
+            (while steps
+              (let ((next (car steps)))
+                (setq steps (cdr steps))
+                (apply next)))
+            (expect (mapcar #'cdr calls) :to-equal (if fails '(((error "Down"))) '(nil)))
+            (expect (seq-uniq times) :to-equal '((0 nil))))))))
 
   (it "lifts a note whose words match over one that means a little more, and opens it at its section"
     (note-embeddings-tests--with-index note-embeddings-tests--notes
@@ -1534,9 +1821,11 @@ committed."
                    (lambda (_inputs callback) (funcall callback [[1.0 0.0 0.0]]))))
           (note-embeddings--search "limping" nil (lambda (results &rest _) (setq got results))))
         (expect (mapcar #'cadr got) :to-equal '("car" "tire" "work" "dog"))
-        (expect (cdar got) :to-equal '("car" "/n/car.org" 50 "Car" "" "Wheels"))
+        (expect (cdar got) :to-equal '("car" "/n/car.org" 50 "Car" "" "Wheels" ((50 . "the limping wheel"))))
+        (expect (mapcar #'note-embeddings-tests--brackets (mapcar #'cdr (nth 7 (car got))))
+                :to-equal '("the [limping] wheel"))
         (expect (car (car got)) :to-be-close-to 0.6 2)
-        (expect (nthcdr 6 (cadr got)) :to-equal '(nil)))))
+        (expect (nthcdr 6 (cadr got)) :to-equal '(nil ((1 . "Discount Tire lead")))))))
 
   (it "lifts a note that words rank past the result count, when it means more"
     (note-embeddings-tests--with-index note-embeddings-tests--notes
@@ -1600,6 +1889,56 @@ committed."
                       :key #'car)
                 :to-equal '(("dog" 40 "Vet") ("work" 30 "Gym"))))))
 
+  (it "shows each note's own lines: marked ones of its sections, or else its lead, at most so many"
+    (tc/checking "shown lines" 60
+        [sections (gen/list (gen/tuple (gen/elements '("tire" "car" "work" "dog"))
+                                       note-embeddings-tests--prose-gen))
+         query note-embeddings-tests--prose-gen
+         lines (gen/choose 1 3)
+         slice (gen/choose 1 3)]
+      (note-embeddings-tests--with-index note-embeddings-tests--notes
+        (note-embeddings-tests--add-sections
+         (seq-map-indexed (lambda (section i)
+                            (list (aref section 0) (format "/n/%s.org" (aref section 0)) (* 10 (1+ i)) ""
+                                  (aref section 1)))
+                          sections))
+        (let ((note-embeddings-lines lines)
+              (note-embeddings-mark-slice slice)
+              (got nil))
+          (cl-letf (((symbol-function 'note-embeddings--embed)
+                     (lambda (_inputs callback) (funcall callback [[1.0 0.0 0.0]]))))
+            (note-embeddings--search query nil (lambda (results &rest _) (setq got results))))
+          (expect (length got) :to-equal 4)
+          (pcase-dolist (`(,_ ,id ,_ ,pos ,title ,_ ,heading ,shown) got)
+            (let* ((own (seq-keep (lambda (section)
+                                    (and (equal (aref section 0) id) section))
+                                  sections))
+                   (starts (seq-keep (lambda (i)
+                                       (and (equal (aref (nth i sections) 0) id) (* 10 (1+ i))))
+                                     (number-sequence 0 (1- (length sections)))))
+                   (texts (mapcan (lambda (section) (split-string (aref section 1) "\n")) own)))
+              (expect (<= 1 (length shown) lines) :to-be t)
+              (pcase-dolist (`(,start . ,line) shown)
+                (if heading
+                    (progn
+                      (expect (member line texts) :to-be-truthy)
+                      (expect (memq start starts) :to-be-truthy)
+                      (expect (string-search "[" (note-embeddings-tests--brackets line)) :to-be-truthy))
+                  (expect (list start line) :to-equal (list pos (format "%s lead" title)))))))))))
+
+  (it "shows each note's first lines from an index without sections"
+    (note-embeddings-tests--with-index note-embeddings-tests--notes
+      (let ((db (sqlite-open note-embeddings-database)))
+        (sqlite-execute db "DROP TABLE sections")
+        (sqlite-close db))
+      (let ((got nil))
+        (cl-letf (((symbol-function 'note-embeddings--embed)
+                   (lambda (_inputs callback) (funcall callback [[1.0 0.0 0.0]]))))
+          (note-embeddings--search "limping" nil (lambda (results &rest _) (setq got results))))
+        (expect (mapcar (lambda (result) (nth 7 result)) got)
+                :to-equal '(((1 . "Discount Tire lead")) ((2 . "Car lead")) ((3 . "Work lead"))
+                            ((4 . "Dog lead")))))))
+
   (it "ranks by words alone when the embedding fails, and hands the error over"
     (note-embeddings-tests--with-index note-embeddings-tests--notes
       (note-embeddings-tests--add-sections '(("dog" "/n/dog.org" 40 "Vet" "Vet\nthe limping dog")))
@@ -1607,7 +1946,8 @@ committed."
         (cl-letf (((symbol-function 'note-embeddings--embed)
                    (lambda (_inputs callback) (funcall callback nil '(error "Down")))))
           (note-embeddings--search "limping" nil (lambda (&rest args) (setq got args))))
-        (expect got :to-equal '(((nil "dog" "/n/dog.org" 40 "Dog" "" "Vet")) (error "Down"))))))
+        (expect got :to-equal '(((nil "dog" "/n/dog.org" 40 "Dog" "" "Vet" ((40 . "the limping dog"))))
+                                (error "Down"))))))
 
   (it "leaves out the excluded note and keeps to the result count"
     (note-embeddings-tests--with-index note-embeddings-tests--notes
@@ -1660,6 +2000,32 @@ committed."
             (expect got :to-equal '(new)))
         (note-embeddings--cancel)
         (sqlite-close note-embeddings--db)
+        (delete-file note-embeddings-database))))
+
+  (it "stops the marking of the search it overtakes"
+    (let* ((note-embeddings-database (note-embeddings-tests--index note-embeddings-tests--notes))
+           (note-embeddings--db nil)
+           (note-embeddings--search nil)
+           (note-embeddings-mark-slice 1)
+           (got nil))
+      (unwind-protect
+          (cl-letf (((symbol-function 'note-embeddings--embed)
+                     (lambda (_inputs callback) (funcall callback [[1.0 0.0 0.0]]))))
+            (note-embeddings-tests--add-sections
+             (mapcar (lambda (i) (list "dog" "/n/dog.org" i "" "a limping dog")) '(1 2 3)))
+            (note-embeddings--search "limping" nil (lambda (&rest _) (push 'old got)))
+            ;; a slice is marked and the next one waits
+            (accept-process-output-until
+             (lambda () (and (timerp note-embeddings--search)
+                             (eq (timer--function note-embeddings--search) #'note-embeddings--mark)
+                             (nth 2 (timer--args note-embeddings--search))))
+             2)
+            (note-embeddings--search "new" nil (lambda (&rest _) (push 'new got)))
+            (accept-process-output-until (lambda () got) 2)
+            (accept-process-output nil 0.1)
+            (expect got :to-equal '(new)))
+        (note-embeddings--cancel)
+        (sqlite-close note-embeddings--db)
         (delete-file note-embeddings-database)))))
 
 (describe "note-embeddings--async"
@@ -1669,14 +2035,16 @@ committed."
       (cl-letf (((symbol-function 'note-embeddings--search)
                  (lambda (query excluded callback)
                    (setq left-out excluded)
-                   (funcall callback (list (list 0.75 "id" "/n/a.org" 3 query "File > " nil))))))
+                   (funcall callback (list (list 0.75 "id" "/n/a.org" 3 query "File" nil
+                                                 '((3 . "first line") (8 . "second"))))))))
         (let ((async (funcall (note-embeddings--async "ex") (lambda (action) (push action actions) nil))))
           (funcall async "tires")
           (funcall async "tires")))
       (expect left-out :to-equal "ex")
       (let ((candidates (seq-find #'consp actions)))
-        (expect (substring-no-properties (car candidates)) :to-equal "tires  File > ")
-        (expect (get-text-property 0 'consult--candidate (car candidates)) :to-equal '("/n/a.org" . 3)))
+        (expect (mapcar #'note-embeddings-tests--visible candidates) :to-equal '("first line" "second"))
+        (expect (get-text-property 0 'consult--group (car candidates)) :to-equal "tires  File  0.75")
+        (expect (get-text-property 0 'consult--candidate (cadr candidates)) :to-equal '("/n/a.org" 8 . "second")))
       (expect (seq-remove #'consp (reverse actions))
               :to-equal '([indicator running] flush [indicator finished] refresh))))
 
@@ -1725,30 +2093,105 @@ committed."
       (funcall (funcall (note-embeddings--async nil) #'ignore) "tires"))
     (expect 'message :not :to-have-been-called)))
 
-(describe "note-embeddings--candidate"
-  (it "shows the title with its context, and the score beside it"
-    (let ((candidate (note-embeddings--candidate '(0.5 "i" "/n/a.org" 9 "Tires" "Car > Notes"))))
-      (expect (substring-no-properties candidate) :to-equal "Tires  Car > Notes")
-      (expect (note-embeddings--annotate candidate) :to-equal "  0.50")
-      (expect (substring-no-properties (note-embeddings--candidate '(0.5 "i" "/n/a.org" 1 "Car" "")))
-              :to-equal "Car")))
+(defun note-embeddings-tests--visible (string)
+  "Return the text of STRING that shows, without its properties."
+  (mapconcat (lambda (i) (if (get-text-property i 'invisible string) "" (string (aref string i))))
+             (number-sequence 0 (1- (length string)))
+             ""))
 
-  (it "scores a one-letter title too"
-    (expect (note-embeddings--annotate (note-embeddings--candidate '(0.25 "i" "/n/x.org" 1 "X" "")))
-            :to-equal "  0.25"))
+(defun note-embeddings-tests--faces (string)
+  "Return (FACE TEXT) for each run of STRING with a face."
+  (seq-keep (lambda (i)
+              (when-let* ((face (get-text-property i 'face string))
+                          ((or (zerop i) (not (eq face (get-text-property (1- i) 'face string))))))
+                (list face (substring-no-properties
+                            string i (next-single-property-change i 'face string (length string))))))
+            (number-sequence 0 (1- (length string)))))
 
-  (it "names the section a word match opens at, after the note's title"
-    (expect (substring-no-properties
-             (note-embeddings--candidate '(0.5 "i" "/n/a.org" 9 "Day" "Notes" "Replied to Shai")))
-            :to-equal "Day > Replied to Shai  Notes")
-    (expect (substring-no-properties (note-embeddings--candidate '(0.5 "i" "/n/a.org" 9 "Day" "" "Day")))
-            :to-equal "Day")
-    (expect (substring-no-properties (note-embeddings--candidate '(0.5 "i" "/n/a.org" 1 "File" "" "")))
-            :to-equal "File"))
+(describe "note-embeddings--note-line"
+  (it "names the note by its title, then its context and score in shadow"
+    (let ((line (note-embeddings--note-line '(0.5 "i" "/n/a.org" 9 "Tires" "Car > Notes" nil))))
+      (expect line :to-equal "Tires  Car > Notes  0.50")
+      (expect (note-embeddings-tests--faces line) :to-equal '((shadow "  Car > Notes  0.50"))))
+    (expect (note-embeddings--note-line '(0.25 "i" "/n/x.org" 1 "X" "" nil)) :to-equal "X  0.25"))
 
   (it "shows no score for a note found by words alone"
-    (expect (note-embeddings--annotate (note-embeddings--candidate '(nil "i" "/n/a.org" 9 "Day" "" "x")))
-            :to-equal "")))
+    (expect (note-embeddings--note-line '(nil "i" "/n/a.org" 9 "Day" "Notes" "x")) :to-equal "Day  Notes")
+    (expect (note-embeddings--note-line '(nil "i" "/n/a.org" 1 "File" "" "")) :to-equal "File")))
+
+(describe "note-embeddings--excerpt"
+  (it "keeps a line whose first match shows early, up to 300 characters"
+    (let ((line (concat "the " (propertize "dog" 'face 'consult-highlight-match) " limps")))
+      (expect (note-embeddings--excerpt line) :to-equal "the dog limps")
+      (expect (note-embeddings-tests--faces (note-embeddings--excerpt line))
+              :to-equal '((consult-highlight-match "dog"))))
+    (expect (note-embeddings--excerpt (make-string 300 ?a)) :to-equal (make-string 300 ?a))
+    (expect (note-embeddings--excerpt (make-string 301 ?a)) :to-equal (concat (make-string 300 ?a) "…")))
+
+  (it "starts a word or so before a match that lies far in"
+    (let* ((line (concat (mapconcat #'identity (make-list 20 "word") " ") " "
+                         (propertize "dog" 'face 'consult-highlight-match) " limps"))
+           (excerpt (note-embeddings--excerpt line)))
+      (expect excerpt :to-equal "…word word word word word word dog limps")
+      (expect (note-embeddings-tests--faces excerpt)
+              :to-equal '((shadow "…") (consult-highlight-match "dog")))))
+
+  (it "cuts the start for a first match at column 60 or past it, at the first word 30 before it"
+    (let ((match (lambda (word) (propertize word 'face 'consult-highlight-match))))
+      (expect (note-embeddings--excerpt (concat (make-string 58 ?a) " " (funcall match "dog")))
+              :to-equal (concat (make-string 58 ?a) " dog"))
+      ;; a word starts at 29 and at 31, the match at 60
+      (expect (note-embeddings--excerpt (concat (make-string 28 ?a) " z " (make-string 29 ?b)
+                                                (funcall match "dog")))
+              :to-equal (concat "…" (make-string 29 ?b) "dog"))
+      ;; the first match decides, though it is one letter at the start
+      (expect (note-embeddings--excerpt (concat (funcall match "a") " " (make-string 100 ?x) " "
+                                                (funcall match "dog")))
+              :to-equal (concat "a " (make-string 100 ?x) " dog"))))
+
+  (it "keeps the first match and cuts nothing but the ends, whatever the line"
+    (tc/checking "excerpt" 100
+        [before (gen/choose 0 400)
+         after (gen/choose 0 400)
+         words (gen/elements '("a" "bb" "ccc "))]
+      (let* ((pad (lambda (n) (substring (apply #'concat (make-list (1+ n) words)) 0 n)))
+             (line (concat (funcall pad before) (propertize "dog" 'face 'consult-highlight-match)
+                           (funcall pad after)))
+             (excerpt (note-embeddings--excerpt line))
+             (body (string-remove-suffix "…" (string-remove-prefix "…" excerpt))))
+        (expect (string-search body line) :to-be-truthy)
+        (expect (<= (length body) 300) :to-be t)
+        (expect (string-prefix-p "…" excerpt) :to-be (< 0 (string-search body line)))
+        (expect (string-suffix-p "…" excerpt) :to-be (< (+ (string-search body line) (length body))
+                                                         (length line)))
+        (expect (car (note-embeddings-tests--faces body)) :to-equal '(consult-highlight-match "dog"))))))
+
+(describe "note-embeddings--candidates"
+  (it "gives each line of a note a candidate, the note's line its group"
+    (let ((candidates (note-embeddings--candidates
+                       (list (list 0.5 "a" "/n/a.org" 9 "Tires" "Car" nil
+                                   (list (cons 9 (concat "new " (propertize "tires" 'face 'consult-highlight-match)))
+                                         (cons 40 "more")))
+                             '(nil "b" "/n/b.org" 3 "Day" "" "" ((3 . "more")))))))
+      (expect (mapcar #'note-embeddings-tests--visible candidates) :to-equal '("new tires" "more" "more"))
+      (expect (seq-uniq candidates) :to-equal candidates)
+      (expect (mapcar (lambda (candidate) (get-text-property 0 'consult--candidate candidate)) candidates)
+              :to-equal '(("/n/a.org" 9 . "new tires") ("/n/a.org" 40 . "more") ("/n/b.org" 3 . "more")))
+      (expect (mapcar (lambda (candidate) (get-text-property 0 'consult--group candidate)) candidates)
+              :to-equal '("Tires  Car  0.50" "Tires  Car  0.50" "Day"))
+      (expect (note-embeddings-tests--faces (car candidates)) :to-equal '((consult-highlight-match "tires")))))
+
+  (it "opens a line that reads as the note's title at the note's start"
+    (expect (mapcar (lambda (candidate) (get-text-property 0 'consult--candidate candidate))
+                    (note-embeddings--candidates
+                     (list (list nil "a" "/n/a.org" 1 "December notes" "" ""
+                                 (list (cons 1 (concat (propertize "December" 'face 'consult-highlight-match)
+                                                       " notes"))
+                                       (cons 1 "December notes, more"))))))
+            :to-equal '(("/n/a.org" 1) ("/n/a.org" 1 . "December notes, more"))))
+
+  (it "gives none for no results"
+    (expect (note-embeddings--candidates nil) :to-be nil)))
 
 (defmacro note-embeddings-tests--with-state (&rest body)
   "Run BODY with `state', `file', `opened', `jumps' and `visited' bound.
@@ -1790,9 +2233,19 @@ which the batch tier does not install; `file' is a folded Org file."
 (describe "note-embeddings--state"
   (it "previews a note through a temporary buffer, its entry unfolded"
     (note-embeddings-tests--with-state
-      (funcall state 'preview (cons file 5))
+      (funcall state 'preview (list file 5))
       (expect opened :to-equal (list file))
       (expect jumps :to-equal '((preview 5)))
+      (expect (note-embeddings-tests--body-shown-p file) :to-be t)))
+
+  (it "previews and visits the chosen line, its entry unfolded"
+    (note-embeddings-tests--with-state
+      (funcall state 'preview (cons file (cons 5 "body")))
+      (expect jumps :to-equal '((preview 36)))
+      (expect (note-embeddings-tests--body-shown-p file) :to-be t)
+      (with-current-buffer (find-buffer-visiting file) (org-overview))
+      (funcall state 'return (cons file (cons 5 "body")))
+      (expect (car jumps) :to-equal '(return 36))
       (expect (note-embeddings-tests--body-shown-p file) :to-be t)))
 
   (it "lets the temporary buffers go with no note to show"
@@ -1805,7 +2258,7 @@ which the batch tier does not install; `file' is a folded Org file."
 
   (it "visits the chosen note in a buffer of its own, its entry unfolded"
     (note-embeddings-tests--with-state
-      (funcall state 'return (cons file 5))
+      (funcall state 'return (list file 5))
       (expect opened :to-equal nil)
       (expect visited :to-equal (list file))
       (expect jumps :to-equal '((return 5)))
@@ -1814,7 +2267,7 @@ which the batch tier does not install; `file' is a folded Org file."
   (it "leaves a buffer outside Org as it is"
     (note-embeddings-tests--with-state
       (with-current-buffer (find-buffer-visiting file) (fundamental-mode))
-      (funcall state 'preview (cons file 5))
+      (funcall state 'preview (list file 5))
       (expect jumps :to-equal '((preview 5))))))
 
 (describe "note-embeddings--location-marker"
@@ -1822,12 +2275,126 @@ which the batch tier does not install; `file' is a folded Org file."
     (let ((file (make-temp-file "ne-loc" nil ".org" "* one\n* two\n")))
       (unwind-protect
           (progn
-            (expect (marker-position (note-embeddings--location-marker (cons file 7) #'find-file-noselect))
+            (expect (marker-position (note-embeddings--location-marker (list file 7) #'find-file-noselect))
                     :to-equal 7)
-            (expect (marker-position (note-embeddings--location-marker (cons file 999) #'find-file-noselect))
+            (expect (marker-position (note-embeddings--location-marker (list file 999) #'find-file-noselect))
                     :to-equal 13))
         (kill-buffer (find-buffer-visiting file))
+        (delete-file file))))
+
+  (it "marks the line past the position that reads as the line, else the position"
+    (let ((file (make-temp-file "ne-loc" nil ".org" "* one\n* two\nsome text\n")))
+      (unwind-protect
+          (progn
+            (expect (marker-position (note-embeddings--location-marker (cons file (cons 1 "two"))
+                                                                       #'find-file-noselect))
+                    :to-equal 7)
+            (expect (marker-position (note-embeddings--location-marker
+                                      (cons file (cons 1 (concat "some " (propertize "text" 'face 'consult-highlight-match))))
+                                      #'find-file-noselect))
+                    :to-equal 18)
+            (expect (marker-position (note-embeddings--location-marker (cons file (cons 7 "one"))
+                                                                       #'find-file-noselect))
+                    :to-equal 7))
+        (kill-buffer (find-buffer-visiting file))
         (delete-file file)))))
+
+(defconst note-embeddings-tests--org-word-gen
+  (gen/elements '("dog" "Dog" "limping" "vet" "x1" "é" "the"))
+  "Generator of the words of Org lines.")
+
+(defconst note-embeddings-tests--org-line-gen
+  (gen/one-of
+   (list (gen/fmap (lambda (parts) (apply #'concat parts))
+                   (gen/not-empty
+                    (gen/list (gen/one-of
+                               (list note-embeddings-tests--org-word-gen
+                                     (gen/fmap (lambda (word) (format "[[id:x][%s]]" word))
+                                               note-embeddings-tests--org-word-gen)
+                                     (gen/return "[[https://e.x]]")
+                                     (gen/elements '(" " "  " "\t" ", ")))))))
+         (gen/fmap (lambda (word) (concat "* " word)) note-embeddings-tests--org-word-gen)
+         (gen/fmap (lambda (word) (concat "** " word " :tag:")) note-embeddings-tests--org-word-gen)
+         (gen/return ":PROPERTIES:\n:ID: x\n:END:")
+         (gen/return "#+title: T")
+         (gen/return "")))
+  "Generator of Org lines: words with links and runs of blanks, headings, drawers, keywords.")
+
+(describe "note-embeddings--find-line"
+  (it "finds the line past point that reads as the one shown, at its first match"
+    (with-temp-buffer
+      (insert "* Top :tag:\nthe dog\n** Vet\nsee [[id:x][the  vet]] for the   limping dog\n")
+      (goto-char (point-min))
+      (expect (note-embeddings--find-line
+               (concat "see the vet for the " (propertize "limping" 'face 'consult-highlight-match) " dog"))
+              :to-equal (save-excursion (search-forward "limping") (match-beginning 0)))
+      (expect (note-embeddings--find-line "Top") :to-equal 1)
+      (expect (note-embeddings--find-line "Vet")
+              :to-equal (save-excursion (search-forward "** Vet") (match-beginning 0)))
+      (expect (point) :to-equal 1)
+      (expect (note-embeddings--find-line "missing words") :to-be nil)
+      (expect (note-embeddings--find-line "...") :to-be nil)))
+
+  (it "puts point on the match as a word, not inside another word"
+    (with-temp-buffer
+      (insert "hotdog and dog\ndogma and dog\n")
+      (goto-char (point-min))
+      (expect (note-embeddings--find-line
+               (concat "hotdog and " (propertize "dog" 'face 'consult-highlight-match)))
+              :to-equal 12)
+      (expect (note-embeddings--find-line
+               (concat "dogma and " (propertize "dog" 'face 'consult-highlight-match)))
+              :to-equal 26)))
+
+  (it "puts point on the first match, in its own case, past link targets the line hides"
+    (with-temp-buffer
+      (insert "a b dog\nsee [[https://dog.example][the site]] about Dog\n")
+      (goto-char (point-min))
+      (expect (note-embeddings--find-line
+               (concat (propertize "a" 'face 'consult-highlight-match) " b "
+                       (propertize "dog" 'face 'consult-highlight-match)))
+              :to-equal 1)
+      (expect (note-embeddings--find-line
+               (concat "see the site about " (propertize "Dog" 'face 'consult-highlight-match)))
+              :to-equal (save-excursion (search-forward "about ") (point)))))
+
+  (it "stays at the line's start for a match it cannot find as a word"
+    (with-temp-buffer
+      (insert "xyz\n")
+      (goto-char (point-min))
+      (expect (note-embeddings--find-line (concat "x" (propertize "y" 'face 'consult-highlight-match) "z"))
+              :to-equal 1)))
+
+  (it "starts at the start of the line point is on"
+    (with-temp-buffer
+      (insert "the dog\n")
+      (goto-char 5)
+      (expect (note-embeddings--find-line "the dog") :to-equal 1)))
+
+  (it "starts at point"
+    (with-temp-buffer
+      (insert "the dog\n* Two\nthe dog\n")
+      (goto-char (point-min))
+      (search-forward "* Two")
+      (expect (note-embeddings--find-line "the dog")
+              :to-equal (save-excursion (search-forward "the dog") (match-beginning 0)))))
+
+  (it "finds each line of a section past its start, on a line that reads as it"
+    (tc/checking "find line" 100
+        [lines (gen/list note-embeddings-tests--org-line-gen)]
+      (with-temp-buffer
+        (insert (string-join lines "\n") "\n")
+        (pcase-dolist (`(,_ ,pos ,_ ,text)
+                       (note-embeddings--sections (list (list "f" "/n/f.org" 0 1 "File" "File" nil nil nil))))
+          ;; the top of a file note starts with its title, which no line of the file reads as
+          (dolist (line (if (= pos (point-min)) (cdr (split-string text "\n")) (split-string text "\n")))
+            (when (string-match-p "[[:alnum:]]" line)
+              (goto-char pos)
+              (let ((found (note-embeddings--find-line line)))
+                (expect found :to-be-truthy)
+                (goto-char found)
+                (expect (note-embeddings--clean (buffer-substring-no-properties (pos-bol) (pos-eol)))
+                        :to-equal line)))))))))
 
 (describe "note-embeddings--note-id-at-point"
   (it "takes the id of the nearest note above point in Org"
@@ -1887,10 +2454,11 @@ as a list of its name and arguments."
           (expect (list (plist-get options :prompt) (plist-get options :initial)
                         (plist-get options :history) (plist-get options :sort)
                         (plist-get options :require-match) (plist-get options :lookup)
-                        (plist-get options :annotate) (plist-get options :state))
+                        (plist-get options :group) (plist-get options :state)
+                        (plist-member options :annotate))
                   :to-equal (list "Notes by meaning: " nil 'note-embeddings--history nil
-                                  t #'consult--lookup-candidate #'note-embeddings--annotate
-                                  'state))))))
+                                  t #'consult--lookup-candidate #'consult--group-prop
+                                  'state nil))))))
 
   (it "brings the whole index up to date on the first search of a session"
     (note-embeddings-tests--with-consult

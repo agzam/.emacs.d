@@ -32,6 +32,9 @@
 (defvar note-embeddings-num-ctx 8192
   "Tokens of context Ollama loads the model with; the longest document must fit.")
 
+(defvar note-embeddings-lines 3
+  "Lines of its text a note shows in the search results.")
+
 (defvar note-embeddings-models
   '(("embeddinggemma"
      :query "task: search result | query: %s"
@@ -202,6 +205,10 @@ holds.  The text of a note is its subtree without the notes inside it."
   (with-temp-buffer
     (insert-file-contents file)
     (note-embeddings--texts notes)))
+
+(defun note-embeddings--lead (body)
+  "Return the first `note-embeddings-lines' lines of BODY that hold any text."
+  (string-join (take note-embeddings-lines (split-string body "\n" t "[ \t]+")) "\n"))
 
 (defun note-embeddings--section-starts ()
   "Return where each section of the current buffer starts: its top, then each heading."
@@ -401,9 +408,11 @@ length, from another model, is left out."
                                " pos INTEGER NOT NULL, title TEXT NOT NULL,"
                                " context TEXT NOT NULL, hash TEXT NOT NULL,"
                                " scale REAL NOT NULL, vec BLOB NOT NULL,"
-                               " tags TEXT NOT NULL DEFAULT '[]')"))
-    (unless (sqlite-select db "SELECT 1 FROM pragma_table_info('notes') WHERE name = 'tags'")
-      (sqlite-execute db "ALTER TABLE notes ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'"))
+                               " tags TEXT NOT NULL DEFAULT '[]', lead TEXT NOT NULL DEFAULT '')"))
+    (dolist (column '("tags TEXT NOT NULL DEFAULT '[]'" "lead TEXT NOT NULL DEFAULT ''"))
+      (unless (sqlite-select db "SELECT 1 FROM pragma_table_info('notes') WHERE name = ?"
+                             (list (car (split-string column))))
+        (sqlite-execute db (concat "ALTER TABLE notes ADD COLUMN " column))))
     (sqlite-execute db "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value NOT NULL)")
     (sqlite-execute db (concat "CREATE VIRTUAL TABLE IF NOT EXISTS sections USING fts5("
                                "text, id UNINDEXED, path UNINDEXED, pos UNINDEXED, heading UNINDEXED,"
@@ -434,14 +443,16 @@ with the same num_ctx, so Ollama keeps it loaded between their calls."
                              note-embeddings-dimensions document)))
 
 (defun note-embeddings--documents (notes)
-  "Return (NOTE DOCUMENT HASH) for NOTES, rows of Vulpea's database.
-Notes in a file that cannot be read are left out."
+  "Return (NOTE DOCUMENT HASH LEAD) for NOTES, rows of Vulpea's database.
+LEAD is the first lines of the note's text.  Notes in a file that cannot
+be read are left out."
   (mapcan (pcase-lambda (`(,file . ,group))
             (when (file-readable-p file)
               (mapcar (pcase-lambda (`(,id . ,text))
                         (let ((document (note-embeddings--document
                                          note-embeddings-model (assoc id group) text)))
-                          (list (assoc id group) document (note-embeddings--hash document))))
+                          (list (assoc id group) document (note-embeddings--hash document)
+                                (note-embeddings--lead (cdr text)))))
                       (note-embeddings--file-texts file group))))
           (seq-group-by #'cadr notes)))
 
@@ -452,17 +463,17 @@ Notes in a file that cannot be read are left out."
       (puthash (car row) (cadr row) table))))
 
 (defun note-embeddings--store (db document vector)
-  "Write DOCUMENT, a (NOTE DOCUMENT HASH) list, and its VECTOR into DB."
-  (pcase-let ((`((,id ,path ,_level ,pos ,title . ,_) ,_ ,hash) document)
+  "Write DOCUMENT, a (NOTE DOCUMENT HASH LEAD) list, and its VECTOR into DB."
+  (pcase-let ((`((,id ,path ,_level ,pos ,title . ,_) ,_ ,hash ,lead) document)
               (`(,bytes . ,scale) (note-embeddings--quantize vector)))
     (sqlite-execute
-     db (concat "INSERT INTO notes (id, path, pos, title, context, tags, hash, scale, vec)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET"
+     db (concat "INSERT INTO notes (id, path, pos, title, context, tags, lead, hash, scale, vec)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET"
                 " path = excluded.path, pos = excluded.pos, title = excluded.title,"
-                " context = excluded.context, tags = excluded.tags, hash = excluded.hash,"
-                " scale = excluded.scale, vec = excluded.vec")
+                " context = excluded.context, tags = excluded.tags, lead = excluded.lead,"
+                " hash = excluded.hash, scale = excluded.scale, vec = excluded.vec")
      (list id path pos title (note-embeddings--context (car document))
-           (note-embeddings--tags (car document)) hash scale bytes))))
+           (note-embeddings--tags (car document)) lead hash scale bytes))))
 
 (defun note-embeddings--all-sections (notes)
   "Return (PATH . SECTIONS) for each readable file that NOTES name."
@@ -511,11 +522,11 @@ of notes embedded."
     (dolist (id gone)
       (sqlite-execute db "DELETE FROM notes WHERE id = ?" (list id)))
     (dolist (document documents)
-      (pcase-let ((`((,id ,path ,_level ,pos ,title . ,_) ,_ ,_) document))
+      (pcase-let ((`((,id ,path ,_level ,pos ,title . ,_) ,_ ,_ ,lead) document))
         (sqlite-execute db (concat "UPDATE notes SET path = ?, pos = ?, title = ?,"
-                                   " context = ?, tags = ? WHERE id = ?")
+                                   " context = ?, tags = ?, lead = ? WHERE id = ?")
                         (list path pos title (note-embeddings--context (car document))
-                              (note-embeddings--tags (car document)) id))))
+                              (note-embeddings--tags (car document)) lead id))))
     (note-embeddings--write-sections db files sections)
     (sqlite-commit db)
     (seq-do-indexed
@@ -632,6 +643,9 @@ Until the first search builds the index, nothing is queued."
 
 (defvar note-embeddings-results 50
   "Notes a search shows.")
+
+(defvar note-embeddings-mark-slice 25
+  "Sections a search step marks the words of before Emacs handles input again.")
 
 (defvar note-embeddings--db nil
   "The index database this session reads.")
@@ -798,26 +812,131 @@ its section."
                       title context (nth 2 hit))))
             (take note-embeddings-results best-first))))
 
+(defun note-embeddings--line-sections (ids)
+  "Return (SID ID POS) of the best sections of the notes with IDS, best first.
+Of the 200 sections the word steps rank best, a note keeps at most
+`note-embeddings-lines': each of them holds a line with a word."
+  (when ids
+    (condition-case nil
+        (sqlite-select (note-embeddings--db)
+                       (format (concat "SELECT sid, id, pos FROM (SELECT t.sid, s.id, s.pos, t.score,"
+                                       " row_number() OVER (PARTITION BY s.id ORDER BY t.score, t.sid) AS n"
+                                       " FROM (SELECT sid, sum(score) AS score FROM temp.word_scores"
+                                       " GROUP BY sid ORDER BY score LIMIT 200) AS t"
+                                       " JOIN sections AS s ON s.rowid = t.sid WHERE s.id IN (%s))"
+                                       " WHERE n <= ? ORDER BY score, sid")
+                               (mapconcat (lambda (_) "?") ids ","))
+                       (append ids (list note-embeddings-lines)))
+      (sqlite-error nil))))
+
+(defun note-embeddings--unmark (line)
+  "Return LINE with each span FTS5 wrapped in \\1 and \\2 shown as a match."
+  (apply #'concat (seq-map-indexed (lambda (part i)
+                                     (if (cl-oddp i)
+                                         (propertize part 'face 'consult-highlight-match)
+                                       part))
+                                   (split-string line "[\x01\x02]"))))
+
+(defun note-embeddings--marked-lines (text)
+  "Return the lines of TEXT that hold a span FTS5 marked, the marks shown."
+  (mapcar #'note-embeddings--unmark
+          (seq-filter (lambda (line) (string-search "\x01" line)) (split-string text "\n"))))
+
+(defun note-embeddings--marked (match sids)
+  "Return (SID . LINES) for the sections SIDS, LINES those that hold MATCH.
+An index without sections gives none."
+  (when sids
+    (condition-case nil
+        (mapcar (pcase-lambda (`(,sid ,text)) (cons sid (note-embeddings--marked-lines text)))
+                (sqlite-select (note-embeddings--db)
+                               ;; the + keeps the rowids from FTS5, which would open
+                               ;; every term again for each of them
+                               (format (concat "SELECT rowid, highlight(sections, 0, char(1), char(2))"
+                                               " FROM sections WHERE sections MATCH ? AND +rowid IN (%s)")
+                                       (mapconcat #'number-to-string sids ","))
+                               (list match)))
+      (sqlite-error nil))))
+
+(defun note-embeddings--mark (match sids marked done)
+  "Mark MATCH in the sections SIDS, a slice per timer step.
+MARKED holds the (SID . LINES) of the sections marked before; DONE gets
+them all in a step of its own."
+  (let ((all (append (note-embeddings--marked match (take note-embeddings-mark-slice sids)) marked)))
+    (setq note-embeddings--search
+          (if-let* ((rest (nthcdr note-embeddings-mark-slice sids)))
+              (run-at-time 0 nil #'note-embeddings--mark match rest all done)
+            (run-at-time 0 nil (lambda ()
+                                 (setq note-embeddings--search nil)
+                                 (funcall done all)))))))
+
+(defun note-embeddings--leads (ids)
+  "Return (ID LEAD) of the notes with IDS; none from an index without leads."
+  (when ids
+    (condition-case nil
+        (sqlite-select (note-embeddings--db)
+                       (format "SELECT id, lead FROM notes WHERE id IN (%s)"
+                               (mapconcat (lambda (_) "?") ids ","))
+                       ids)
+      (sqlite-error nil))))
+
+(defun note-embeddings--with-lines (results sections marked leads)
+  "Return RESULTS, each with the (POS . LINE) list of the lines it shows last.
+SECTIONS holds the (SID ID POS) whose lines MARKED gives as (SID . LINES).
+A note with none of them shows its lead from LEADS, or else its title;
+POS is where the search for the line in the file starts."
+  (let ((by-note (seq-group-by #'cadr sections)))
+    (mapcar (pcase-lambda ((and result `(,_ ,id ,_ ,pos ,title . ,_)))
+              (append result
+                      (list (or (take note-embeddings-lines
+                                      (mapcan (pcase-lambda (`(,sid ,_ ,start))
+                                                (mapcar (lambda (line) (cons start line))
+                                                        (cdr (assq sid marked))))
+                                              (cdr (assoc id by-note))))
+                                (mapcar (lambda (line) (cons pos line))
+                                        (take note-embeddings-lines
+                                              (split-string (or (cadr (assoc id leads)) "") "\n" t)))
+                                (list (cons pos title))))))
+            results)))
+
+(defun note-embeddings--lines (results terms done)
+  "Find the sections whose lines RESULTS show, then mark TERMS in them in steps.
+DONE gets RESULTS with their lines, as `note-embeddings--with-lines' gives them."
+  (let ((sections (note-embeddings--line-sections
+                   (seq-keep (lambda (result) (and (nth 6 result) (nth 1 result))) results))))
+    (setq note-embeddings--search
+          (run-at-time 0 nil #'note-embeddings--mark (string-join terms " OR ")
+                       (mapcar #'car sections) nil
+                       (lambda (marked)
+                         (funcall done (note-embeddings--with-lines
+                                        results sections marked
+                                        (note-embeddings--leads (mapcar #'cadr results)))))))))
+
 (defun note-embeddings--search (query excluded callback)
   "Rank the notes against QUERY in the background, by words and by meaning.
-CALLBACK gets the best as `note-embeddings--top' returns them, leaving out
-the note with the id EXCLUDED; when the meaning fails, the words alone
-rank and the error comes second.  A newer search drops this one."
+CALLBACK gets the best as `note-embeddings--top' returns them, each with
+its lines last, leaving out the note with the id EXCLUDED; when the
+meaning fails, the words alone rank and the error comes second.  A newer
+search drops this one."
   (let* ((generation (cl-incf note-embeddings--generation))
+         (terms (note-embeddings--terms query))
          ;; the url callback and the last word step set these, in either order
          (vector nil)
          (failure nil)
          (words 'pending)
+         (show (lambda (results &optional err)
+                 (setq note-embeddings--search
+                       (run-at-time 0 nil #'note-embeddings--lines results terms
+                                    (lambda (shown)
+                                      (apply callback shown (and err (list err))))))))
          (finish
           (lambda ()
             (unless (eq words 'pending)
-              (cond (failure (funcall callback (note-embeddings--top nil excluded words) failure))
+              (cond (failure (funcall show (note-embeddings--top nil excluded words) failure))
                     (vector
                      (setq note-embeddings--search
                            (run-at-time 0 nil #'note-embeddings--scan vector 0 nil
                                         (lambda (scored)
-                                          (funcall callback
-                                                   (note-embeddings--top scored excluded words)))))))))))
+                                          (funcall show (note-embeddings--top scored excluded words)))))))))))
     (note-embeddings--cancel)
     (note-embeddings--clear-words)
     (note-embeddings--embed
@@ -828,26 +947,49 @@ rank and the error comes second.  A newer search drops this one."
              (setq failure err)
            (setq vector (note-embeddings--query-vector (aref vectors 0))))
          (funcall finish))))
-    (run-at-time 0 nil #'note-embeddings--words-in (note-embeddings--terms query) generation
+    (run-at-time 0 nil #'note-embeddings--words-in terms generation
                  (lambda ()
                    (setq words (note-embeddings--word-hits excluded))
                    (funcall finish)))))
 
-(defun note-embeddings--candidate (result)
-  "Return the completion candidate for RESULT, a `note-embeddings--top' entry."
-  (pcase-let ((`(,score ,_id ,path ,pos ,title ,context ,heading) result))
-    (propertize (concat title
-                        (unless (member heading (list nil "" title)) (concat " > " heading))
-                        (unless (string-empty-p context)
-                          (propertize (concat "  " context) 'face 'shadow)))
-                'consult--candidate (cons path pos)
-                'note-embeddings-score score)))
+(defun note-embeddings--note-line (result)
+  "Return the line that names the note of RESULT: its title, context and score.
+A note found by words alone has no score."
+  (pcase-let ((`(,score ,_id ,_path ,_pos ,title ,context . ,_) result))
+    (concat title
+            (unless (string-empty-p context)
+              (propertize (concat "  " context) 'face 'shadow))
+            (and score (propertize (format "  %.2f" score) 'face 'shadow)))))
 
-(defun note-embeddings--annotate (candidate)
-  "Return the score of CANDIDATE for display, nothing for a note found by words alone."
-  (if-let* ((score (get-text-property 0 'note-embeddings-score candidate)))
-      (format "  %.2f" score)
-    ""))
+(defun note-embeddings--excerpt (line)
+  "Return LINE cut to at most 300 characters, its first match near the start.
+An ellipsis stands for each cut end."
+  (let* ((start (if-let* ((mark (text-property-any 0 (length line) 'face 'consult-highlight-match line))
+                          ((<= 60 mark)))
+                    (min mark (or (string-match-p "\\<" line (- mark 30)) mark))
+                  0))
+         (end (min (length line) (+ start 300))))
+    (concat (and (< 0 start) (propertize "…" 'face 'shadow))
+            (substring line start end)
+            (and (< end (length line)) (propertize "…" 'face 'shadow)))))
+
+(defun note-embeddings--candidates (results)
+  "Return a candidate for each line of RESULTS, the line of its note its group.
+Each ends in an invisible character of its own: vertico drops a candidate
+that repeats the one before it, and consult finds them by their text."
+  (seq-map-indexed
+   (pcase-lambda (`(,group ,location ,line) i)
+     (propertize (concat (note-embeddings--excerpt line)
+                         (propertize (char-to-string (+ #x100000 i)) 'invisible t))
+                 'consult--candidate location
+                 'consult--group group))
+   (mapcan (pcase-lambda ((and result `(,_ ,_ ,path ,_ ,title . ,_)))
+             (let ((group (note-embeddings--note-line result)))
+               (mapcar (pcase-lambda (`(,start . ,line))
+                         ;; the title opens at the note's start: a file note's is no line of its file
+                         (list group (cons path (cons start (unless (equal line title) line))) line))
+                       (nth 7 result))))
+           results)))
 
 (defun note-embeddings--async (excluded)
   "Return a consult async step that searches the notes for the input.
@@ -868,7 +1010,7 @@ It leaves out the note with the id EXCLUDED."
                   (when err
                     (message "Note search failed: %s" (error-message-string err)))
                   (when results
-                    (funcall sink (mapcar #'note-embeddings--candidate results)))
+                    (funcall sink (note-embeddings--candidates results)))
                   (funcall sink (if err [indicator failed] [indicator finished]))
                   (funcall sink 'refresh)))))
            nil)
@@ -879,13 +1021,38 @@ It leaves out the note with the id EXCLUDED."
            (funcall sink action))
           (_ (funcall sink action)))))))
 
+(defun note-embeddings--find-line (line)
+  "Return LINE's first match on the first line from point that reads as LINE.
+A line reads as LINE once `note-embeddings--clean' cleans it; for a LINE
+without a match, the start of that line counts."
+  (let ((text (substring-no-properties line)))
+    (save-excursion
+      (forward-line 0)
+      (catch 'found
+        ;; walks buffer lines: there is no sequence to map over
+        (while (not (eobp))
+          (when (equal (note-embeddings--clean (buffer-substring-no-properties (point) (pos-eol))) text)
+            (throw 'found
+                   (if-let* ((mark (text-property-any 0 (length line) 'face 'consult-highlight-match line))
+                             (word (substring text mark (next-single-property-change
+                                                         mark 'face line (length line))))
+                             ((let ((case-fold-search nil))
+                                (re-search-forward (concat "\\<" (regexp-quote word) "\\>") (pos-eol) t))))
+                       (match-beginning 0)
+                     (point))))
+          (forward-line 1))))))
+
 (defun note-embeddings--location-marker (location find-file)
-  "Return a marker at LOCATION, a (FILE . POS) pair.
-FIND-FILE opens FILE; nil means `consult--file-action'."
-  (pcase-let ((`(,file . ,pos) location))
+  "Return a marker at LOCATION, a (FILE POS . LINE) list.
+The marker goes to LINE's first match on the first line past POS that
+reads as LINE, else to POS.  FIND-FILE opens FILE; nil means
+`consult--file-action'."
+  (pcase-let ((`(,file ,pos . ,line) location))
     (when-let* ((buffer (funcall (or find-file #'consult--file-action) file)))
       (with-current-buffer buffer
-        (copy-marker (max (point-min) (min pos (point-max))))))))
+        (save-excursion
+          (goto-char (max (point-min) (min pos (point-max))))
+          (copy-marker (or (and line (note-embeddings--find-line line)) (point))))))))
 
 (defun note-embeddings--state ()
   "Return a consult state function that previews and visits notes.
@@ -943,7 +1110,7 @@ query, and then the note that holds the region is left out."
        :sort nil
        :require-match t
        :lookup #'consult--lookup-candidate
-       :annotate #'note-embeddings--annotate
+       :group #'consult--group-prop
        :state (note-embeddings--state)))))
 
 ;; Autoload files load as source.  These run for every note and byte of a
@@ -957,4 +1124,6 @@ query, and then the note that holds the region is left out."
           note-embeddings--outside note-embeddings--texts note-embeddings--spans
           note-embeddings--subtree-end note-embeddings--plain-links
           note-embeddings--link-text note-embeddings--sections
-          note-embeddings--section-starts note-embeddings--top note-embeddings--fused)))
+          note-embeddings--section-starts note-embeddings--top note-embeddings--fused
+          note-embeddings--unmark note-embeddings--marked-lines note-embeddings--marked
+          note-embeddings--with-lines note-embeddings--excerpt note-embeddings--candidates)))
