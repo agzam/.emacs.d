@@ -961,7 +961,7 @@ committed."
       (expect note-embeddings--search :to-be nil))))
 
 (describe "note-embeddings--scan"
-  (it "hands the next slice to a timer that fires at once, and clears it at the end"
+  (it "hands each next slice, then the scored notes, to a timer that fires at once"
     (note-embeddings-tests--with-index note-embeddings-tests--notes
       (let ((note-embeddings-slice 2)
             (pending nil)
@@ -977,12 +977,27 @@ committed."
           ;; fires the timers one at a time: no sequence to map over
           (while pending
             (expect note-embeddings--search :to-equal (list 'timer (length timers)))
+            (expect got :to-be nil)
             (let ((next pending))
               (setq pending nil)
               (apply next))))
-        (expect timers :to-equal '((0 nil) (0 nil)))
+        (expect timers :to-equal '((0 nil) (0 nil) (0 nil)))
         (expect got :to-equal 4)
-        (expect note-embeddings--search :to-be nil)))))
+        (expect note-embeddings--search :to-be nil))))
+
+  (it "hands every note to DONE once, whatever the slice and the note count"
+    (tc/checking "slices" 60
+        [count (gen/choose 0 12)
+         slice (gen/choose 1 5)]
+      (note-embeddings-tests--with-index
+          (mapcar (lambda (i) (list (format "n%d" i) (format "N%d" i) [1.0 0.0 0.0]))
+                  (number-sequence 1 count))
+        (let ((note-embeddings-slice slice)
+              (calls nil))
+          (note-embeddings--scan (note-embeddings--query-vector [1.0 0.0 0.0]) 0 nil
+                                 (lambda (scored) (push scored calls)))
+          (expect (length calls) :to-equal 1)
+          (expect (sort (mapcar #'cdr (car calls))) :to-equal (number-sequence 1 count)))))))
 
 (describe "note-embeddings--search"
   (it "ranks the notes by their score against the query, slice by slice"
@@ -995,6 +1010,23 @@ committed."
         (expect (mapcar (lambda (result) (nth 1 result)) got) :to-equal '("tire" "car" "work" "dog"))
         (expect (seq-take (cdar got) 5) :to-equal '("tire" "/n/tire.org" 1 "Discount Tire" ""))
         (expect (car (car got)) :to-be-close-to 0.9 2))))
+
+  (it "scores nothing in the url callback: the first slice gets a step of its own"
+    (note-embeddings-tests--with-index note-embeddings-tests--notes
+      (let ((pending nil)
+            (scored nil))
+        (cl-letf (((symbol-function 'run-at-time)
+                   (lambda (time repeat fn &rest args)
+                     (setq pending (cons (list time repeat) (cons fn args)))
+                     'first-slice))
+                  ((symbol-function 'note-embeddings--score)
+                   (lambda (_query rows) (push rows scored) nil))
+                  ((symbol-function 'note-embeddings--embed)
+                   (lambda (_inputs callback) (funcall callback [[1.0 0.0 0.0]]))))
+          (note-embeddings--search "tires" nil #'ignore))
+        (expect scored :to-be nil)
+        (expect note-embeddings--search :to-be 'first-slice)
+        (expect (seq-take pending 2) :to-equal '((0 nil) note-embeddings--scan)))))
 
   (it "leaves out the excluded note and keeps to the result count"
     (note-embeddings-tests--with-index note-embeddings-tests--notes

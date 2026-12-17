@@ -551,7 +551,7 @@ Until the first search builds the index, nothing is queued."
 
 ;;; Search
 
-(defvar note-embeddings-slice 250
+(defvar note-embeddings-slice 100
   "Notes a search step scores before Emacs handles input again.")
 
 (defvar note-embeddings-results 50
@@ -600,16 +600,17 @@ Without the index file, the database this session opened is let go."
 (defun note-embeddings--scan (query after scored done)
   "Score the notes past rowid AFTER against QUERY, a slice per timer.
 SCORED holds the (SCORE . ROWID) of the notes scored before; DONE gets
-them all once the last slice is in."
+them all in a step of its own once the last slice is in."
   (let* ((rows (sqlite-select (note-embeddings--db)
                               (concat "SELECT rowid, scale, vec FROM notes"
                                       " WHERE rowid > ? ORDER BY rowid LIMIT ?")
                               (list after note-embeddings-slice)))
          (all (append (note-embeddings--score query rows) scored)))
-    (if (< (length rows) note-embeddings-slice)
-        (progn (setq note-embeddings--search nil)
-               (funcall done all))
-      (setq note-embeddings--search
+    (setq note-embeddings--search
+          (if (< (length rows) note-embeddings-slice)
+              (run-at-time 0 nil (lambda ()
+                                   (setq note-embeddings--search nil)
+                                   (funcall done all)))
             (run-at-time 0 nil #'note-embeddings--scan
                          query (car (car (last rows))) all done)))))
 
@@ -645,10 +646,12 @@ drops this one."
        (when (= generation note-embeddings--generation)
          (if err
              (funcall callback nil err)
-           (note-embeddings--scan (note-embeddings--query-vector (aref vectors 0)) 0 nil
-                                  (lambda (scored)
-                                    (funcall callback
-                                             (note-embeddings--top scored excluded))))))))))
+           (setq note-embeddings--search
+                 (run-at-time 0 nil #'note-embeddings--scan
+                              (note-embeddings--query-vector (aref vectors 0)) 0 nil
+                              (lambda (scored)
+                                (funcall callback
+                                         (note-embeddings--top scored excluded)))))))))))
 
 (defun note-embeddings--candidate (result)
   "Return the completion candidate for RESULT, a `note-embeddings--top' entry."
