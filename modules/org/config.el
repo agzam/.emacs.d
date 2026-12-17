@@ -376,6 +376,8 @@
         :i "[[" #'vulpea-insert
         :i "[ SPC" #'insert-bracket-pair)
 
+  ;; before autosync, so the startup scan's updates reach the note index
+  (add-hook 'vulpea-db-updated-functions #'note-embeddings-db-updated-h)
   (vulpea-db-autosync-mode +1)
 
   (add-hook 'before-save-hook #'org-drawer-lint-before-save-h)

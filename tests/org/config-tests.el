@@ -112,6 +112,14 @@ neither `use-package' nor general (behind `map!') exists."
     (expect (memq 'vulpea-graph--mark-dirty vulpea-db-updated-functions)
             :to-be-truthy))
 
+  (it "hands every vulpea db write to the note index, autosync's first scan too"
+    (let ((forms (use-package-body-forms
+                  (cdr (org-config-tests--use-package 'vulpea)) :config)))
+      (expect (seq-position forms '(add-hook 'vulpea-db-updated-functions
+                                             #'note-embeddings-db-updated-h))
+              :to-be-less-than
+              (seq-position forms '(vulpea-db-autosync-mode +1)))))
+
   (it "opens from the roam keys org-roam-ui used"
     (expect (cdr (assoc "W" (org-config-tests--roam-keys
                              (org-config-tests--use-package 'org))))
