@@ -6,7 +6,46 @@
           (locate-dominating-file (or load-file-name buffer-file-name)
                                   "helper.el")))
 (require 'buttercup)
+(require 'test-check)
 (require 'doom-defaults)
+
+(defun doom-defaults-tests--trust-form ()
+  "Return the top-level form of lisp/doom-defaults.el that trusts the config dir."
+  (with-temp-buffer
+    (insert-file-contents (expand-file-name "lisp/doom-defaults.el" test-config-root))
+    (let ((forms nil))
+      ;; reads forms from a buffer: no sequence to map over
+      (condition-case nil
+          (while t (push (read (current-buffer)) forms))
+        (end-of-file nil))
+      (seq-find (lambda (form) (and (eq (car-safe form) 'when)
+                                    (memq 'trusted-content (flatten-tree form))))
+                forms))))
+
+(describe "trusted content"
+  (it "adds the config dir to a list, and leaves :all, which trusts everything, alone"
+    (let ((form (doom-defaults-tests--trust-form))
+          (user-emacs-directory "/tmp/cfg/"))
+      (let ((trusted-content :all))
+        (eval form t)
+        (expect trusted-content :to-be :all))
+      (let ((trusted-content nil))
+        (eval form t)
+        (expect trusted-content :to-equal (list (file-truename "/tmp/cfg/"))))))
+
+  (it "keeps :all, and keeps every entry of a list while it gains the config dir"
+    (tc/checking "trust" 100
+        [value (gen/one-of (list (gen/return :all)
+                                 (gen/list (gen/elements (list "/a/" "/b/" (file-truename "/tmp/cfg/"))))))]
+      (let ((form (doom-defaults-tests--trust-form))
+            (dir (file-truename "/tmp/cfg/"))
+            (user-emacs-directory "/tmp/cfg/")
+            (trusted-content value))
+        (eval form t)
+        (if (eq value :all)
+            (expect trusted-content :to-be :all)
+          (expect (member dir trusted-content) :to-be-truthy)
+          (expect (remove dir trusted-content) :to-equal (remove dir value)))))))
 
 (describe "backup & autosave quarantine"
   (it "keeps backups inside the cache dir"
@@ -267,3 +306,7 @@
     (expect (memq 'register-alist savehist-additional-variables) :to-be-truthy)
     (expect (memq 'doom-savehist-unpropertize-variables-h savehist-save-hook)
             :to-be-truthy)))
+
+;; Local Variables:
+;; read-symbol-shorthands: (("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))
+;; End:

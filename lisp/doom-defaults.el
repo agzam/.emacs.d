@@ -24,6 +24,7 @@
 ;; - upstream's saveplace block enables savehist-mode and configures
 ;;   `after-load 'savehist' (copy-paste bug); corrected to saveplace
 ;; - doom-visible-buffers and temp/special buffer predicates inlined
+;; - the config dir joins `trusted-content' only when that is a list, not :all
 ;;; Code:
 
 (require 'cl-lib)
@@ -102,7 +103,8 @@
 ;;; ** Trusting this config
 
 ;; Trust the contents of the config dir; we work on it from inside it.
-(when (boundp 'trusted-content)
+;; A batch Emacs 32 starts with :all, which trusts everything and is no list.
+(when (and (boundp 'trusted-content) (listp trusted-content))
   (add-to-list 'trusted-content (file-truename user-emacs-directory)))
 
 ;; Ensure .dir-locals.el in the config dir is always respected.
