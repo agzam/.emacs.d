@@ -98,7 +98,9 @@
   (map! :map magit-blame-read-only-mode-map
         :n "RET" #'magit-show-commit)
 
-  (add-hook! 'magit-status-mode-hook #'visual-line-mode)
+  (add-hook! '(magit-status-mode-hook
+               magit-revision-mode-hook)
+             #'visual-line-mode)
   (add-hook! 'magit-credential-hook #'update-ssh-auth-sock-h))
 
 (use-package evil-collection-magit
