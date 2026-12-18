@@ -306,7 +306,8 @@ file when it is a note.  Body 0 is the preamble."
 (describe "note-embeddings--document"
   (it "fills the model's format with the title, aliases, tags and body"
     (let ((note-embeddings-models '(("m" :query "q: %s" :document "t: %s | x: %s"))))
-      (expect (note-embeddings--document "m" '("i" "/n" 0 1 "T" "T" nil ("work" "car") ("Alias A" "B"))
+      (expect (note-embeddings--document "m" '("i" "/n" 0 1 "T" "T" nil ("work" "car") ("Alias A" "B")
+                                               "2021-03-06")
                                          '("T" . "body"))
               :to-equal "t: T | x: Alias A, B\nwork, car\nbody")
       (expect (note-embeddings--document "m" '("i" "/n" 0 1 "T" "T" nil nil nil) '("T" . ""))
@@ -319,6 +320,69 @@ file when it is a note.  Body 0 is the preamble."
       (expect (note-embeddings--document "m" '("i" "/n" 0 1 "T" "T" nil nil nil)
                                          '("T" . "abcdefghijklmnop"))
               :to-equal "T abcdefgh"))))
+
+(defconst note-embeddings-tests--date-gen
+  (gen/fmap (lambda (ymd) (apply #'format "%04d-%02d-%02d" (append ymd nil)))
+            (gen/tuple (gen/choose 1990 2039) (gen/choose 1 12) (gen/choose 1 31)))
+  "Generator of YYYY-MM-DD dates.")
+
+(defconst note-embeddings-tests--dated-gen
+  (gen/tuple (gen/elements '("" "Meeting " "SAC-32 " "[" "1999-13-01 "))
+             (gen/one-of (list (gen/return nil) note-embeddings-tests--date-gen))
+             (gen/elements '("" " Wednesday" " Wed]" " 12-16" " 2026-00-12")))
+  "Generator of [PREFIX DATE SUFFIX], a text with DATE in it; DATE nil for none.
+The prefixes and suffixes hold no date, some only a near miss.")
+
+(defun note-embeddings-tests--dated (dated)
+  "Return the text of DATED, a value of the dated generator."
+  (concat (aref dated 0) (or (aref dated 1) "") (aref dated 2)))
+
+(describe "note-embeddings--date"
+  (it "takes CREATED first, then the title's date, then the nearest dated heading, then a daily file's month"
+    (let ((note (lambda (path title outline &optional created)
+                  (list "i" path 2 9 title "F" outline nil nil created))))
+      (expect (note-embeddings--date (funcall note "/n/daily/2026-12-work-notes.org" "2026-12-16 Wednesday"
+                                              '("2026-12-15 Tuesday") "2021-03-06"))
+              :to-equal "2021-03-06")
+      (expect (note-embeddings--date (funcall note "/n/daily/2026-12-work-notes.org" "Meeting [2024-12-11 Wed]"
+                                              '("2024-12-10 Tuesday")))
+              :to-equal "2024-12-11")
+      (expect (note-embeddings--date (funcall note "/n/daily/2026-12-work-notes.org" "SAC-32723"
+                                              '("2026-11-30 Monday" "Tickets" "2026-12-02 follow-up" "Notes")))
+              :to-equal "2026-12-02")
+      (expect (note-embeddings--date (funcall note "/n/daily/2026-12-work-notes.org" "December 2026 work notes" nil))
+              :to-equal "2026-12-01")))
+
+  (it "dates a file by its month only under daily/, and no note without a date"
+    (let ((note (lambda (path) (list "i" path 0 1 "Notes" "Notes" nil nil nil nil))))
+      (expect (mapcar (lambda (path) (note-embeddings--date (funcall note path)))
+                      '("/n/daily/2021-03-journal.org" "/n/2021-03-journal.org" "/n/daily/sub/2021-03-journal.org"
+                        "/n/daily/journal.org" "/n/daily/2021-13-journal.org" "/n/people.org"))
+              :to-equal '("2021-03-01" nil nil nil nil nil))))
+
+  (it "takes no near miss for a date"
+    (expect (note-embeddings--date (list "i" "/n/a.org" 1 1 "Order 2026-13-01, 2026-00-12 and 12-16" "F"
+                                         '("1999-02-32") nil nil nil))
+            :to-be nil))
+
+  (it "takes the date of the first source that holds one, the nearest dated heading of the outline"
+    (tc/checking "dates" 200
+        [created (gen/one-of (list (gen/return nil) note-embeddings-tests--date-gen))
+         title note-embeddings-tests--dated-gen
+         outline (gen/list note-embeddings-tests--dated-gen)
+         month (gen/one-of (list (gen/return nil) (gen/tuple (gen/choose 1990 2039) (gen/choose 1 12))))
+         dir (gen/elements '("/n/daily/" "/n/" "/n/daily/sub/"))]
+      (let ((path (concat dir (if month
+                                  (format "%04d-%02d-work-notes.org" (aref month 0) (aref month 1))
+                                "notes.org"))))
+        (expect (note-embeddings--date
+                 (list "i" path 1 1 (note-embeddings-tests--dated title) "F"
+                       (mapcar #'note-embeddings-tests--dated outline) nil nil created))
+                :to-equal (or created
+                              (aref title 1)
+                              (seq-some (lambda (dated) (aref dated 1)) (reverse outline))
+                              (and month (equal dir "/n/daily/")
+                                   (format "%04d-%02d-01" (aref month 0) (aref month 1)))))))))
 
 (defun note-embeddings-tests--http (body)
   "Return a buffer holding an HTTP response with BODY, as url.el leaves it."
@@ -485,8 +549,8 @@ Return what its callback got."
 
 (defun note-embeddings-tests--vulpea-db (rows)
   "Return a Vulpea database file holding ROWS, as emacsql prints them.
-ROWS are (ID PATH LEVEL POS TITLE FILE-TITLE OUTLINE TAGS ALIASES) with
-TAGS and ALIASES as lists."
+ROWS are (ID PATH LEVEL POS TITLE FILE-TITLE OUTLINE TAGS ALIASES CREATED)
+with TAGS and ALIASES as lists; CREATED may be left out."
   (let* ((file (expand-file-name "vulpea.db" note-embeddings-tests--dir))
          (db (sqlite-open file)))
     (unwind-protect
@@ -494,17 +558,18 @@ TAGS and ALIASES as lists."
           (sqlite-execute db "DROP TABLE IF EXISTS notes")
           (sqlite-execute db (concat "CREATE TABLE notes (id NOT NULL PRIMARY KEY, path NOT NULL,"
                                      " level NOT NULL, pos NOT NULL, title NOT NULL,"
-                                     " file_title, outline_path, tags, aliases)"))
+                                     " file_title, outline_path, tags, aliases, created_at)"))
           (dolist (row rows file)
-            (pcase-let ((`(,id ,path ,level ,pos ,title ,file-title ,outline ,tags ,aliases) row))
+            (pcase-let ((`(,id ,path ,level ,pos ,title ,file-title ,outline ,tags ,aliases ,created) row))
               (sqlite-execute
-               db "INSERT INTO notes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+               db "INSERT INTO notes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                (list (prin1-to-string id) (prin1-to-string path) level pos
                      (prin1-to-string title)
                      (and file-title (prin1-to-string file-title))
                      (and outline (prin1-to-string outline))
                      (prin1-to-string (if tags (json-serialize (vconcat tags)) "null"))
-                     (prin1-to-string (if aliases (json-serialize (vconcat aliases)) "null")))))))
+                     (prin1-to-string (if aliases (json-serialize (vconcat aliases)) "null"))
+                     (and created (prin1-to-string created)))))))
       (sqlite-close db))))
 
 (defun note-embeddings-tests--write (name text)
@@ -573,7 +638,7 @@ committed."
                     :to-equal '((("wal")) ((10000))))
           (sqlite-close nested))))
 
-    (it "adds the meta table, the sections table, and the tags and lead columns to an index that lacks them"
+    (it "adds the meta table, the sections table, and the tags, lead and date columns to an index that lacks them"
       (let* ((file (expand-file-name "old.db" note-embeddings-tests--dir))
              (old (sqlite-open file)))
         (sqlite-execute old (concat "CREATE TABLE notes (id TEXT PRIMARY KEY, path TEXT NOT NULL,"
@@ -585,13 +650,13 @@ committed."
         (dolist (_ '(1 2))
           (let ((reopened (note-embeddings--open file)))
             (unwind-protect
-                (expect (list (sqlite-select reopened "SELECT id, tags, lead FROM notes")
+                (expect (list (sqlite-select reopened "SELECT id, tags, lead, date FROM notes")
                               (sqlite-select reopened "SELECT count(*) FROM meta")
                               (sqlite-select reopened "SELECT count(*) FROM sections"))
-                        :to-equal '((("a" "[]" "")) ((0)) ((0))))
+                        :to-equal '((("a" "[]" "" nil)) ((0)) ((0))))
               (sqlite-close reopened))))))
 
-    (it "adds the lead column to an index that has tags already"
+    (it "adds the lead and date columns to an index that has tags already, and the date to one with a lead"
       (let* ((file (expand-file-name "tagged.db" note-embeddings-tests--dir))
              (old (sqlite-open file)))
         (sqlite-execute old (concat "CREATE TABLE notes (id TEXT PRIMARY KEY, path TEXT NOT NULL,"
@@ -603,8 +668,17 @@ committed."
         (sqlite-close old)
         (let ((reopened (note-embeddings--open file)))
           (unwind-protect
-              (expect (sqlite-select reopened "SELECT id, tags, lead FROM notes")
-                      :to-equal '(("a" "[\"x\"]" "")))
+              (expect (sqlite-select reopened "SELECT id, tags, lead, date FROM notes")
+                      :to-equal '(("a" "[\"x\"]" "" nil)))
+            (sqlite-close reopened)))
+        (let ((led (sqlite-open file)))
+          (sqlite-execute led "ALTER TABLE notes DROP COLUMN date")
+          (sqlite-execute led "UPDATE notes SET lead = 'first'")
+          (sqlite-close led))
+        (let ((reopened (note-embeddings--open file)))
+          (unwind-protect
+              (expect (sqlite-select reopened "SELECT id, lead, date FROM notes")
+                      :to-equal '(("a" "first" nil)))
             (sqlite-close reopened))))))
 
   (describe "note-embeddings--tags"
@@ -638,21 +712,24 @@ committed."
                               ("query" "q:%s") ("url" ,url)))))))
 
   (describe "note-embeddings--store"
-    (it "keeps the note's tags as a JSON array, and its first lines"
+    (it "keeps the note's tags as a JSON array, its first lines and its date"
       (let ((note-embeddings-dimensions 2))
         (note-embeddings--store db (list (list "s" "/n/a.org" 1 10 "S" "A" nil '("work")) "" "h" "one\ntwo")
                                 [1.0 0.0])
-        (note-embeddings--store db (list (list "t" "/n/a.org" 1 20 "T" "A" nil nil) "" "h" "") [1.0 0.0])
-        (expect (sqlite-select db "SELECT id, tags, lead FROM notes ORDER BY id")
-                :to-equal '(("s" "[\"work\"]" "one\ntwo") ("t" "[]" "")))))
+        (note-embeddings--store db (list (list "t" "/n/a.org" 1 20 "T" "A" '("2024-05-06 Monday") nil)
+                                         "" "h" "")
+                                [1.0 0.0])
+        (expect (sqlite-select db "SELECT id, tags, lead, date FROM notes ORDER BY id")
+                :to-equal '(("s" "[\"work\"]" "one\ntwo" nil) ("t" "[]" "" "2024-05-06")))))
 
     (it "replaces what it holds for a note"
       (let ((note-embeddings-dimensions 2))
-        (note-embeddings--store db (list (list "s" "/n/a.org" 1 10 "Old" "A" nil) "" "h1" "old") [1.0 0.0])
+        (note-embeddings--store db (list (list "s" "/n/a.org" 1 10 "Old 2020-01-02" "A" nil) "" "h1" "old")
+                                [1.0 0.0])
         (note-embeddings--store db (list (list "s" "/n/b.org" 2 20 "New" "B" '("Top")) "" "h2" "new")
                                 [0.0 1.0])
-        (expect (sqlite-select db "SELECT id, path, pos, title, context, lead, hash, scale FROM notes")
-                :to-equal `(("s" "/n/b.org" 20 "New" "B > Top" "new" "h2" ,(/ 1.0 127))))
+        (expect (sqlite-select db "SELECT id, path, pos, title, context, lead, date, hash, scale FROM notes")
+                :to-equal `(("s" "/n/b.org" 20 "New" "B > Top" "new" nil "h2" ,(/ 1.0 127))))
         (expect (append (caar (sqlite-select db "SELECT vec FROM notes")) nil)
                 :to-equal '(128 255)))))
 
@@ -686,13 +763,13 @@ committed."
                 :to-throw 'error (list (concat "Cannot read the Vulpea database " missing)))
         (expect (file-exists-p missing) :to-be nil)))
 
-    (it "reads the printed values, the outline and the JSON tags and aliases"
+    (it "reads the printed values, the outline, the JSON tags and aliases, and the CREATED date"
       (expect (note-embeddings--vulpea-notes
                (note-embeddings-tests--vulpea-db
-                '(("a" "/n/x.org" 0 1 "X" "X" nil ("work") ("Ex" "Why \"so\""))
+                '(("a" "/n/x.org" 0 1 "X" "X" nil ("work") ("Ex" "Why \"so\"") "2021-02-12")
                   ("b" "/n/x.org" 2 40 "B" "X" ("Top") nil nil))))
-              :to-equal '(("a" "/n/x.org" 0 1 "X" "X" nil ("work") ("Ex" "Why \"so\""))
-                          ("b" "/n/x.org" 2 40 "B" "X" ("Top") nil nil)))))
+              :to-equal '(("a" "/n/x.org" 0 1 "X" "X" nil ("work") ("Ex" "Why \"so\"") "2021-02-12")
+                          ("b" "/n/x.org" 2 40 "B" "X" ("Top") nil nil nil)))))
 
   (describe "note-embeddings--sync"
     :var (file notes calls)
@@ -841,6 +918,35 @@ committed."
         (expect (symbol-value calls) :to-equal nil)
         (expect (note-embeddings-tests--select "SELECT id, tags, lead FROM notes ORDER BY id")
                 :to-equal '(("a" "[]" "intro") ("b" "[\"work\"]" "bee text")))))
+
+    (it "keeps each note's date, and fills missing ones without embedding"
+      (make-directory (expand-file-name "daily" note-embeddings-tests--dir))
+      (let* ((note-embeddings-model "m") (note-embeddings-dimensions 2)
+             (note-embeddings-models '(("m" :query "q:%s" :document "%s\n%s")))
+             (daily (note-embeddings-tests--write
+                     "daily/2021-03-journal.org"
+                     (concat ":PROPERTIES:\n:ID: m\n:END:\n#+title: March 2021 journal\n"
+                             "* 2021-03-04 Thursday\n:PROPERTIES:\n:ID: d\n:CREATED: [2021-03-05]\n:END:\nshop\n"
+                             "** Tire shop\n:PROPERTIES:\n:ID: t\n:END:\nquote\n")))
+             (pos (lambda (heading)
+                    (with-temp-buffer
+                      (insert-file-contents daily)
+                      (search-forward heading)
+                      (match-beginning 0))))
+             (all (append notes
+                          (list (list "m" daily 0 1 "March 2021 journal" "March 2021 journal" nil nil nil)
+                                (list "d" daily 1 (funcall pos "* 2021") "2021-03-04 Thursday"
+                                      "March 2021 journal" nil nil nil "2021-03-05")
+                                (list "t" daily 2 (funcall pos "** Tire") "Tire shop"
+                                      "March 2021 journal" '("2021-03-04 Thursday") nil nil))))
+             (dates '(("a" nil) ("b" nil) ("d" "2021-03-05") ("m" "2021-03-01") ("t" "2021-03-04"))))
+        (note-embeddings--sync db all nil (note-embeddings-tests--fake-embed calls))
+        (expect (note-embeddings-tests--select "SELECT id, date FROM notes ORDER BY id") :to-equal dates)
+        (sqlite-execute db "UPDATE notes SET date = NULL")
+        (set calls nil)
+        (expect (note-embeddings--sync db all nil (note-embeddings-tests--fake-embed calls)) :to-equal 0)
+        (expect (symbol-value calls) :to-equal nil)
+        (expect (note-embeddings-tests--select "SELECT id, date FROM notes ORDER BY id") :to-equal dates)))
 
     (it "keeps a batch whole or not at all"
       (let ((note-embeddings-model "m") (note-embeddings-dimensions 2)
@@ -1380,11 +1486,70 @@ committed."
                     (+ 2e-12 (funcall fused (cadr scores) (cadr words))))
                 :to-be t)))))
 
+(describe "note-embeddings--gain"
+  (it "gives a note of today or later the whole weight, halved every half-life, and an undated one none"
+    (let ((note-embeddings-recency-weight 0.1)
+          (note-embeddings-recency-half-life 90))
+      (expect (note-embeddings--gain 0) :to-be-close-to 0.1 9)
+      (expect (note-embeddings--gain -30.0) :to-be-close-to 0.1 9)
+      (expect (note-embeddings--gain 90.0) :to-be-close-to 0.05 9)
+      (expect (note-embeddings--gain 270) :to-be-close-to 0.0125 9)
+      (expect (note-embeddings--gain nil) :to-equal 0.0)))
+
+  (it "stays within the weight, halves every half-life, and never rises with age"
+    (tc/checking "gain" 200
+        [ages (gen/tuple (gen/choose -100 4000) (gen/choose -100 4000))
+         weight (gen/choose 1 100)
+         half-life (gen/choose 1 400)]
+      (let* ((note-embeddings-recency-weight (/ weight 100.0))
+             (note-embeddings-recency-half-life half-life)
+             (younger (min (aref ages 0) (aref ages 1)))
+             (older (max (aref ages 0) (aref ages 1))))
+        (expect (<= 0 (note-embeddings--gain older) (note-embeddings--gain younger)
+                    note-embeddings-recency-weight)
+                :to-be t)
+        (expect (* 2 (note-embeddings--gain (+ (max 0 older) half-life)))
+                :to-be-close-to (note-embeddings--gain (max 0 older)) 12)))))
+
+(defun note-embeddings-tests--days-ago (days)
+  "Return the YYYY-MM-DD date DAYS days before today."
+  (pcase-let ((`(,_ ,_ ,_ ,day ,month ,year . ,_) (decode-time)))
+    (format-time-string "%F" (encode-time (list 0 0 12 (- day days) month year)))))
+
+(defun note-embeddings-tests--set-dates (dates)
+  "Give the notes of the spec's index the DATES, (ID . DATE) pairs."
+  (let ((db (sqlite-open note-embeddings-database)))
+    (unwind-protect
+        (pcase-dolist (`(,id . ,date) dates)
+          (sqlite-execute db "UPDATE notes SET date = ? WHERE id = ?" (list date id)))
+      (sqlite-close db))))
+
+(describe "note-embeddings--ages"
+  (it "reads the age in days of each dated note asked for"
+    (note-embeddings-tests--with-index note-embeddings-tests--notes
+      (note-embeddings-tests--set-dates `(("tire" . ,(note-embeddings-tests--days-ago 0))
+                                          ("car" . ,(note-embeddings-tests--days-ago 400))
+                                          ("dog" . ,(note-embeddings-tests--days-ago -3))))
+      (expect (sort (note-embeddings--ages '(1 2 3)) :key #'car)
+              :to-equal '((1 0.0) (2 400.0)))
+      (expect (note-embeddings--ages '(4)) :to-equal '((4 -3.0)))
+      (expect (note-embeddings--ages nil) :to-be nil)))
+
+  (it "gives none from an index without dates"
+    (note-embeddings-tests--with-index note-embeddings-tests--notes
+      (let ((db (sqlite-open note-embeddings-database)))
+        (sqlite-execute db "ALTER TABLE notes DROP COLUMN date")
+        (sqlite-close db))
+      (expect (note-embeddings--ages '(1 2 3 4)) :to-be nil)
+      (expect (mapcar #'cadr (note-embeddings--top '((0.9 . 1) (0.6 . 2) (0.1 . 3) (0.0 . 4)) nil nil))
+              :to-equal '("tire" "car" "work" "dog")))))
+
 (describe "note-embeddings--top"
-  (it "puts a note that means as much and matches as well ahead of one that falls short in either"
+  (it "puts a note that means as much, matches as well and is as recent ahead of one that falls short in any"
     (tc/checking "top" 100
         [scores (gen/vector (gen/frequency [[4 (gen/choose 0 100)] [1 (gen/return nil)]]) 4 4)
          matches (gen/vector (gen/frequency [[1 (gen/choose 1 50)] [1 (gen/return nil)]]) 4 4)
+         ages (gen/vector (gen/frequency [[2 (gen/choose -5 2000)] [1 (gen/return nil)]]) 4 4)
          excluded (gen/elements '(nil "tire" "car" "work" "dog"))
          results (gen/choose 1 4)]
       (note-embeddings-tests--with-index note-embeddings-tests--notes
@@ -1403,8 +1568,16 @@ committed."
                (low (if scored (apply #'min (mapcar #'car scored)) 0))
                (meaning (lambda (i) (or (funcall score i) low)))
                (match (lambda (i) (or (funcall bm25 i) 0)))
-               (got (let ((note-embeddings-results results))
-                      (note-embeddings--top scored excluded words)))
+               ;; an undated note counts as older than any dated one; dates of tomorrow on, as today
+               (age (lambda (i) (if (aref ages i) (max 0 (aref ages i)) 1.0e9)))
+               (got (progn
+                      (note-embeddings-tests--set-dates
+                       (seq-keep (lambda (i) (and (aref ages i)
+                                                  (cons (aref ids i)
+                                                        (note-embeddings-tests--days-ago (aref ages i)))))
+                                 '(0 1 2 3)))
+                      (let ((note-embeddings-results results))
+                        (note-embeddings--top scored excluded words))))
                (place (lambda (i) (seq-position (mapcar #'cadr got) (aref ids i)))))
           (expect (length got) :to-be-less-than (1+ results))
           (expect (seq-uniq (mapcar #'cadr got)) :to-equal (mapcar #'cadr got))
@@ -1418,14 +1591,46 @@ committed."
                                     got))
           (dolist (a '(0 1 2 3))
             (dolist (b '(0 1 2 3))
+              ;; a note neither among the best by meaning nor found by words is no candidate
               (when (and (not (equal (aref ids a) excluded))
+                         (or (aref scores a) (aref matches a))
                          (funcall place b)
                          (<= (funcall meaning b) (funcall meaning a))
                          (<= (funcall match a) (funcall match b))
+                         (<= (funcall age a) (funcall age b))
                          (or (< (funcall meaning b) (funcall meaning a))
-                             (< (funcall match a) (funcall match b))))
+                             (< (funcall match a) (funcall match b))
+                             (< (funcall age a) (funcall age b))))
                 (expect (and (funcall place a) (< (funcall place a) (funcall place b)))
-                        :to-be t)))))))))
+                        :to-be t))))))))
+
+  (it "keeps the order of notes of one date as their meaning and words give it"
+    (tc/checking "same date" 100
+        [scores (gen/vector (gen/choose 0 100) 4 4)
+         ;; ages whose gain could reorder the notes, were it not the same for all
+         age (gen/frequency [[1 (gen/return nil)] [4 (gen/choose -5 200)]])]
+      (note-embeddings-tests--with-index note-embeddings-tests--notes
+        (let ((scored (seq-map-indexed (lambda (score i) (cons (/ score 100.0) (1+ i))) scores)))
+          (let ((undated (mapcar #'cadr (note-embeddings--top (copy-tree scored) nil nil))))
+            (when age
+              (note-embeddings-tests--set-dates
+               (mapcar (lambda (id) (cons id (note-embeddings-tests--days-ago age)))
+                       '("tire" "car" "work" "dog"))))
+            (expect (mapcar #'cadr (note-embeddings--top (copy-tree scored) nil nil))
+                    :to-equal undated))))))
+
+  (it "lifts a recent note over an older or undated one that means a little more"
+    (note-embeddings-tests--with-index note-embeddings-tests--notes
+      (note-embeddings-tests--set-dates `(("car" . ,(note-embeddings-tests--days-ago 3))
+                                          ("work" . ,(note-embeddings-tests--days-ago 2000))))
+      (expect (mapcar #'cadr (note-embeddings--top '((0.9 . 1) (0.85 . 2) (0.88 . 3) (0.0 . 4)) nil nil))
+              :to-equal '("car" "tire" "work" "dog"))))
+
+  (it "keeps a note that means far more ahead of a recent one"
+    (note-embeddings-tests--with-index note-embeddings-tests--notes
+      (note-embeddings-tests--set-dates `(("car" . ,(note-embeddings-tests--days-ago 0))))
+      (expect (mapcar #'cadr (note-embeddings--top '((0.9 . 1) (0.5 . 2) (0.1 . 3) (0.0 . 4)) nil nil))
+              :to-equal '("tire" "car" "work" "dog")))))
 
 (defconst note-embeddings-tests--prose-gen
   (gen/fmap (lambda (pairs) (mapconcat (lambda (pair) (concat (aref pair 0) (aref pair 1))) pairs ""))
@@ -1874,6 +2079,18 @@ LINE holds no brackets of its own."
                    (lambda (_inputs callback) (funcall callback [[0.0 1.0 0.0]]))))
           (note-embeddings--search "dogs" nil (lambda (results &rest _) (setq got results))))
         (expect (mapcar #'cadr got) :to-equal '("dog" "car" "work" "tire")))))
+
+  (it "lifts a recent note over an undated one that means a little more"
+    (note-embeddings-tests--with-index note-embeddings-tests--notes
+      (let ((ranks (lambda ()
+                     (let ((got nil))
+                       (cl-letf (((symbol-function 'note-embeddings--embed)
+                                  (lambda (_inputs callback) (funcall callback [[1.0 0.5 0.0]]))))
+                         (note-embeddings--search "wheels" nil (lambda (results &rest _) (setq got results))))
+                       (mapcar #'cadr got)))))
+        (expect (funcall ranks) :to-equal '("tire" "car" "dog" "work"))
+        (note-embeddings-tests--set-dates `(("car" . ,(note-embeddings-tests--days-ago 1))))
+        (expect (funcall ranks) :to-equal '("car" "tire" "dog" "work")))))
 
   (it "opens each note that words find at its own section"
     (note-embeddings-tests--with-index note-embeddings-tests--notes

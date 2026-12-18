@@ -262,28 +262,46 @@ no note holds is left out, and a file note's top starts with its title."
   (if (stringp value) (car (read-from-string value)) value))
 
 (defun note-embeddings--vulpea-notes (file)
-  "Return (ID PATH LEVEL POS TITLE FILE-TITLE OUTLINE TAGS ALIASES) per note.
-FILE is Vulpea's database, read without Vulpea: emacsql prints each value
-into its cell, and tags and aliases are JSON."
+  "Return the notes in FILE, Vulpea's database, read without Vulpea.
+Each is (ID PATH LEVEL POS TITLE FILE-TITLE OUTLINE TAGS ALIASES CREATED):
+emacsql prints each value into its cell, tags and aliases are JSON, and
+CREATED is the date of the CREATED property."
   (let ((db (or (sqlite-open file t)
                 (error "Cannot read the Vulpea database %s" file))))
     (unwind-protect
         (progn
           (sqlite-pragma db "busy_timeout = 10000")
           (mapcar (lambda (row)
-                    (pcase-let ((`(,id ,path ,level ,pos ,title ,file-title ,outline ,tags ,aliases)
+                    (pcase-let ((`(,id ,path ,level ,pos ,title ,file-title ,outline ,tags ,aliases ,created)
                                  (mapcar #'note-embeddings--value row)))
                       (list id path level pos title file-title outline
                             (note-embeddings--json-list tags)
-                            (note-embeddings--json-list aliases))))
+                            (note-embeddings--json-list aliases)
+                            created)))
                   (sqlite-select db (concat "SELECT id, path, level, pos, title, file_title,"
-                                            " outline_path, tags, aliases FROM notes"))))
+                                            " outline_path, tags, aliases, created_at FROM notes"))))
       (sqlite-close db))))
+
+(defconst note-embeddings--date-re
+  (rx (= 4 digit) "-" (or (seq "0" (any "1-9")) (seq "1" (any "0-2")))
+      "-" (or (seq "0" (any "1-9")) (seq (any "12") digit) (seq "3" (any "01"))))
+  "A YYYY-MM-DD date.")
+
+(defun note-embeddings--date (note)
+  "Return the YYYY-MM-DD date of NOTE, a row of Vulpea's database, or nil.
+Its CREATED date comes first, then the first date in its title, then the
+nearest heading above it with a date, then the month of a daily/ file."
+  (pcase-let ((`(,_id ,path ,_level ,_pos ,title ,_file-title ,outline ,_tags ,_aliases ,created) note))
+    (or (seq-some (lambda (text)
+                    (and text (string-match note-embeddings--date-re text) (match-string 0 text)))
+                  (cons created (cons title (reverse outline))))
+        (and (string-match "/daily/\\([0-9]\\{4\\}-\\(?:0[1-9]\\|1[0-2]\\)\\)-[^/]*\\'" path)
+             (concat (match-string 1 path) "-01")))))
 
 (defun note-embeddings--document (model note text)
   "Return what MODEL embeds for NOTE, whose (TITLE . BODY) is TEXT.
 The aliases and tags of NOTE go before BODY."
-  (pcase-let* ((`(,_id ,_path ,_level ,_pos ,_title ,_file-title ,_outline ,tags ,aliases)
+  (pcase-let* ((`(,_id ,_path ,_level ,_pos ,_title ,_file-title ,_outline ,tags ,aliases . ,_)
                 note)
                (`(,title . ,body) text)
                (document (format (plist-get (cdr (assoc model note-embeddings-models))
@@ -408,8 +426,9 @@ length, from another model, is left out."
                                " pos INTEGER NOT NULL, title TEXT NOT NULL,"
                                " context TEXT NOT NULL, hash TEXT NOT NULL,"
                                " scale REAL NOT NULL, vec BLOB NOT NULL,"
-                               " tags TEXT NOT NULL DEFAULT '[]', lead TEXT NOT NULL DEFAULT '')"))
-    (dolist (column '("tags TEXT NOT NULL DEFAULT '[]'" "lead TEXT NOT NULL DEFAULT ''"))
+                               " tags TEXT NOT NULL DEFAULT '[]', lead TEXT NOT NULL DEFAULT '',"
+                               " date TEXT)"))
+    (dolist (column '("tags TEXT NOT NULL DEFAULT '[]'" "lead TEXT NOT NULL DEFAULT ''" "date TEXT"))
       (unless (sqlite-select db "SELECT 1 FROM pragma_table_info('notes') WHERE name = ?"
                              (list (car (split-string column))))
         (sqlite-execute db (concat "ALTER TABLE notes ADD COLUMN " column))))
@@ -467,13 +486,15 @@ be read are left out."
   (pcase-let ((`((,id ,path ,_level ,pos ,title . ,_) ,_ ,hash ,lead) document)
               (`(,bytes . ,scale) (note-embeddings--quantize vector)))
     (sqlite-execute
-     db (concat "INSERT INTO notes (id, path, pos, title, context, tags, lead, hash, scale, vec)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET"
+     db (concat "INSERT INTO notes (id, path, pos, title, context, tags, lead, date, hash, scale, vec)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET"
                 " path = excluded.path, pos = excluded.pos, title = excluded.title,"
                 " context = excluded.context, tags = excluded.tags, lead = excluded.lead,"
-                " hash = excluded.hash, scale = excluded.scale, vec = excluded.vec")
+                " date = excluded.date, hash = excluded.hash, scale = excluded.scale,"
+                " vec = excluded.vec")
      (list id path pos title (note-embeddings--context (car document))
-           (note-embeddings--tags (car document)) lead hash scale bytes))))
+           (note-embeddings--tags (car document)) lead (note-embeddings--date (car document))
+           hash scale bytes))))
 
 (defun note-embeddings--all-sections (notes)
   "Return (PATH . SECTIONS) for each readable file that NOTES name."
@@ -524,9 +545,10 @@ of notes embedded."
     (dolist (document documents)
       (pcase-let ((`((,id ,path ,_level ,pos ,title . ,_) ,_ ,_ ,lead) document))
         (sqlite-execute db (concat "UPDATE notes SET path = ?, pos = ?, title = ?,"
-                                   " context = ?, tags = ?, lead = ? WHERE id = ?")
+                                   " context = ?, tags = ?, lead = ?, date = ? WHERE id = ?")
                         (list path pos title (note-embeddings--context (car document))
-                              (note-embeddings--tags (car document)) lead id))))
+                              (note-embeddings--tags (car document)) lead
+                              (note-embeddings--date (car document)) id))))
     (note-embeddings--write-sections db files sections)
     (sqlite-commit db)
     (seq-do-indexed
@@ -718,6 +740,12 @@ them all in a step of its own once the last slice is in."
 (defvar note-embeddings-word-weight 0.3
   "Share of the word match in a note's rank; its meaning has the rest.")
 
+(defvar note-embeddings-recency-weight 0.1
+  "Rank a note dated today gains over an undated one.")
+
+(defvar note-embeddings-recency-half-life 90
+  "Days in which the rank a dated note gains halves.")
+
 (defun note-embeddings--terms (text)
   "Return an FTS5 query for each word of TEXT worth ranking by, the longest first.
 Common words go and only the longest few stay, which keeps a search fast."
@@ -779,12 +807,33 @@ be nil for none."
         (if (and score (< low high)) (/ (- score low) (- high low)) 0.0))
      (* note-embeddings-word-weight (or strength 0.0))))
 
+(defun note-embeddings--gain (age)
+  "Return the rank a note AGE days old gains, none for an undated one (AGE nil).
+A note of today or later gains `note-embeddings-recency-weight', and the
+gain halves every `note-embeddings-recency-half-life' days."
+  (if age
+      (* note-embeddings-recency-weight
+         (expt 2.0 (/ (- (max 0 age)) (float note-embeddings-recency-half-life))))
+    0.0))
+
+(defun note-embeddings--ages (rowids)
+  "Return (ROWID AGE) of the notes with ROWIDS that have a date, AGE in days.
+None from an index without dates."
+  (when rowids
+    (condition-case nil
+        (sqlite-select (note-embeddings--db)
+                       (format (concat "SELECT rowid, julianday(?) - julianday(date) FROM notes"
+                                       " WHERE rowid IN (%s) AND date IS NOT NULL")
+                               (mapconcat #'number-to-string rowids ","))
+                       (list (format-time-string "%F")))
+      (sqlite-error nil))))
+
 (defun note-embeddings--top (scored excluded words)
   "Return (SCORE ID PATH POS TITLE CONTEXT HEADING) for the best notes.
 SCORED holds the (SCORE . ROWID) of the notes by meaning, WORDS the
-`note-embeddings--word-hits'; `note-embeddings--fused' weighs the two.
-The note with the id EXCLUDED is left out; one found by words opens at
-its section."
+`note-embeddings--word-hits'; `note-embeddings--fused' weighs the two, and
+recent notes gain `note-embeddings--gain'.  The note with the id EXCLUDED
+is left out; one found by words opens at its section."
   (let* ((ranked (sort scored :key #'car :reverse t))
          (high (car (car ranked)))
          (low (car (car (last ranked))))
@@ -799,12 +848,14 @@ its section."
                                                  (take (1+ note-embeddings-results) ranked) ",")
                                       (mapconcat (lambda (_) "?") words ","))
                               (mapcar #'car words)))
+         (ages (note-embeddings--table (note-embeddings--ages (mapcar #'car rows))))
          (best-first (sort (seq-remove (lambda (row) (equal (nth 1 row) excluded)) rows)
                            :key (pcase-lambda (`(,rowid ,id . ,_))
-                                  (note-embeddings--fused
-                                   (gethash rowid scores) low high
-                                   (when-let* ((hit (gethash id hits)))
-                                     (if (< best 0) (/ (nth 3 hit) best) 1.0))))
+                                  (+ (note-embeddings--fused
+                                      (gethash rowid scores) low high
+                                      (when-let* ((hit (gethash id hits)))
+                                        (if (< best 0) (/ (nth 3 hit) best) 1.0)))
+                                     (note-embeddings--gain (gethash rowid ages))))
                            :reverse t)))
     (mapcar (pcase-lambda (`(,rowid ,id ,path ,pos ,title ,context))
               (let ((hit (gethash id hits)))
@@ -1125,5 +1176,6 @@ query, and then the note that holds the region is left out."
           note-embeddings--subtree-end note-embeddings--plain-links
           note-embeddings--link-text note-embeddings--sections
           note-embeddings--section-starts note-embeddings--top note-embeddings--fused
+          note-embeddings--gain
           note-embeddings--unmark note-embeddings--marked-lines note-embeddings--marked
           note-embeddings--with-lines note-embeddings--excerpt note-embeddings--candidates)))

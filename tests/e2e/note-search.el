@@ -47,6 +47,32 @@ takes them."
       (sqlite-close db))
     file))
 
+(defun note-search-e2e--dated-index (dir)
+  "Write two day notes of a journal into DIR/daily and index them; return the index file.
+One is from 2021, the other from today; they hold the same text, mean as
+much and are stored oldest first, so only their dates can put today's first."
+  (let* ((file (expand-file-name "index.db" dir))
+         (db (note-embeddings--open file))
+         (notes (mapcar (pcase-lambda (`(,id ,name ,file-title ,title))
+                          (let ((path (expand-file-name name dir)))
+                            (make-directory (file-name-directory path) t)
+                            (with-temp-file path
+                              (insert (format "#+title: %s\n* %s\n:PROPERTIES:\n:ID: %s\n:END:\n%s\n"
+                                              file-title title id "Bought winter tires at the shop.")))
+                            (list id path 1 (1+ (length (format "#+title: %s\n" file-title)))
+                                  title file-title nil)))
+                        `(("old" "daily/2021-03-journal.org" "March 2021 journal" "2021-03-04 Thursday")
+                          ("new" ,(format-time-string "daily/%Y-%m-journal.org")
+                           ,(format-time-string "%B %Y journal") ,(format-time-string "%F %A"))))))
+    (unwind-protect
+        (progn
+          (dolist (note notes)
+            (dolist (document (note-embeddings--documents (list note)))
+              (note-embeddings--store db document [1.0 0.0 0.0])))
+          (note-embeddings--write-sections db nil (note-embeddings--all-sections notes)))
+      (sqlite-close db))
+    file))
+
 (defun note-search-e2e--brackets (string)
   "Return the text of STRING that shows, each match in brackets."
   (let ((marked-p (lambda (i) (and (< -1 i (length string))
@@ -180,6 +206,30 @@ Return what FINISH saw, or why the search did not end."
               '("work.org" "** Replied to Shai, their repro attempt missed things"
                 "repro attempt missed things"
                 ("Mutation testing  Work  0.90" "Replied to Shai, their [repro] [attempt] missed things")))
+             (note-search-e2e--case
+              "a note of today goes before an older one that means and matches as much, and RET opens it"
+              (condition-case err
+                  (let* ((dated (file-name-as-directory (expand-file-name "dated" dir)))
+                         (note-embeddings-database (note-search-e2e--dated-index dated))
+                         (note-embeddings--db nil)
+                         ;; buffers visit truenames, and the work dir sits behind a symlink on macOS
+                         (true (file-truename dated)))
+                    (unwind-protect
+                        (let ((seen (note-search-e2e--run "winter tires" (lambda (_) (kbd "RET")))))
+                          (list (seq-filter (lambda (row) (string-match-p "journal" row)) seen)
+                                (file-relative-name (file-truename (or buffer-file-name (buffer-name))) true)
+                                (buffer-substring-no-properties (pos-bol) (pos-eol))))
+                      (when note-embeddings--db (sqlite-close note-embeddings--db))
+                      (dolist (buffer (buffer-list))
+                        (when-let* ((file (buffer-file-name buffer))
+                                    ((string-prefix-p true (file-truename file))))
+                          (with-current-buffer buffer (set-buffer-modified-p nil))
+                          (kill-buffer buffer)))))
+                (error err))
+              (list (list (format-time-string "%F %A  %B %Y journal  0.90")
+                          "2021-03-04 Thursday  March 2021 journal  0.90")
+                    (format-time-string "daily/%Y-%m-journal.org")
+                    "Bought winter tires at the shop."))
              (note-search-e2e--case
               "a search from a region leaves out the note that holds it"
               (condition-case err
