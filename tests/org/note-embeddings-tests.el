@@ -1204,6 +1204,38 @@ committed."
        (when note-embeddings--db (sqlite-close note-embeddings--db))
        (delete-file note-embeddings-database))))
 
+(defvar note-embeddings-tests--steps nil
+  "Timers of the search steps queued and not run yet, the oldest first.")
+
+(defmacro note-embeddings-tests--with-steps (&rest body)
+  "Run BODY with each search step queued until `note-embeddings-tests--run-steps'.
+No step runs on its own, so no machine load can run two between checks."
+  (declare (indent 0))
+  `(let ((note-embeddings-tests--steps nil))
+     ;; the queue stands in for `timer-list', which Emacs changes in place too
+     (cl-letf (((symbol-function 'run-at-time)
+                (lambda (_time _repeat fn &rest args)
+                  (let ((timer (timer-create)))
+                    (timer-set-function timer fn args)
+                    (setq note-embeddings-tests--steps
+                          (append note-embeddings-tests--steps (list timer)))
+                    timer)))
+               ((symbol-function 'cancel-timer)
+                (lambda (timer)
+                  (setq note-embeddings-tests--steps
+                        (delq timer note-embeddings-tests--steps)))))
+       ,@body)))
+
+(defun note-embeddings-tests--run-steps (&optional predicate)
+  "Run the queued steps in order until PREDICATE holds or none is left.
+Return PREDICATE's value; without PREDICATE, run them all."
+  ;; a step can queue the next one, so there is no sequence to map over
+  (while (and (not (and predicate (funcall predicate)))
+              note-embeddings-tests--steps)
+    (let ((timer (pop note-embeddings-tests--steps)))
+      (apply (timer--function timer) (timer--args timer))))
+  (and predicate (funcall predicate)))
+
 (defun note-embeddings-tests--add-sections (sections)
   "Write SECTIONS, (ID PATH POS HEADING TEXT) lists, into the spec's index."
   (let ((db (sqlite-open note-embeddings-database)))
@@ -2203,18 +2235,23 @@ LINE holds no brackets of its own."
            (asked nil)
            (got nil))
       (unwind-protect
-          (cl-letf (((symbol-function 'note-embeddings--embed)
-                     (lambda (_inputs callback)
-                       (setq asked t)
-                       (funcall callback [[1.0 0.0 0.0]]))))
-            (note-embeddings--search "old" nil (lambda (&rest _) (push 'old got)))
-            ;; the old search's slices start once its word steps are in
-            (accept-process-output-until (lambda () (timerp note-embeddings--search)) 2)
-            (expect asked :to-be t)
-            (note-embeddings--search "new" nil (lambda (&rest _) (push 'new got)))
-            (accept-process-output-until (lambda () got) 2)
-            (accept-process-output nil 0.1)
-            (expect got :to-equal '(new)))
+          (note-embeddings-tests--with-steps
+            (cl-letf (((symbol-function 'note-embeddings--embed)
+                       (lambda (_inputs callback)
+                         (setq asked t)
+                         (funcall callback [[1.0 0.0 0.0]]))))
+              (note-embeddings--search "old" nil (lambda (&rest _) (push 'old got)))
+              ;; a slice is scored and the next one waits
+              (expect (note-embeddings-tests--run-steps
+                       (lambda () (and (timerp note-embeddings--search)
+                                       (eq (timer--function note-embeddings--search)
+                                           #'note-embeddings--scan)
+                                       (nth 2 (timer--args note-embeddings--search)))))
+                      :to-be-truthy)
+              (expect asked :to-be t)
+              (note-embeddings--search "new" nil (lambda (&rest _) (push 'new got)))
+              (note-embeddings-tests--run-steps)
+              (expect got :to-equal '(new))))
         (note-embeddings--cancel)
         (sqlite-close note-embeddings--db)
         (delete-file note-embeddings-database))))
@@ -2226,21 +2263,22 @@ LINE holds no brackets of its own."
            (note-embeddings-mark-slice 1)
            (got nil))
       (unwind-protect
-          (cl-letf (((symbol-function 'note-embeddings--embed)
-                     (lambda (_inputs callback) (funcall callback [[1.0 0.0 0.0]]))))
-            (note-embeddings-tests--add-sections
-             (mapcar (lambda (i) (list "dog" "/n/dog.org" i "" "a limping dog")) '(1 2 3)))
-            (note-embeddings--search "limping" nil (lambda (&rest _) (push 'old got)))
-            ;; a slice is marked and the next one waits
-            (accept-process-output-until
-             (lambda () (and (timerp note-embeddings--search)
-                             (eq (timer--function note-embeddings--search) #'note-embeddings--mark)
-                             (nth 2 (timer--args note-embeddings--search))))
-             2)
-            (note-embeddings--search "new" nil (lambda (&rest _) (push 'new got)))
-            (accept-process-output-until (lambda () got) 2)
-            (accept-process-output nil 0.1)
-            (expect got :to-equal '(new)))
+          (note-embeddings-tests--with-steps
+            (cl-letf (((symbol-function 'note-embeddings--embed)
+                       (lambda (_inputs callback) (funcall callback [[1.0 0.0 0.0]]))))
+              (note-embeddings-tests--add-sections
+               (mapcar (lambda (i) (list "dog" "/n/dog.org" i "" "a limping dog")) '(1 2 3)))
+              (note-embeddings--search "limping" nil (lambda (&rest _) (push 'old got)))
+              ;; a slice is marked and the next one waits
+              (expect (note-embeddings-tests--run-steps
+                       (lambda () (and (timerp note-embeddings--search)
+                                       (eq (timer--function note-embeddings--search)
+                                           #'note-embeddings--mark)
+                                       (nth 2 (timer--args note-embeddings--search)))))
+                      :to-be-truthy)
+              (note-embeddings--search "new" nil (lambda (&rest _) (push 'new got)))
+              (note-embeddings-tests--run-steps)
+              (expect got :to-equal '(new))))
         (note-embeddings--cancel)
         (sqlite-close note-embeddings--db)
         (delete-file note-embeddings-database)))))
