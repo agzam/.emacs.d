@@ -13,6 +13,7 @@
 
 (defvar git-link-default-branch nil)
 (defvar git-link-open-in-browser nil)
+(defvar git-link-use-commit nil)
 
 (defmacro git-link-tests--capture (&rest body)
   "Run BODY with an empty kill ring; return (:value V :messages M :required R)."
@@ -27,7 +28,7 @@
                   (car (push (and fmt (apply #'format fmt args)) msgs))))
                ((symbol-function 'require)
                 (lambda (f &rest args)
-                  (if (memq f '(git-link browse-at-remote))
+                  (if (memq f '(git-link browse-at-remote magit))
                       (progn (push f required) f)
                     (apply real-require f args)))))
        (let ((value (progn ,@body)))
@@ -214,6 +215,86 @@
         (let ((major-mode 'forge-topic-mode))
           (git-link-tests--capture (git-link-kill :browse))))
       (expect browsed :to-equal '("https://h/u/r/pull/1?q=%20" "u")))))
+
+(defun git-link-tests--on-branch (branch call)
+  "Run CALL in a file on BRANCH of a repo whose main branch is \"main\".
+Return the plist of `git-link-tests--capture' with :use-commit added:
+the `git-link-use-commit' that git-link saw."
+  (let ((seen 'unset) (major-mode 'emacs-lisp-mode) (standard-output #'ignore))
+    (cl-letf (((symbol-function 'magit-get-current-branch) (lambda () branch))
+              ((symbol-function 'magit-main-branch) (lambda (&optional _) "main"))
+              ((symbol-function 'git-link)
+               (lambda () (interactive)
+                 (setq seen git-link-use-commit)
+                 (git-link--new "https://h/u/r/blob/x/f.el"))))
+      (let ((res (git-link-tests--capture (funcall call))))
+        (append (list :use-commit seen) res)))))
+
+(describe "git-link-kill on the main branch"
+  (it "links by commit when called interactively"
+    (let ((res (git-link-tests--on-branch
+                "main" (lambda () (call-interactively #'git-link-kill)))))
+      (expect (plist-get res :use-commit) :to-be t)
+      (expect (plist-get res :required) :to-equal '(magit git-link))
+      (expect (plist-get res :kills) :to-equal '("https://h/u/r/blob/x/f.el"))))
+  (it "links by commit and browses with a prefix argument"
+    (let (browsed)
+      (cl-letf (((symbol-function 'browse-url) (lambda (u &rest _) (setq browsed u))))
+        (expect (plist-get (git-link-tests--on-branch
+                            "main" (lambda ()
+                                     (let ((current-prefix-arg '(4)))
+                                       (call-interactively #'git-link-kill))))
+                           :use-commit)
+                :to-be t))
+      (expect browsed :to-equal "https://h/u/r/blob/x/f.el")))
+  (it "links by branch when called from code, as C-c C-o and the symbol links do"
+    (cl-letf (((symbol-function 'browse-url) #'ignore))
+      (expect (plist-get (git-link-tests--on-branch "main" #'git-link-kill)
+                         :use-commit)
+              :to-be nil)
+      (expect (plist-get (git-link-tests--on-branch
+                          "main" (lambda () (git-link-kill :browse)))
+                         :use-commit)
+              :to-be nil)))
+  (it "keeps a git-link-use-commit set by the user"
+    (let ((git-link-use-commit t))
+      (expect (plist-get (git-link-tests--on-branch
+                          "feature" (lambda () (call-interactively #'git-link-kill)))
+                         :use-commit)
+              :to-be t))))
+
+(defconst git-link-tests--branch-gen
+  (gen/fmap (lambda (cs) (apply #'string cs))
+            (gen/not-empty (gen/list (gen/elements (string-to-list "main-/.1"))))))
+
+(defun git-link-tests--key-link (main branch command)
+  "The link COMMAND copies in a file on BRANCH of a repo whose main is MAIN.
+The fake git-link keeps the real one's choice: the commit when
+`git-link-use-commit' is set, else the default branch, else BRANCH."
+  (let ((major-mode 'emacs-lisp-mode) (standard-output #'ignore))
+    (cl-letf (((symbol-function 'magit-get-current-branch) (lambda () branch))
+              ((symbol-function 'magit-main-branch) (lambda (&optional _) main))
+              ((symbol-function 'git-link)
+               (lambda () (interactive)
+                 (git-link--new (format "https://h/u/r/blob/%s/f.el"
+                                        (if git-link-use-commit
+                                            "SHA"
+                                          (or git-link-default-branch branch)))))))
+      (plist-get (git-link-tests--capture (call-interactively command)) :value))))
+
+(describe "SPC g l l and SPC g l m"
+  (it "never copy the same link, and off main SPC g l l links the branch"
+    (tc/checking "two keys, two links" 100
+        [[main branch] (gen/let [main git-link-tests--branch-gen
+                                 branch (gen/one-of [(gen/return main)
+                                                     git-link-tests--branch-gen])]
+                         (list main branch))]
+      (let ((copied (git-link-tests--key-link main branch #'git-link-kill)))
+        (expect copied :not :to-equal
+                (git-link-tests--key-link main branch #'git-link-main-branch))
+        (unless (equal branch main)
+          (expect copied :to-equal
+                  (format "https://h/u/r/blob/%s/f.el" branch)))))))
 
 ;; Local Variables:
 ;; read-symbol-shorthands: (("gen/" . "test-check-gen-") ("prop/" . "test-check-prop-") ("tc/" . "test-check-"))

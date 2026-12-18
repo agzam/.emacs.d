@@ -18,10 +18,17 @@
       (advice-remove 'git-link--new #'git-link--new*)
       (git-link--new link))))
 
+(defun git-on-main-branch-p ()
+  "Non-nil when the checked-out branch is the repo's main branch."
+  (require 'magit)
+  (equal (magit-get-current-branch) (magit-main-branch)))
+
 ;;;###autoload
-(defun git-link-kill (&optional browse?)
-  "Copy URL to current file/revision/forge-topic; BROWSE? opens it too."
-  (interactive "P")
+(defun git-link-kill (&optional browse? permalink?)
+  "Copy URL to current file/revision/forge-topic; BROWSE? opens it too.
+PERMALINK?, set in interactive calls, links a file on the main branch by
+commit hash: `git-link-main-branch' already gives the branch link."
+  (interactive (list current-prefix-arg t))
   (require 'git-link)
   (cl-letf (((symbol-function #'git-link--new) (lambda (link) link)))
     (let ((link (pcase major-mode
@@ -39,6 +46,11 @@
                   ;; retrieve the link
                   (_ (let* ((current-prefix-arg nil)
                             (git-link-open-in-browser browse?)
+                            (git-link-use-commit
+                             (or git-link-use-commit
+                                 (and permalink?
+                                      (not git-link-default-branch)
+                                      (git-on-main-branch-p))))
                             (lnk (call-interactively #'git-link)))
                        (kill-new lnk)
                        (prin1 lnk))))))
