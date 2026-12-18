@@ -8,9 +8,9 @@
 (require 'buttercup)
 (require 'test-check)
 
-;; prisma is not a test dep: compose.el's require must no-op, and the
+;; as-org is not a test dep: compose.el's require must no-op, and the
 ;; specs stand in for its two calls
-(provide 'prisma)
+(provide 'as-org)
 
 (load-module-file "modules/email/autoload/compose.el")
 
@@ -19,11 +19,11 @@
 (defvar compose-tests-ran nil
   "Set by the src block a converted message must never run.")
 
-(defmacro compose-tests-with-prisma (&rest body)
-  "Run BODY with prisma turning Org bold into Markdown bold.
-Like prisma, the stand-in keeps one blank line between blocks and trims."
-  `(cl-letf (((symbol-function 'prisma-parse) (lambda (_format text) text))
-             ((symbol-function 'prisma-render)
+(defmacro compose-tests-with-as-org (&rest body)
+  "Run BODY with as-org turning Org bold into Markdown bold.
+Like as-org, the stand-in keeps one blank line between blocks and trims."
+  `(cl-letf (((symbol-function 'as-org-parse) (lambda (_format text) text))
+             ((symbol-function 'as-org-render)
               (lambda (_format ast)
                 (string-trim
                  (replace-regexp-in-string
@@ -217,22 +217,22 @@ Ag
                         lines))))))
 
 (describe "mail-markdown"
-  (it "renders the text through prisma and keeps quoted runs as typed"
-    (compose-tests-with-prisma
+  (it "renders the text through as-org and keeps quoted runs as typed"
+    (compose-tests-with-as-org
      (let ((markdown (mail-markdown "Some *bold* text, [[https://gnu.org]].\n\nOn Mon, Bob wrote:\n> Quoted *stars*\n> > deeper\n\nAfter *it*.")))
        (expect markdown :to-match "Some \\*\\*bold\\*\\* text, https://gnu.org\\.")
        (expect markdown :to-match "^> Quoted \\*stars\\*\n> > deeper$")
        (expect markdown :to-match "After \\*\\*it\\*\\*")
        (expect markdown :not :to-match "mailquote"))))
   (it "puts each quoted run back in its place, with no blank line added"
-    (compose-tests-with-prisma
+    (compose-tests-with-as-org
      (expect (mail-markdown "a\n> q \\1\n\nb *c*\n> r\n> > s\n\nd")
              :to-equal "a\n\n> q \\1\n\nb **c**\n\n> r\n> > s\n\nd")))
   (it "keeps every quoted run, in order, whatever text surrounds it"
     (tc/checking "markdown quotes" (:num-tests 60 :max-size 12)
         [lines (gen/list (gen/elements '("" "a" "*b*" "> q1" "> > q2" "> \\1 &")))]
-      (cl-letf (((symbol-function 'prisma-parse) (lambda (_format text) text))
-                ((symbol-function 'prisma-render) (lambda (_format ast) ast)))
+      (cl-letf (((symbol-function 'as-org-parse) (lambda (_format text) text))
+                ((symbol-function 'as-org-render) (lambda (_format ast) ast)))
         (let* ((text (string-join lines "\n"))
                (runs (let ((runs '()))
                        (map-mail-quotes text (lambda (run) (push (string-trim-right run "\n") runs) ""))
@@ -251,7 +251,7 @@ Ag
 
 (describe "mail-body-to-html"
   (it "builds an alternative of Markdown and HTML, signature in both"
-    (compose-tests-with-prisma
+    (compose-tests-with-as-org
      (compose-tests-with-message compose-tests-org
        (setq mail-format 'html)
        (mail-body-to-html)
@@ -264,7 +264,7 @@ Ag
          (expect text :to-match "\n-- \nBest regards,\nAg\n*\\'")
          (expect html :to-match "<p>-- <br>\nBest regards,<br>\nAg</p>\n*\\'")))))
   (it "converts each Org element to its HTML"
-    (compose-tests-with-prisma
+    (compose-tests-with-as-org
      (compose-tests-with-message compose-tests-org
        (setq mail-format 'html)
        (mail-body-to-html)
@@ -280,7 +280,7 @@ Ag
          (expect html :not :to-match "section-number")
          (expect html :not :to-match "<sub>")))))
   (it "puts quoted lines in nested blockquotes exactly as typed"
-    (compose-tests-with-prisma
+    (compose-tests-with-as-org
      (compose-tests-with-message compose-tests-org
        (setq mail-format 'html)
        (mail-body-to-html)
@@ -290,7 +290,7 @@ Ag
          (expect html :not :to-match "<b>stars</b>")))))
   (it "keeps a quoted star or hash line inside the blockquote"
     ;; a rendered HTML mail quotes its list items as "* " lines
-    (compose-tests-with-prisma
+    (compose-tests-with-as-org
      (compose-tests-with-message
          "Answer.\n\nOn Mon, Bob wrote:\n> * a bullet\n> #+end_export\n> after\n"
        (setq mail-format 'html)
@@ -300,7 +300,7 @@ Ag
          (expect html :not :to-match "<h2")
          (expect html :not :to-match "begin_export")))))
   (it "keeps attachments and forwarded mail after the alternative"
-    (compose-tests-with-prisma
+    (compose-tests-with-as-org
      (compose-tests-with-message
          "Hello *there*\n<#part type=\"text/plain\" filename=\"/tmp/a.txt\" disposition=attachment>\n<#/part>\n-- \nAg\n"
        (setq mail-format 'html)
@@ -309,7 +309,7 @@ Ag
                "<#/multipart>\n\n<#part type=\"text/plain\" filename=\"/tmp/a.txt\" disposition=attachment>\n<#/part>\n\\'"))))
   (it "never runs a src block"
     (setq compose-tests-ran nil)
-    (compose-tests-with-prisma
+    (compose-tests-with-as-org
      (compose-tests-with-message
          "Hi\n\n#+begin_src emacs-lisp :exports results\n(setq compose-tests-ran t)\n#+end_src\n"
        (setq mail-format 'html)
@@ -432,7 +432,7 @@ Ag
 
 (describe "mail-body-to-html with an active region"
   (it "converts the whole body, not the region"
-    (compose-tests-with-prisma
+    (compose-tests-with-as-org
      (compose-tests-with-message "First *line*\nSecond *line*\n-- \nAg\n"
        (let ((transient-mark-mode t))
          ;; a region over the headers, which the conversion leaves in place
@@ -445,7 +445,7 @@ Ag
 
 (describe "mail-body-to-markdown"
   (it "turns the body into Markdown, signature and parts after it"
-    (compose-tests-with-prisma
+    (compose-tests-with-as-org
      (compose-tests-with-message
          "Plain *bold*\n<#part type=\"text/plain\" filename=\"/tmp/a.txt\" disposition=attachment>\n<#/part>\n\n> quoted *line*\n-- \nAg\n"
        (mail-body-to-markdown)
@@ -455,14 +455,14 @@ Ag
 
 (describe "convert-mail-body"
   (it "converts a body once"
-    (compose-tests-with-prisma
+    (compose-tests-with-as-org
      (compose-tests-with-message "Hello *there*\n"
        (setq mail-format 'html)
        (convert-mail-body)
        (convert-mail-body)
        (expect (compose-tests-count (mail-body) "<#multipart type=alternative>") :to-be 1))))
   (it "converts again once the body changed"
-    (compose-tests-with-prisma
+    (compose-tests-with-as-org
      (compose-tests-with-message "Hello *there*\n"
        (setq mail-format 'plain)
        (convert-mail-body)
@@ -477,7 +477,7 @@ Ag
         (send-converted-mail-a (lambda () (setq sent (mail-body))))
         (expect sent :to-equal "Hello *there*\n"))))
   (it "asks before converting, so a no leaves the Org body"
-    (compose-tests-with-prisma
+    (compose-tests-with-as-org
      (compose-tests-with-message "Hello *there*\n"
        (setq mail-format 'html)
        (let ((message-confirm-send t)
@@ -488,7 +488,7 @@ Ag
          (expect sent :to-be nil)
          (expect (mail-body) :to-equal "Hello *there*\n")))))
   (it "sends the converted body without asking a second time"
-    (compose-tests-with-prisma
+    (compose-tests-with-as-org
      (compose-tests-with-message "Hello *there*\n"
        (setq mail-format 'plain)
        (let ((message-confirm-send t)
@@ -500,14 +500,14 @@ Ag
          (expect asked-again :to-be nil)
          (expect sent :to-equal "Hello **there**\n")))))
   (it "gives the Org body back when the send fails"
-    (compose-tests-with-prisma
+    (compose-tests-with-as-org
      (compose-tests-with-message "Hello *there*\n"
        (setq mail-format 'html)
        (let ((message-confirm-send nil))
          (expect (send-converted-mail-a (lambda () (error "SMTP down"))) :to-throw 'error '("SMTP down"))
          (expect (mail-body) :to-equal "Hello *there*\n")))))
   (it "asks whether to send"
-    (compose-tests-with-prisma
+    (compose-tests-with-as-org
      (compose-tests-with-message "Hello *there*\n"
        (setq mail-format 'plain)
        (let ((message-confirm-send t))
@@ -519,7 +519,7 @@ Ag
       (setq mail-format 'html)
       (let ((message-confirm-send nil))
         (cl-letf (((symbol-function 'org-mime-htmlize) (lambda () (error "No such image"))))
-          (compose-tests-with-prisma
+          (compose-tests-with-as-org
            (expect (send-converted-mail-a #'ignore) :to-throw 'error)))
         (expect (mail-body) :to-equal "Hello *there*\n> quoted\n")))))
 

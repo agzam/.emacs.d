@@ -6,7 +6,7 @@
 ;; variables `evil-visual-restore' reads.  The batch spec drives that
 ;; advice through stubs; only real keypresses show whether `p' and `gv'
 ;; agree in a booted config, where other advice wraps the same paste
-;; commands (prisma's format conversion, eca's image yank) and where
+;; commands (as-org's format conversion, eca's image yank) and where
 ;; entering visual state opens expreg-transient (evil-select-block-a).
 ;; Inverting case through `~' reads the selection's extent back out of
 ;; the buffer: it is an expreg-transient bypass key, so it survives that

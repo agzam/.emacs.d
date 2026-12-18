@@ -6,7 +6,7 @@
 ;; menu-bar-item-set-clock-or-pomodoro (org-pomodoro long-tail).
 ;; translate-at-point-smart lives here now (below); it un-parked with the pdf
 ;; module (pdf-text's localleader T), its only consumer.
-;; NOTE Own packages (google-translate, occult, prisma, wiktionary-bro,
+;; NOTE Own packages (google-translate, occult, as-org, wiktionary-bro,
 ;; spacehammer) declare GitHub recipes; `local-checkout-recipe' (init.el)
 ;; redirects them to local checkouts on machines that have them -
 ;; spacehammer's checkout is ~/.hammerspoon itself.
@@ -456,11 +456,11 @@ hidden."
   :config
   (setopt occult-indicator "⧟ "))
 
-(use-package prisma
-  :ensure (prisma :host github :repo "agzam/prisma.el")
+(use-package as-org
+  :ensure (as-org :host github :repo "agzam/as-org.el")
   ;; kills remember their origin format and convert md<->org at paste
   ;; time; bare C-u pastes verbatim
-  :hook (doom-first-input . prisma-yank-mode))
+  :hook (doom-first-input . as-org-yank-mode))
 
 ;; The menu over the image on the clipboard; Hammerspoon's Flameshot
 ;; watcher opens it after every capture.  Vision reads the text on this

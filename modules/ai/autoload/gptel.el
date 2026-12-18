@@ -1284,11 +1284,11 @@ With ARG, or when no chat exists, start a `gptel-agent' session."
                               (symbol-name major-mode))))
 
 (defun gptel-markdown-to-org (text)
-  "Return Markdown TEXT as Org, or nil when prisma fails to convert it."
+  "Return Markdown TEXT as Org, or nil when as-org fails to convert it."
   (condition-case err
-      (progn (require 'prisma)
-             (prisma-render 'org (prisma-parse 'markdown text)))
-    (error (message "prisma: quoting as-is, conversion failed (%s)"
+      (progn (require 'as-org)
+             (as-org-render 'org (as-org-parse 'markdown text)))
+    (error (message "as-org: quoting as-is, conversion failed (%s)"
                     (error-message-string err))
            nil)))
 

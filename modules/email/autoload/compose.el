@@ -1,7 +1,7 @@
 ;;; modules/email/autoload/compose.el -*- lexical-binding: t; -*-
 ;;; Commentary:
 ;; A message body holds Org markup.  At send, org-mime turns it into HTML
-;; with prisma's Markdown as the text part, or the whole body becomes that
+;; with as-org's Markdown as the text part, or the whole body becomes that
 ;; Markdown.  Quoted lines and the signature reach both parts as typed.
 ;;; Code:
 
@@ -11,7 +11,7 @@
 (require 'shr-color)
 (require 'xml)
 (require 'org-mime)
-(require 'prisma)
+(require 'as-org)
 
 (defvar gnus-original-article-buffer)
 
@@ -272,7 +272,7 @@ A file link keeps only the file's name."
          (org (map-mail-quotes text (lambda (run)
                                       (push (string-trim-right run "\n") runs)
                                       (format "\nmailquote%dmailquote\n\n" (length runs)))))
-         (markdown (prisma-render 'markdown (prisma-parse 'org (mail-plain-links org)))))
+         (markdown (as-org-render 'markdown (as-org-parse 'org (mail-plain-links org)))))
     (setq runs (nreverse runs))
     (replace-regexp-in-string
      "^mailquote\\([0-9]+\\)mailquote$"

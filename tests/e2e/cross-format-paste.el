@@ -2,7 +2,7 @@
 ;; Loaded by scripts/e2e-check.el inside a fully booted Emacs, not by
 ;; buttercup (the name stays clear of *-tests.el so discovery skips it).
 ;;
-;; `prisma-yank-mode' converts a kill to the format of the buffer it
+;; `as-org-yank-mode' converts a kill to the format of the buffer it
 ;; lands in.  None of that chain is visible to a with-temp-buffer spec:
 ;; the mode arrives on doom-first-input, the kill picks up its format
 ;; from a real markdown or org buffer, and evil's paste command carries
@@ -59,8 +59,8 @@ LABEL names the case, WANT is the DST contents the paste must leave."
                 results)
           ;; the first act already ran a command, so the mode is due
           (push (list :label "cross-format paste: doom-first-input turned the mode on"
-                      :ok (and (bound-and-true-p prisma-yank-mode) t)
-                      :got (format "%s" (bound-and-true-p prisma-yank-mode))
+                      :ok (and (bound-and-true-p as-org-yank-mode) t)
+                      :got (format "%s" (bound-and-true-p as-org-yank-mode))
                       :want "t")
                 results)
           (push (cross-format-paste--act

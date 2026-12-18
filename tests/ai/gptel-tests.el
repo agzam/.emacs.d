@@ -2514,30 +2514,30 @@
       (org-mode)
       (expect (gptel-region-org "* Head\nbody") :to-equal "* Head\nbody")))
 
-  (it "converts Markdown text to Org through prisma"
-    (spy-on 'prisma-parse :and-return-value 'ast)
-    (spy-on 'prisma-render :and-return-value "* Title")
+  (it "converts Markdown text to Org through as-org"
+    (spy-on 'as-org-parse :and-return-value 'ast)
+    (spy-on 'as-org-render :and-return-value "* Title")
     (with-temp-buffer
       (setq major-mode 'gptel-tests-markdown-mode)
-      (with-fake-feature 'prisma
+      (with-fake-feature 'as-org
         (expect (gptel-region-org "# Title") :to-equal "* Title")))
-    (expect 'prisma-parse :to-have-been-called-with 'markdown "# Title")
-    (expect 'prisma-render :to-have-been-called-with 'org 'ast))
+    (expect 'as-org-parse :to-have-been-called-with 'markdown "# Title")
+    (expect 'as-org-render :to-have-been-called-with 'org 'ast))
 
-  (it "gives up on Markdown prisma fails to convert, saying why"
-    (spy-on 'prisma-parse :and-call-fake
-            (lambda (&rest _) (error "Prisma: missing tree-sitter grammar(s)")))
+  (it "gives up on Markdown as-org fails to convert, saying why"
+    (spy-on 'as-org-parse :and-call-fake
+            (lambda (&rest _) (error "Missing tree-sitter grammar(s)")))
     ;; the interpreter looks up the outer call's function before its args
-    (spy-on 'prisma-render)
+    (spy-on 'as-org-render)
     ;; message returns its text, which must not become the conversion
     (spy-on 'message :and-call-fake #'format)
     (with-temp-buffer
       (setq major-mode 'gptel-tests-markdown-mode)
-      (with-fake-feature 'prisma
+      (with-fake-feature 'as-org
         (expect (gptel-region-org "# Title") :to-be nil)))
     (expect 'message :to-have-been-called-with
-            "prisma: quoting as-is, conversion failed (%s)"
-            "Prisma: missing tree-sitter grammar(s)"))
+            "as-org: quoting as-is, conversion failed (%s)"
+            "Missing tree-sitter grammar(s)"))
 
   (it "gives code and prose nil"
     (dolist (mode '(emacs-lisp-mode text-mode))
@@ -2578,15 +2578,15 @@
               :to-equal "* Head\nbody\n#+begin_src sh\n,* escaped\n#+end_src\n\n")))
 
   (it "puts Markdown text in as Org"
-    (spy-on 'prisma-parse :and-return-value 'ast)
-    (spy-on 'prisma-render :and-return-value "* Title\n\nSome /words/.")
+    (spy-on 'as-org-parse :and-return-value 'ast)
+    (spy-on 'as-org-render :and-return-value "* Title\n\nSome /words/.")
     (with-temp-buffer
       (setq major-mode 'gptel-tests-markdown-mode)
       (insert "# Title\n\nSome _words_.\n")
-      (with-fake-feature 'prisma
+      (with-fake-feature 'as-org
         (expect (gptel-region-excerpt (point-min) (point-max))
                 :to-equal "* Title\n\nSome /words/.\n\n")))
-    (expect 'prisma-parse :to-have-been-called-with
+    (expect 'as-org-parse :to-have-been-called-with
             'markdown "# Title\n\nSome _words_."))
 
   (it "names neither the buffer nor the file it quotes"
@@ -2600,8 +2600,8 @@
               :to-equal "#+begin_example\nreply text\n#+end_example\n\n")))
 
   (it "carries a Markdown exchange over as Org, each part in its role"
-    (spy-on 'prisma-parse :and-call-fake (lambda (_ text) text))
-    (spy-on 'prisma-render :and-call-fake
+    (spy-on 'as-org-parse :and-call-fake (lambda (_ text) text))
+    (spy-on 'as-org-render :and-call-fake
             (lambda (_ text) (string-replace "**" "*" text)))
     (with-temp-buffer
       (setq major-mode 'gptel-tests-markdown-mode)
@@ -2616,7 +2616,7 @@
               "\n"
               (propertize "It is **Rayleigh** scattering." 'gptel 'response)
               "\n")
-      (with-fake-feature 'prisma
+      (with-fake-feature 'as-org
         (let ((excerpt (gptel-region-excerpt (point-min) (point-max))))
           (expect (substring-no-properties excerpt)
                   :to-equal (concat "Why *blue*?\n\n"

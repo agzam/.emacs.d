@@ -60,7 +60,7 @@
   (let ((el (find-file-noselect (expand-file-name "chat-src.el" e2e-work-dir)))
         (md (find-file-noselect (expand-file-name "chat-src.md" e2e-work-dir)))
         (chats-before (gptel-chat-from-region-e2e--chats))
-        ;; prisma's Markdown parser needs the tree-sitter grammar; without
+        ;; as-org's Markdown parser needs the tree-sitter grammar; without
         ;; it a quote falls back to an example block, an exchange stays raw
         (converts (cl-every #'treesit-language-available-p
                             '(markdown markdown-inline)))

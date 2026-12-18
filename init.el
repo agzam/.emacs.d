@@ -101,7 +101,7 @@
     (google-translate . "~/GitHub/agzam/google-translate")
     (occult . "~/GitHub/agzam/occult.el")
     (pdf-text . "~/GitHub/agzam/pdf-text")
-    (prisma . "~/GitHub/agzam/prisma.el")
+    (as-org . "~/GitHub/agzam/as-org.el")
     (wiktionary-bro . "~/GitHub/agzam/wiktionary-bro.el")
     (slacko . "~/GitHub/agzam/slacko.el")
     (transcripto . "~/GitHub/agzam/transcripto.el")

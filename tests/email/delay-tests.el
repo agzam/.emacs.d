@@ -7,8 +7,8 @@
                                   "helper.el")))
 (require 'buttercup)
 
-;; compose.el's require of prisma must no-op; nothing here converts
-(provide 'prisma)
+;; compose.el's require of as-org must no-op; nothing here converts
+(provide 'as-org)
 
 (load-module-file "modules/email/autoload/compose.el")
 (load-module-file "modules/email/autoload/delay.el")
