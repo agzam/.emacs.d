@@ -111,6 +111,7 @@
     (khalendario . "~/GitHub/agzam/khalendario.el")
     (clipimg . "~/GitHub/agzam/clipimg.el")
     (org-edit-indirect . "~/GitHub/agzam/org-edit-indirect.el")
+    (dired-transit . "~/GitHub/agzam/dired-transit.el")
     ;; fork of MonadicSheep/emureader; its theme-tint branch adds theme colors
     (emureader . "~/GitHub/agzam/emureader")
     ;; the hammerspoon config IS the spacehammer checkout (doom.d symlinked it)

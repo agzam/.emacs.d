@@ -93,8 +93,6 @@
     (let ((files (dired-get-marked-files nil current-prefix-arg nil nil t)))
       (funcall orig-fn command arg files)))
 
-  (advice-add 'dired-do-rename :around #'dired-do-rename-wrapper-a)
-
   (add-hook! 'dired-mode-hook
              #'dired-hide-details-mode
              (defun evil-matchit-off-h ()
@@ -121,7 +119,29 @@
                       :desc "ace-action" :n "a" #'dired-ace-action)
                      (:localleader
                       "l" #'dired-subtree-cycle
-                      "h" #'dired-remove-subtree)))))
+                      "h" #'dired-remove-subtree
+                      "t" #'dired-transit-list)))))
+
+;; own package; `local-checkout-recipe' (init.el) builds it in place from
+;; ~/GitHub/agzam/dired-transit.el on machines that have the checkout
+(use-package dired-transit
+  :ensure (dired-transit :host github :repo "agzam/dired-transit.el")
+  :after dired
+  :config
+  (dired-transit-mode)
+  ;; normal state shadows the queue's own k, d, r and l
+  (map! :map dired-transit-list-mode-map
+        :n "P" #'dired-transit-pause
+        :n "x" #'dired-transit-cancel
+        :n "r" #'dired-transit-retry
+        :n "d" #'dired-transit-remove
+        :n "c" #'dired-transit-clear
+        :n "o" #'dired-transit-show-log
+        :n "M-k" #'dired-transit-move-up
+        :n "M-j" #'dired-transit-move-down
+        :n "RET" #'dired-transit-visit
+        :n "gr" #'revert-buffer
+        :n "q" #'quit-window))
 
 (use-package dired-sidebar
   :defer t
