@@ -56,6 +56,14 @@
               :to-contain '(advice-add 'jinx--correct-suggestions :around
                                        #'jinx-rank-suggestions-a)))))
 
+(describe "spacehammer"
+  (it "autoloads every function Hammerspoon calls, for a session that has not loaded it"
+    (let ((block (writing-config-tests--find
+                  (lambda (f) (and (eq (car-safe f) 'use-package) (eq (cadr f) 'spacehammer))))))
+      (expect (car (use-package-body-forms (cddr block) :commands))
+              :to-have-same-items-as
+              '(spacehammer-edit-with-emacs spacehammer-activate-capture-frame)))))
+
 (describe "spelling dictionary advice"
   (it "follows the input method `cycle-input-method' switches to"
     (let* ((block (writing-config-tests--find

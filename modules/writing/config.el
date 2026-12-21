@@ -16,7 +16,7 @@
 (use-package spacehammer
   :ensure (spacehammer :host github :repo "agzam/spacehammer" :files ("*.el"))
   :defer t
-  :commands spacehammer-edit-with-emacs
+  :commands (spacehammer-edit-with-emacs spacehammer-activate-capture-frame)
   :config
   (add-hook! 'spacehammer-edit-with-emacs-hook
              #'spacehammer-edit-with-emacs-h)
